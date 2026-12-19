@@ -245,10 +245,12 @@ pub struct Host {
     /// honest answer is "because you said so" rather than a probe result.
     pub reason: Option<Reason>,
     /// Whether the host ran out of its `--host-timeout` budget
-    /// (`Target::timedOut`, `core::hosttimeout`). Such a host is still up, and
-    /// counts as up, but its results are not reported: every format writes its
-    /// header and "timed out" instead, and its ports are dropped
-    /// (`nmap.cc:2296-2310`; decision D3). Any port left on it is ignored.
+    /// (`Target::timedOut`, `core::hosttimeout`). Its results are not reported
+    /// and its ports are dropped (`nmap.cc:2296-2310`; decision D3). One found
+    /// up is still up, and counts as up: every format writes its header and
+    /// "timed out" instead of its ports. One cut off before any port answered
+    /// is down, and reported as down (`host-timeout-before-any-answer-is-down`).
+    /// Any port left on it is ignored.
     pub timed_out: bool,
     /// The host's `--host-timeout` clock (`core::hosttimeout`), carried with
     /// it through every phase of its group so its budget is spent across them,

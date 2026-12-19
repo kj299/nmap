@@ -242,6 +242,21 @@ narrower *rendering* of the same result.
       `down_hosts_come_first_and_alone` and `down_hosts_come_first_in_each_group`.
       *(Found in review at IPv6 scans step e and fixed there; per group since
       step b.)*
+- [x] `grepable-name-is-the-reverse-name` (`core::output::grepable_group`;
+      ports `output.cc:514` and `:1464-1467`, `nmap.cc:2308`) — **the name in a
+      grepable `Host:` record is the reverse-DNS name, not the target's.** 7.94
+      writes `HostName()` there: the name its reverse lookup found, empty under
+      `-n`. The port wrote the name the target was given by, so `localhost -n`
+      gave `Host: 127.0.0.1 (localhost)` where 7.94 gives `Host: 127.0.0.1 ()`,
+      in every record: `Status`, `Ports`, the OS record, and step c's
+      `Status: Timeout`. The port does no reverse lookup (`-n` is accepted
+      because there is none to suppress, `options::ALREADY_SATISFIED`), so the
+      name is now always empty, as 7.94's is under `-n`. The normal and XML
+      reports still name a target as it was given, as 7.94's do. Without `-n`
+      7.94 writes the name its lookup found and the port none, with the rest
+      of the port's missing reverse lookup. Pinned by
+      `output::tests::grepable_names_the_reverse_name_not_the_target`.
+      *(Found in review round 2 of M7 cutover step c; it dated from M1.)*
 - [x] `loopback-target-localhost-response` (`sys::group::mark_localhost`; ports
       `targets.cc:588-597`): 7.94 marks every target on a loopback route up before
       any probe, with reason `localhost-response`, or `user-set` under `-Pn`. That
@@ -2766,8 +2781,9 @@ removed: that one was theatre, this one is unobservable.
       skipped, its results dropped, as in 7.94.** Its header, then "Skipping
       host X due to host timeout" with no blank line after it in normal
       output; a second `Status: Timeout` record in grepable; `timedout="true"`
-      and no `<ports>` in XML. It still counts as up, the exit status is 0, and
-      `--open` is not applied to it. Its `--reason` survives the dropped ports:
+      and no `<ports>` in XML. A host found up still counts as up (one cut off
+      before any port answered is down: `host-timeout-before-any-answer-is-down`),
+      the exit status is 0, and `--open` is not applied to it. Its `--reason` survives the dropped ports:
       without `-Pn` it is that of the first port that answered
       (`Host::discarded_reason`), as for a host kept whole, so a connect scan's
       routed loopback target says `conn-refused` where 7.94 says
@@ -2793,12 +2809,58 @@ removed: that one was theatre, this one is unobservable.
       either way; what differs is how long a run with a slow host lasts, which
       is what the option bounds (*measured*: 1.05 s for 7.94 and 1.09 s for the
       port under `--host-timeout 1s` over 3,000 delayed ports). Deliberate.
+      Pinned by `scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled`
+      and, in both engines, `a_long_scan_delay_does_not_outlast_the_budget`
+      (a scan delay longer than the budget). Until review round 2 of step c no
+      test covered the bound: every timing test's 20 ms scan delay woke the
+      engines anyway.
 
 - [ ] `host-timeout-verbose-lines` (`cli`; decision D6) — **under `-v` the
       port prints neither "X timed out during Connect Scan (N hosts left)" nor
       "Completed … (N hosts timed out)".** Both belong to the
       "Initiating"/"Completed" progress family (`scan_engine.cc:1159-1167`),
       which the port does not print at all; they go with it.
+
+- [ ] `host-timeout-before-any-answer-is-down` (`sys::scan`, `sys::group`; IPv6
+      scans D1) — **a host whose deadline comes before any of its ports answers
+      is reported down, where 7.94 reports it up and skipped.** 7.94
+      port-scans a host only once host discovery has found it up, and charges
+      discovery nothing (`docs/M7-CUTOVER-ANALYSIS.md` §2.2), so every host it
+      times out in a port scan is up: "Host is up", then "Skipping host X due
+      to host timeout", counted up. The port sends no discovery pings (IPv6
+      scans D1, `privileged-connect-scan-no-implicit-verdicts`): without `-Pn`
+      a host is up only once one of its ports answers. One cut off before that
+      has nothing to say it is up, and is reported as any host that nothing
+      answered: down, `no-response`, its report line only under `-v`,
+      `Status: Down`, and no `timedout` attribute. Calling it up would claim
+      evidence the port does not have. This touches connect scans of any
+      target and raw scans of all but loopback targets, which are up before
+      any probe (`loopback-target-localhost-response`). Under `-Pn` the two
+      agree. *Measured in review round 2 of step c*, as root on loopback: a
+      listener whose accept queue is full, so its SYNs go unanswered, and a
+      closed port after it, scanned
+      `-sT -n -r -p P,Q --max-parallelism 1 --host-timeout 500ms 127.0.0.1`.
+      7.94 says "Host is up", skips the host and counts 1 up; the port counts
+      0 up. Without the timeout both say up, as the closed port answers.
+      `host_timeout_diff.py`'s routed case does not reach this, as loopback
+      RSTs come back within microseconds. It goes with host discovery. Pinned
+      by `group::tests::a_host_cut_off_before_any_answer_is_down` and
+      `output::tests::a_timed_out_host_found_down_is_reported_down`.
+
+- [ ] `host-timeout-fallback-fresh-budget` (`cli`'s raw-scan fallbacks,
+      `sys::group::group_scan_targets_routed`) — **a raw scan that fails to set
+      up a later route group falls back to a connect scan of every target, each
+      on a fresh clock, so a host already raw-scanned can spend its budget
+      twice.** The port scans a host group's route groups in turn. An error
+      opening a later one's sender or capture, or an IPv6 route it cannot frame
+      for (`Unsupported`), comes back after the earlier ones ran.
+      `syn_or_fallback`, `udp_or_fallback` and the flag-scan fallback then
+      rescan the whole host group with `connect_scan`, discarding the raw
+      results. 7.94 has no such fallback. The fallback predates step c; the
+      budget it restarts is step c's. Loopback is one route group, so no gate
+      reaches it. Open: the fix is for the routed scan to return the groups it
+      finished with its error, and fall back for the rest only. *(Found in
+      review round 2 of step c.)*
 
 - [ ] `hostgroup-every-target-counts` (`core::hostgroup`, M7 cutover step a;
       ports `nmap.cc`'s main loop, `determineScanGroupSize`,

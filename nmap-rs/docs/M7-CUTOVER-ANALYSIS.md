@@ -996,6 +996,8 @@ twenty-five rounds, the last confirming nothing.
   A host is judged at the end on its total, as at output (`nmap.cc:2296`),
   and its partial results are dropped (D3). Liveness is decided before they
   are, so a host that answered and then ran out of time is up and skipped.
+  One cut off before any port answered is down: the port has no discovery
+  ping to have found it up (`host-timeout-before-any-answer-is-down`).
   The IPv6 ND ping runs before the port scan and is not charged, as 7.94
   charges no discovery (§2.2).
 - The three formats: "Skipping host X due to host timeout" with no blank line
@@ -1033,5 +1035,12 @@ and `-O`, which is why the clock lives on `Host`.
   clock stopped when a host's ports are done, a retired host's slots freed,
   a timed-out host's liveness reason kept, and `--host-timeout 0` accepted;
   each is now tested in both engines where it applies, and pinned: 25
-  mutations, each caught.
+  mutations, each caught. Review round 2 showed the deadline-bounded waits
+  (D4) and the verdict on the total untested, as every timing test's 20 ms
+  scan delay woke the engines anyway. Both engines now have a test with a
+  scan delay longer than the budget, the connect engine one with a probe in
+  flight at the deadline, and the end-of-scan verdict is a function of its
+  own, tested without sockets. Round 2 also found a timed-out host's grepable
+  name wrong, and a host cut off before any answer reported down
+  (`host-timeout-before-any-answer-is-down`): 33 mutations, each caught.
 

@@ -261,13 +261,19 @@ narrower *rendering* of the same result.
 - [ ] `reverse-dns-unported` (`cli`, `core::output`; ports `targets.cc:604-605`,
       `nmap_dns.cc`'s `nmap_mass_rdns`, `Target::NameIP`) — **the port never
       looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves the PTR
-      name of each host group's hosts (`targets.cc:604-605`), and writes it
+      name of each host group's hosts that it found up (`targets.cc:604-605`;
+      `nmap_dns.cc:165` skips the rest unless `-R`). Under `-sL` that is every
+      host, and under `-Pn` every host but an on-link one its ARP or ND ping
+      found silent (`ipv4-implicit-arp-ping-unported`), as `PINGTYPE_NONE`
+      marks the rest up (`nmap.cc:1310`, `targets.cc:588-592`). It writes the
+      name
       wherever a name goes: "Nmap scan report for NAME (IP)" when the target
       was not given by name (`Target.cc:351-354`), a `type="PTR"` hostname in
       XML (`output.cc:1284-1289`), and the grepable `Host: IP (NAME)`. The port
       has no reverse lookup, so it accepts `-n` as already satisfied
       (`options::ALREADY_SATISFIED`) and refuses `-R`. A run without `-n`
-      therefore differs for every host with a PTR record: `-sT 127.0.0.1`
+      therefore differs for every host found up that has a PTR record; a
+      host found down is nameless in both. `-sT 127.0.0.1`
       reports `localhost (127.0.0.1)` under 7.94 and `127.0.0.1` here. Every
       differential case passes `-n`, so none sees it. Open: a resolver is its
       own work. *(Ledgered in review round 3 of M7 cutover step c; dates from

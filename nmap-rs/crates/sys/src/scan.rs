@@ -14,6 +14,7 @@
 //! so it can never spin and, with work outstanding, always has a probe in flight
 //! to wake it (the liveness argument the winlsof retrospective asks for).
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,21 @@ type InFlight = HashMap<Id, (usize, AbortHandle)>;
 /// single congestion-controlled host group, returning the populated
 /// [`ScanResults`] in target order.
 pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> ScanResults {
+    connect_scan_with(targets, config, tcp_connect).await
+}
+
+/// [`connect_scan`] with the connect each probe makes given: `tcp_connect`, or in
+/// a test one that answers as a port would without a socket (one that never
+/// answers, say, which no loopback port can be made to be on every platform).
+async fn connect_scan_with<C, F>(
+    targets: &[IpAddr],
+    config: &ConnectScanConfig,
+    connect: C,
+) -> ScanResults
+where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
     let max_par = u32::try_from(config.max_parallelism).unwrap_or(u32::MAX);
     // `--min-parallelism`. The scheduler has always taken a floor; the CLI was
     // passing a hardcoded 0, so the option parsed and then did nothing.
@@ -118,7 +134,7 @@ pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> Sca
     // (the CLI refuses that) and an absurd one simply means "effectively never".
     let scan_delay_us = config.params.scan_delay_ms.max(0).saturating_mul(1000);
 
-    run_group(&mut ctxs, &mut group, &mut rate, scan_delay_us).await;
+    run_group(&mut ctxs, &mut group, &mut rate, scan_delay_us, connect).await;
 
     let mut results = ScanResults::new();
     let end = hostclock::now();
@@ -163,12 +179,16 @@ fn first_answer(finals: &[(u16, PortState, Reason)]) -> Option<Reason> {
 
 /// The group event loop: launch every probe the gates permit, then await the next
 /// completion, until every host is done.
-async fn run_group(
+async fn run_group<C, F>(
     ctxs: &mut [HostCtx],
     group: &mut GroupScheduler,
     rate: &mut RateLimiter,
     scan_delay_us: i64,
-) {
+    connect: C,
+) where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
     let start = Instant::now();
     let mut set: JoinSet<(usize, Probe, ConnectResult)> = JoinSet::new();
     let mut in_flight: InFlight = HashMap::new();
@@ -185,6 +205,7 @@ async fn run_group(
             &mut set,
             &mut in_flight,
             scan_delay_us,
+            connect,
         );
 
         // The earliest host deadline: no wait below runs past it, so a host's
@@ -316,7 +337,8 @@ fn earliest_deadline(ctxs: &[HostCtx]) -> Option<i64> {
 
 /// Launch as many probes as the rate limiter, the group window, and each host's
 /// own congestion window currently permit.
-fn launch_ready(
+#[allow(clippy::too_many_arguments)]
+fn launch_ready<C, F>(
     ctxs: &mut [HostCtx],
     group: &mut GroupScheduler,
     rate: &mut RateLimiter,
@@ -324,7 +346,11 @@ fn launch_ready(
     set: &mut JoinSet<(usize, Probe, ConnectResult)>,
     in_flight: &mut InFlight,
     scan_delay_us: i64,
-) {
+    connect: C,
+) where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
     loop {
         let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
         let verdict = rate.verdict(now_us(start));
@@ -365,8 +391,7 @@ fn launch_ready(
                 ctx.next_send_us = now.saturating_add(scan_delay_us);
                 let timeout = micros_to_duration(ctx.sched.probe_timeout_us());
                 let addr = SocketAddr::new(ctx.host.address, probe.port);
-                let handle =
-                    set.spawn(async move { (idx, probe, tcp_connect(addr, timeout).await) });
+                let handle = set.spawn(async move { (idx, probe, connect(addr, timeout).await) });
                 in_flight.insert(handle.id(), (idx, handle));
                 launched = true;
                 break;
@@ -568,6 +593,7 @@ mod tests {
     /// out near its budget, its ports discarded (D3), and the scan ends then,
     /// not when the ports would have run out (D4): 3,000 ports at 20 ms apart
     /// is a minute; the budget is 300 ms.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_past_its_budget_times_out_at_the_deadline() {
         let mut c = cfg((1..=3000).collect());
@@ -596,6 +622,7 @@ mod tests {
     }
 
     /// A budget the scan fits in changes nothing.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_within_its_budget_is_reported_whole() {
         let mut c = cfg(vec![1, 2, 3]);
@@ -610,6 +637,7 @@ mod tests {
     /// Q4: a host that finishes inside its budget is kept, however small the
     /// budget (7.94 keeps a one-port host under `--host-timeout 1ms`). Here
     /// 50 ms, so a loaded machine does not make the test flaky.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_small_budget_that_is_met_keeps_the_host() {
         let mut c = cfg(vec![1]);
@@ -622,6 +650,7 @@ mod tests {
 
     /// With no budget (the default) a host never times out, and its clock has
     /// none.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn no_budget_no_timeout() {
         let mut c = cfg(vec![1, 2]);
@@ -636,6 +665,7 @@ mod tests {
     /// Each host has its own clock, started at its own first probe: of two
     /// hosts under the same budget and delay, both time out, and the group
     /// ends near one budget, not two.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn each_host_has_its_own_clock() {
         let mut c = cfg((1..=2000).collect());
@@ -680,6 +710,7 @@ mod tests {
     /// not when its group ends: a one-port host sharing a group with a slow
     /// one has spent a moment, not the slow host's time, and is not out of a
     /// budget the slow host's scan alone would exceed.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_that_finishes_stops_its_clock() {
         let mut ctxs = vec![
@@ -693,7 +724,7 @@ mod tests {
         ];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, 20_000).await;
+        run_group(&mut ctxs, &mut group, &mut rate, 20_000, tcp_connect).await;
         let now = hostclock::now();
         let fast = &ctxs[0].host.clock;
         assert!(!fast.is_running());
@@ -707,6 +738,7 @@ mod tests {
     /// sends all its ports before the second sends any, so the second has
     /// used a moment, not the first host's whole scan. (Milliseconds, as
     /// `start_time` is whole seconds, like 7.94's `StartTime`.)
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_clock_starts_at_its_first_probe() {
         let mut ctxs = vec![
@@ -715,7 +747,7 @@ mod tests {
         ];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, 0).await;
+        run_group(&mut ctxs, &mut group, &mut rate, 0, tcp_connect).await;
         let now = hostclock::now();
         let (first, second) = (
             ctxs[0].host.clock.used_ms(now),
@@ -769,6 +801,7 @@ mod tests {
 
     /// A timed-out host keeps why it is up, the first port that answered,
     /// when its ports are dropped (D3), so `--reason` without `-Pn` can say it.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_timed_out_host_keeps_its_liveness_reason() {
         let mut c = cfg((1..=3000).collect());
@@ -817,40 +850,60 @@ mod tests {
         assert_eq!(h.clock.used_ms(tv(105)), 1000);
     }
 
-    /// A listener whose one place in its accept queue is taken, so a SYN to it
-    /// goes unanswered and a connect to it waits out its timeout.
-    fn a_full_listener() -> (socket2::Socket, std::net::TcpStream, u16) {
-        use socket2::{Domain, Socket, Type};
-        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        listener
-            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
-            .unwrap();
-        listener.listen(0).unwrap();
-        let port = listener.local_addr().unwrap().as_socket().unwrap().port();
-        let filler = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        (listener, filler, port)
+    /// A connect to a port that never answers: it waits out its timeout and
+    /// comes back filtered, as `tcp_connect` does for a dropped SYN. No socket,
+    /// so the same on every platform, and under Miri.
+    async fn silent(_: SocketAddr, timeout: Duration) -> ConnectResult {
+        tokio::time::sleep(timeout).await;
+        ConnectResult {
+            state: PortState::Filtered,
+            reason: Reason::NoResponse,
+            rtt: None,
+        }
     }
 
     /// D4 in flight: a probe still out at its host's deadline is cancelled
-    /// then, not left to its own timeout (5 s here; the listener drops its SYN).
+    /// then, not left to its own timeout (5 s here, on a port that never
+    /// answers). Nothing answered before the deadline, so the host is down:
+    /// with no discovery ping, its ports are all that could have found it up
+    /// (`host-timeout-before-any-answer-is-down`).
     #[tokio::test]
     async fn a_probe_in_flight_at_the_deadline_is_cancelled() {
-        let (_listener, _filler, port) = a_full_listener();
-        let mut c = cfg(vec![port]);
+        let mut c = cfg(vec![80]);
         c.params.initial_rtt_timeout_ms = 5000;
         c.params.max_rtt_timeout_ms = 10_000;
         c.params.host_timeout_ms = 200;
         let started = Instant::now();
-        let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
+        let results = connect_scan_with(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c, silent).await;
         let took = started.elapsed();
-        assert!(results.hosts[0].timed_out, "{:?}", results.hosts[0]);
+        let h = &results.hosts[0];
+        assert!(h.timed_out, "{h:?}");
         assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert_eq!(h.state, HostState::Down);
+        assert_eq!(h.discarded_reason, None);
+        assert!(h.ports.is_empty());
+    }
+
+    /// A host cut off before any port answered is down at the end, with no
+    /// reason kept (`host-timeout-before-any-answer-is-down`).
+    #[test]
+    fn a_host_cut_off_before_any_answer_is_down() {
+        let mut c = ctx(Ipv4Addr::LOCALHOST, &[80], 500, 0);
+        c.host.clock.start(tv(100));
+        c.host.clock.stop(tv(101));
+        c.host.timed_out = true;
+        c.finals.push((80, PortState::Filtered, Reason::NoResponse));
+        let h = finish_host(c, tv(102));
+        assert!(h.timed_out);
+        assert_eq!(h.state, HostState::Down);
+        assert_eq!(h.discarded_reason, None);
+        assert!(h.ports.is_empty());
     }
 
     /// D4 between probes: a host waiting out a `--scan-delay` longer than its
     /// budget is retired at its deadline, not when the delay ends: three
     /// closed ports 5 s apart, a 300 ms budget.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_long_scan_delay_does_not_outlast_the_budget() {
         let mut c = cfg(vec![1, 2, 3]);

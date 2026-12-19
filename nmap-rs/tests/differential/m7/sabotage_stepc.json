@@ -135,8 +135,8 @@
   {
     "name": "grepable has no Timeout record",
     "file": "crates/core/src/output.rs",
-    "old": "        if timed_out(host) {\n            let _ = writeln!(\n                out,\n                \"Host: {} ({})\\tStatus: Timeout\",",
-    "new": "        if false {\n            let _ = writeln!(\n                out,\n                \"Host: {} ({})\\tStatus: Timeout\",",
+    "old": "        if timed_out(host) {\n            let _ = writeln!(out, \"Host: {} ({})\\tStatus: Timeout\", host.address, rdns);",
+    "new": "        if false {\n            let _ = writeln!(out, \"Host: {} ({})\\tStatus: Timeout\", host.address, rdns);",
     "cmd": [
       "cargo",
       "test",
@@ -232,7 +232,7 @@
   {
     "name": "the connect engine keeps a timed-out host's ports",
     "file": "crates/sys/src/scan.rs",
-    "old": "            ctx.finals.clear();",
+    "old": "        ctx.finals.clear();",
     "new": "",
     "cmd": [
       "cargo",
@@ -273,7 +273,7 @@
   {
     "name": "the raw engine keeps a timed-out host's ports",
     "file": "crates/sys/src/group.rs",
-    "old": "            if timed_out {\n                ctx.finals.clear();\n            }",
+    "old": "    if timed_out {\n        ctx.finals.clear();\n    }",
     "new": "",
     "cmd": [
       "cargo",
@@ -388,7 +388,7 @@
   {
     "name": "a timed-out connect host loses its liveness reason",
     "file": "crates/sys/src/scan.rs",
-    "old": "            ctx.host.discarded_reason = first_answer(&ctx.finals);",
+    "old": "        ctx.host.discarded_reason = first_answer(&ctx.finals);",
     "new": "",
     "cmd": [
       "cargo",
@@ -465,7 +465,7 @@
   {
     "name": "a timed-out raw host loses its liveness reason",
     "file": "crates/sys/src/group.rs",
-    "old": "            host.discarded_reason = discarded_reason;",
+    "old": "    host.discarded_reason = discarded_reason;",
     "new": "",
     "cmd": [
       "cargo",
@@ -637,6 +637,26 @@
     ],
     "expect": [
       "output::tests::grepable_names_the_reverse_name_not_the_target"
+    ]
+  },
+  {
+    "name": "a connect host cut off before any answer is made up",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if ctx.host.timed_out {\n        ctx.host.discarded_reason = first_answer(&ctx.finals);",
+    "new": "    if ctx.host.timed_out {\n        ctx.host.state = HostState::Up;\n        ctx.host.discarded_reason = first_answer(&ctx.finals);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_host_cut_off_before_any_answer_is_down",
+      "scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled"
     ]
   }
 ]

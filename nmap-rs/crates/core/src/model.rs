@@ -248,9 +248,11 @@ pub struct Host {
     /// (`Target::timedOut`, `core::hosttimeout`). Its results are not reported
     /// and its ports are dropped (`nmap.cc:2296-2310`; decision D3). One found
     /// up is still up, and counts as up: every format writes its header and
-    /// "timed out" instead of its ports. One cut off before any port answered
-    /// is down, and reported as down (`host-timeout-before-any-answer-is-down`).
-    /// Any port left on it is ignored.
+    /// "timed out" instead of its ports. One that nothing found up before it
+    /// was cut off is down, and reported as down: no port answered, there was
+    /// no `-Pn`, and neither a loopback route nor the IPv6 ND ping vouched for
+    /// it (`host-timeout-before-any-answer-is-down`). Any port left on it is
+    /// ignored.
     pub timed_out: bool,
     /// The host's `--host-timeout` clock (`core::hosttimeout`), carried with
     /// it through every phase of its group so its budget is spent across them,

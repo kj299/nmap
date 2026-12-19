@@ -2539,7 +2539,9 @@ mod tests {
     }
 
     /// A host with no ports scanned, a list scan's, has no `Ports:` record:
-    /// C returns before writing one (`output.cc:510`).
+    /// 7.94 writes a list-scan host's header and nothing more
+    /// (`nmap.cc:2123-2134`), and `printportoutput` returns before the record
+    /// for any other host with no ports (`output.cc:510`).
     #[test]
     fn a_host_without_ports_has_no_ports_record() {
         let results = ScanResults {

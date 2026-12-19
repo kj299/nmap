@@ -309,6 +309,18 @@ narrower *rendering* of the same result.
       ignored. *Measured in review round 8* of the ignored-state output; the
       port now chooses the word by the state's count, as C does. Pinned by
       `output::tests::not_shown_is_singular_for_one_port`.
+- [ ] `one-scan-type-per-run` (`cli`) — **given two scan types, the port
+      runs only the last, and says the other was not asked for.** 7.94 runs
+      a TCP and a UDP scan together (`-sS -sU`), each over its own ports. The
+      port keeps the last scan type on the command line: `-sS -sU -p T:1,U:1`
+      runs only the UDP scan and warns "Your ports include "T:" but you
+      haven't specified any TCP scan type", and `-sU -sS` runs only the SYN
+      scan with the matching UDP warning. The warning is 7.94's for a run
+      that truly has no such scan type; here the scan was given and dropped,
+      so a requested scan does not happen. Measured on loopback, 127.0.0.2.
+      Open: either run both, or refuse the combination, as the port refuses
+      other options it cannot honour. *(Found in the review of
+      `not-shown-singular`.)*
 - [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
       `get_state_reason_summary`) — **an ignored state's reasons are not
       broken down.** 7.94 writes one "Not shown" part per (reason, protocol)

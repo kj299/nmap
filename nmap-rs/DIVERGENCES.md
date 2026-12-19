@@ -2931,7 +2931,9 @@ removed: that one was theatre, this one is unobservable.
       a host is up only once one of its ports answers. One cut off before that
       has nothing to say it is up, and is reported as any host that nothing
       answered: down, `no-response`, its report line only under `-v`,
-      `Status: Down`, and no `timedout` attribute. Calling it up would claim
+      `Status: Down`, and no `timedout` attribute; under `--open`, not at all,
+      as for any down host (`open-only-keeps-possibly-open-hosts`), where 7.94
+      reports it skipped. Calling it up would claim
       evidence the port does not have. This touches connect scans of any
       target, and raw scans of any target but two kinds that something besides
       the ports finds up: a loopback target, up before any probe

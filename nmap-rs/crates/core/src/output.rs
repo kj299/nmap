@@ -2371,14 +2371,6 @@ mod tests {
         assert!(xml.contains("<hosts up=\"2\" down=\"1\" total=\"3\"/>"));
     }
 
-    /// A timed-out host in every format, as 7.94 writes one (`nmap.cc:2296-2310`;
-    /// *measured*, `-sT -Pn -n -p 1-3000 --scan-delay 20ms --host-timeout 1s`):
-    /// its header, then "Skipping host" with no blank line after it in normal
-    /// output, a second `Status: Timeout` record in grepable, and
-    /// `timedout="true"` with no `<ports>` in XML; its ports dropped, `--open`
-    /// not applied to it, and still counted up. The port's own differences are
-    /// the ledgered ones: no latency, and no `reason`, `<times>` or start and end
-    /// times in XML.
     /// Grepable output names a host by its reverse-DNS name, C's `HostName()`
     /// (`output.cc:514`, `:1464`; `nmap.cc:2308`), which the port never looks
     /// up: `()`, as 7.94 writes under `-n`, though the target was given by
@@ -2465,6 +2457,14 @@ mod tests {
         assert_eq!((t.up, t.down), (0, 1));
     }
 
+    /// A timed-out host in every format, as 7.94 writes one (`nmap.cc:2296-2310`;
+    /// *measured*, `-sT -Pn -n -p 1-3000 --scan-delay 20ms --host-timeout 1s`):
+    /// its header, then "Skipping host" with no blank line after it in normal
+    /// output, a second `Status: Timeout` record in grepable, and
+    /// `timedout="true"` with no `<ports>` in XML; its ports dropped, `--open`
+    /// not applied to it, and still counted up. The port's own differences are
+    /// the ledgered ones: no latency, and no `reason`, `<times>` or start and end
+    /// times in XML.
     #[test]
     fn a_timed_out_host_is_its_header_and_the_timeout() {
         let timed = |last: u8| {

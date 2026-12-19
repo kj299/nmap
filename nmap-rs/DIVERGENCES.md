@@ -253,10 +253,25 @@ narrower *rendering* of the same result.
       because there is none to suppress, `options::ALREADY_SATISFIED`), so the
       name is now always empty, as 7.94's is under `-n`. The normal and XML
       reports still name a target as it was given, as 7.94's do. Without `-n`
-      7.94 writes the name its lookup found and the port none, with the rest
-      of the port's missing reverse lookup. Pinned by
+      7.94 writes the name its lookup found, and the port, which used to match
+      it there by chance for a target given as `localhost`, now writes none:
+      that is `reverse-dns-unported`. Pinned by
       `output::tests::grepable_names_the_reverse_name_not_the_target`.
       *(Found in review round 2 of M7 cutover step c; it dated from M1.)*
+- [ ] `reverse-dns-unported` (`cli`, `core::output`; ports `targets.cc:604-605`,
+      `nmap_dns.cc`'s `nmap_mass_rdns`, `Target::NameIP`) — **the port never
+      looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves the PTR
+      name of each host group's hosts (`targets.cc:604-605`), and writes it
+      wherever a name goes: "Nmap scan report for NAME (IP)" when the target
+      was not given by name (`Target.cc:351-354`), a `type="PTR"` hostname in
+      XML (`output.cc:1284-1289`), and the grepable `Host: IP (NAME)`. The port
+      has no reverse lookup, so it accepts `-n` as already satisfied
+      (`options::ALREADY_SATISFIED`) and refuses `-R`. A run without `-n`
+      therefore differs for every host with a PTR record: `-sT 127.0.0.1`
+      reports `localhost (127.0.0.1)` under 7.94 and `127.0.0.1` here. Every
+      differential case passes `-n`, so none sees it. Open: a resolver is its
+      own work. *(Ledgered in review round 3 of M7 cutover step c; dates from
+      M1.)*
 - [x] `loopback-target-localhost-response` (`sys::group::mark_localhost`; ports
       `targets.cc:588-597`): 7.94 marks every target on a loopback route up before
       any probe, with reason `localhost-response`, or `user-set` under `-Pn`. That
@@ -2834,9 +2849,12 @@ removed: that one was theatre, this one is unobservable.
       answered: down, `no-response`, its report line only under `-v`,
       `Status: Down`, and no `timedout` attribute. Calling it up would claim
       evidence the port does not have. This touches connect scans of any
-      target and raw scans of all but loopback targets, which are up before
-      any probe (`loopback-target-localhost-response`). Under `-Pn` the two
-      agree. *Measured in review round 2 of step c*, as root on loopback: a
+      target, and raw scans of any target but two kinds that something besides
+      the ports finds up: a loopback target, up before any probe
+      (`loopback-target-localhost-response`), and an on-link IPv6 neighbor that
+      answered the ND ping, up with `nd-response`
+      (`scan6-nd-ping-decides-on-link-hosts`). Those are up and skipped, as in
+      7.94, and so is any host under `-Pn`. *Measured in review round 2 of step c*, as root on loopback: a
       listener whose accept queue is full, so its SYNs go unanswered, and a
       closed port after it, scanned
       `-sT -n -r -p P,Q --max-parallelism 1 --host-timeout 500ms 127.0.0.1`.
@@ -2844,7 +2862,9 @@ removed: that one was theatre, this one is unobservable.
       0 up. Without the timeout both say up, as the closed port answers.
       `host_timeout_diff.py`'s routed case does not reach this, as loopback
       RSTs come back within microseconds. It goes with host discovery. Pinned
-      by `group::tests::a_host_cut_off_before_any_answer_is_down` and
+      by `a_host_cut_off_before_any_answer_is_down` in `scan::tests` and
+      `group::tests`, `scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled`
+      (end to end, with a connect that never answers) and
       `output::tests::a_timed_out_host_found_down_is_reported_down`.
 
 - [ ] `host-timeout-fallback-fresh-budget` (`cli`'s raw-scan fallbacks,
@@ -2857,8 +2877,10 @@ removed: that one was theatre, this one is unobservable.
       `syn_or_fallback`, `udp_or_fallback` and the flag-scan fallback then
       rescan the whole host group with `connect_scan`, discarding the raw
       results. 7.94 has no such fallback. The fallback predates step c; the
-      budget it restarts is step c's. Loopback is one route group, so no gate
-      reaches it. Open: the fix is for the routed scan to return the groups it
+      budget it restarts is step c's. No gate reaches it: their targets are
+      loopback ones, and a loopback route group does not fail to set up,
+      however many a run has (a repeated target is given one of its own, and
+      the host's own address leaves `lo` from another source). Open: the fix is for the routed scan to return the groups it
       finished with its error, and fall back for the rest only. *(Found in
       review round 2 of step c.)*
 

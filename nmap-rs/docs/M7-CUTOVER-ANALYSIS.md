@@ -996,8 +996,9 @@ twenty-five rounds, the last confirming nothing.
   A host is judged at the end on its total, as at output (`nmap.cc:2296`),
   and its partial results are dropped (D3). Liveness is decided before they
   are, so a host that answered and then ran out of time is up and skipped.
-  One cut off before any port answered is down: the port has no discovery
-  ping to have found it up (`host-timeout-before-any-answer-is-down`).
+  Without `-Pn`, one cut off before any port answered is down, unless its
+  loopback route or the IPv6 ND ping found it up: the port has no other
+  discovery (`host-timeout-before-any-answer-is-down`).
   The IPv6 ND ping runs before the port scan and is not charged, as 7.94
   charges no discovery (§2.2).
 - The three formats: "Skipping host X due to host timeout" with no blank line
@@ -1040,7 +1041,19 @@ and `-O`, which is why the clock lives on `Host`.
   scan delay woke the engines anyway. Both engines now have a test with a
   scan delay longer than the budget, the connect engine one with a probe in
   flight at the deadline, and the end-of-scan verdict is a function of its
-  own, tested without sockets. Round 2 also found a timed-out host's grepable
-  name wrong, and a host cut off before any answer reported down
-  (`host-timeout-before-any-answer-is-down`): 33 mutations, each caught.
+  own, tested without sockets. Round 2 also found the grepable name wrong in
+  every record, since M1 (`grepable-name-is-the-reverse-name`), and a host
+  cut off before any answer reported down
+  (`host-timeout-before-any-answer-is-down`). It recorded "33 mutations, each
+  caught", which was not so: the run covered only the new entries, and
+  moving the verdict into `finish_host` had left five older ones matching no
+  source. Review round 3 found that; the five were refitted and the whole
+  spec is now run after each change: 34 mutations, each caught.
+  Round 3 also found the in-flight test's fixture Linux's alone: a listener
+  with a full accept queue drops a SYN there, but FreeBSD's syncache answers
+  it (read from its 15.0 source; there is no FreeBSD host here), and the
+  CI's FreeBSD job runs the tests. The connect engine now takes
+  its connect as a parameter (`connect_scan_with`), and the test gives it
+  one that never answers: no socket, the same on every platform, and under
+  Miri.
 

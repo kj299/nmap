@@ -1024,9 +1024,14 @@ and `-O`, which is why the clock lives on `Host`.
   loopback or a mock capture (a host past its budget, one within it, Q4, no
   budget, two hosts each on its own clock, a host that answered and then ran
   out); the CLI's refusals and the binding.
-- *Sabotage* (`tests/differential/m7/sabotage_stepc.json`): 17 mutations,
+- *Sabotage* (`tests/differential/m7/sabotage_stepc.json`): mutations,
   each caught by the test it names. Of the first run's 17, one was missed
   (the `--open` exemption, since the test's timed-out hosts had an open port
   anyway) and one timed out (a raw clock that never runs made its test scan
-  for minutes); the tests were changed and both are caught.
+  for minutes); the tests were changed and both are caught. Review round 1
+  showed tests missing for a clock started at a host's own first probe, a
+  clock stopped when a host's ports are done, a retired host's slots freed,
+  a timed-out host's liveness reason kept, and `--host-timeout 0` accepted;
+  each is now tested in both engines where it applies, and pinned: 25
+  mutations, each caught.
 

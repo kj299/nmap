@@ -1475,6 +1475,87 @@ mod tests {
         assert_eq!(hosts[0].ports.len(), 2);
     }
 
+    /// A host's clock stops when its last port resolves (`scan_engine.cc:1202`),
+    /// not when the group ends: of two hosts, one answering at once and one
+    /// silent, the first has spent a moment, not the silent host's wait.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_host_that_finishes_stops_its_clock() {
+        let seqmask = 0x1357_9BDF;
+        let base = 40000u16;
+        let fast = Ipv4Addr::new(127, 0, 0, 2);
+        let hosts = run_timed(
+            &SynKind { seqmask },
+            &[fast, Ipv4Addr::new(127, 0, 0, 3)],
+            &[81],
+            base,
+            vec![tcp_reply(
+                seqmask,
+                fast.octets(),
+                81,
+                base,
+                TH_RST | TH_ACK,
+                0,
+            )],
+            0,
+            60_000,
+        )
+        .await;
+        let now = crate::hostclock::now();
+        let (fast_ms, silent_ms) = (hosts[0].clock.used_ms(now), hosts[1].clock.used_ms(now));
+        assert_eq!(hosts[0].ports.len(), 1, "{:?}", hosts[0]);
+        assert!(!hosts[0].clock.is_running() && !hosts[1].clock.is_running());
+        assert!(
+            silent_ms >= 20,
+            "the silent host waited out its probe: {silent_ms} ms"
+        );
+        assert!(
+            fast_ms.saturating_mul(4) < silent_ms,
+            "the answering host used {fast_ms} ms, the silent one {silent_ms} ms"
+        );
+    }
+
+    /// A host that answered and then ran out of time keeps why it is up, the
+    /// port that answered, when its ports are dropped (D3), so `--reason`
+    /// without `-Pn` can still say it.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_timed_out_host_keeps_its_liveness_reason() {
+        let seqmask = 0x5555_AAAA;
+        let base = 40000u16;
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let mut ports = vec![81];
+        ports.extend(2000..=2200);
+        let hosts = run_timed(
+            &SynKind { seqmask },
+            &[target],
+            &ports,
+            base,
+            vec![tcp_reply(
+                seqmask,
+                target.octets(),
+                81,
+                base,
+                TH_RST | TH_ACK,
+                0,
+            )],
+            20,
+            300,
+        )
+        .await;
+        let mut h = hosts.into_iter().next().expect("one host");
+        assert!(h.timed_out && h.ports.is_empty(), "{h:?}");
+        assert_eq!(h.discarded_reason, Some(Reason::Reset));
+        h.settle_liveness(false);
+        assert_eq!(h.reason, Some(Reason::Reset));
+    }
+
     /// Look up one port's resolved state on one host.
     fn port_of(hosts: &[Host], host_idx: usize, number: u16) -> &Port {
         hosts[host_idx]

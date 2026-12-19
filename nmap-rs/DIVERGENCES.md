@@ -2776,8 +2776,9 @@ removed: that one was theatre, this one is unobservable.
       partial results would be friendlier, and is not what tools reading
       nmap's output expect. The port's XML leaves out `starttime`, `endtime`
       and `<times>` for every host (the XML preamble entry). Pinned by
-      `output::tests::a_timed_out_host_is_its_header_and_the_timeout` and
-      `scan::tests::a_timed_out_host_keeps_its_liveness_reason`, and end
+      `output::tests::a_timed_out_host_is_its_header_and_the_timeout`, and
+      `a_timed_out_host_keeps_its_liveness_reason` in `scan::tests` and
+      `group::tests`, and end
       to end against 7.94 by `tests/differential/m7/host_timeout_diff.py`.
 
 - [ ] `host-timeout-enforced-at-the-deadline` (`sys::scan`, `sys::group`;

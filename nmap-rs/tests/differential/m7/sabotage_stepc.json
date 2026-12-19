@@ -441,5 +441,45 @@
     "expect": [
       "a_zero_host_timeout_is_no_bound_and_not_refused"
     ]
+  },
+  {
+    "name": "the raw engine does not stop a finished host's clock",
+    "file": "crates/sys/src/group.rs",
+    "old": "            if ctx.sched.is_done() {\n                ctx.clock.stop(clock_now);\n            } else if ctx.clock.timed_out(clock_now) {",
+    "new": "            if ctx.sched.is_done() {\n            } else if ctx.clock.timed_out(clock_now) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_host_that_finishes_stops_its_clock"
+    ]
+  },
+  {
+    "name": "a timed-out raw host loses its liveness reason",
+    "file": "crates/sys/src/group.rs",
+    "old": "            host.discarded_reason = discarded_reason;",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_timed_out_host_keeps_its_liveness_reason"
+    ]
   }
 ]

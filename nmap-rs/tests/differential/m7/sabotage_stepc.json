@@ -755,5 +755,62 @@
     "expect": [
       "output::tests::open_filtered_ports_are_summarised"
     ]
+  },
+  {
+    "name": "All N counts only the first ignored state",
+    "file": "crates/core/src/output.rs",
+    "old": "        if hidden == host.ports.len() {",
+    "new": "        if ignored[0].1 == host.ports.len() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::all_ports_ignored_across_two_states"
+    ]
+  },
+  {
+    "name": "a host with no ports gets a Ports record",
+    "file": "crates/core/src/output.rs",
+    "old": "        if !host.ports.is_empty() {\n            let ignored = match",
+    "new": "        if true {\n            let ignored = match",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_host_without_ports_has_no_ports_record"
+    ]
+  },
+  {
+    "name": "the OS fields come before the ignored state",
+    "file": "crates/core/src/output.rs",
+    "old": "                entries.join(\", \"),\n                ignored,\n                host.os.as_ref().map(os_grepable).unwrap_or_default()",
+    "new": "                entries.join(\", \"),\n                host.os.as_ref().map(os_grepable).unwrap_or_default(),\n                ignored",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::os_fields_follow_the_ignored_state"
+    ]
   }
 ]

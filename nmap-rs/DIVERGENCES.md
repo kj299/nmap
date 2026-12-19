@@ -259,8 +259,11 @@ narrower *rendering* of the same result.
       `output::tests::grepable_names_the_reverse_name_not_the_target`.
       *(Found in review round 2 of M7 cutover step c; it dated from M1.)*
 - [x] `ignored-states-output` (`core::output`; ports `output.cc:556-566`,
-      `:812-817`, `portlist.cc:747-783`) — **a host's ignored states are now
-      written as 7.94 writes them.** Three differences, all from M1. When every
+      `:812-817`, `portlist.cc:747-783`) — **the "All N scanned ports" line,
+      the grepable `Ignored State`, and which ignored states "Not shown" lists
+      and in what order, are now as 7.94 writes them.** Three differences, all
+      from M1. What still differs around them is in the five entries after
+      this one. When every
       port is in an ignored state, 7.94 says "All N scanned ports on X are in
       ignored states." before "Not shown:" (`output.cc:559-561`); the port did
       not. 7.94's grepable `Ports:` record ends with `Ignored State: STATE (N)`
@@ -277,8 +280,41 @@ narrower *rendering* of the same result.
       differential harness compares port states, not these lines, so it saw
       none of it. Pinned by `all_ports_ignored_is_said_and_recorded`,
       `ignored_states_in_grepable_and_in_count_order` and
-      `open_filtered_ports_are_summarised` in `output::tests`. *(Found in review
+      `open_filtered_ports_are_summarised`,
+      `all_ports_ignored_across_two_states`,
+      `a_host_without_ports_has_no_ports_record` and
+      `os_fields_follow_the_ignored_state` in `output::tests`. *(Found in review
       round 7 of M7 cutover step c; it dated from M1.)*
+- [ ] `open-only-keeps-possibly-open-hosts` (`core::output::host_is_reportable`;
+      ports `nmap.cc:2312`, `PortList::hasOpenPorts`) — **under `--open` the port
+      drops a host whose ports are only possibly open.** 7.94 keeps a host with
+      any port `open`, `open|filtered` or `unfiltered`; the port keeps one only
+      with an `open` port. *Measured in review round 8:* `--open -sF -Pn -n` over
+      50 silent and 10 closed loopback ports gives 7.94 the host's "All 60
+      scanned ports" line and summary, and the port nothing; `--open -sA` and
+      `-sU --open` are the same. Open.
+- [ ] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
+      **"Not shown" says "ports" for a state with one port.** 7.94 writes
+      `1 closed tcp port (conn-refused)`; the port `1 closed tcp ports`. Seen
+      only under `--open`, the one case where a state of one port is ignored.
+      *Measured in review round 8.* Open.
+- [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
+      `get_state_reason_summary`) — **an ignored state's reasons are not
+      broken down.** 7.94 writes one "Not shown" part per (reason, protocol)
+      in a state, and an `<extrareasons>` element for each inside
+      `<extraports>`; the port writes one part per state, with its first
+      port's reason, and no `<extrareasons>`. *Measured in review round 8.*
+      Open.
+- [ ] `os-too-many-matches-listed` (`core::output::os_grepable`, `cli`; ports
+      `output.cc:1875-1885`) — **when too many fingerprints match, the port
+      still lists them.** 7.94 writes no `OS:` field, no `<osmatch>` and no
+      "may be unreliable" warning then; the port writes ten names, ten
+      `<osmatch>` elements and the warning. *Measured in review round 8,*
+      `-sS -O -Pn -n -p 1-100 127.0.0.1`. Open.
+- [ ] `list-scan-empty-ports-element` (`core::output`; ports `output.cc:510`)
+      — **a host with no ports scanned, as under `-sL`, gets an empty
+      `<ports>` in XML.** 7.94 writes none (`printportoutput` returns first).
+      *Measured in review round 8.* Open.
 - [ ] `reverse-dns-unported` (`cli`, `core::output`, `cli::nse`; ports
       `targets.cc:604-605`, `nmap_dns.cc`'s `nmap_mass_rdns`) — **the port
       never looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves a

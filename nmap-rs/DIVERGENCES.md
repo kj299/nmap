@@ -302,11 +302,13 @@ narrower *rendering* of the same result.
       `open_only_drops_down_hosts_and_keeps_list_scan_hosts` in
       `output::tests`. *(Found in review
       round 8 of the ignored-state output; it dated from M1's `--open`.)*
-- [ ] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
-      **"Not shown" says "ports" for a state with one port.** 7.94 writes
-      `1 closed tcp port (conn-refused)`; the port `1 closed tcp ports`. Seen
-      only under `--open`, the one case where a state of one port is ignored.
-      *Measured in review round 8.* Open.
+- [x] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
+      **"Not shown" said "ports" for a state with one port.** 7.94 writes
+      `1 closed tcp port (conn-refused)`; the port wrote `1 closed tcp ports`.
+      Seen only under `--open`, the one case where a state of one port is
+      ignored. *Measured in review round 8* of the ignored-state output; the
+      port now chooses the word by the state's count, as C does. Pinned by
+      `output::tests::not_shown_is_singular_for_one_port`.
 - [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
       `get_state_reason_summary`) — **an ignored state's reasons are not
       broken down.** 7.94 writes one "Not shown" part per (reason, protocol)

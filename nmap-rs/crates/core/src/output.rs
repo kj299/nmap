@@ -646,11 +646,14 @@ fn render_host_normal(
         let parts: Vec<String> = ignored
             .iter()
             .map(|(st, n)| {
+                // "port" for a state of one port, as C counts the whole state
+                // (`output.cc:576`, `:598`); only `--open` ignores so few.
                 format!(
-                    "{} {} {} ports ({})",
+                    "{} {} {} port{} ({})",
                     n,
                     st.as_str(),
                     proto,
+                    if *n == 1 { "" } else { "s" },
                     ignored_reason(host, *st)
                 )
             })
@@ -2696,6 +2699,38 @@ mod tests {
             ..Default::default()
         };
         assert!(normal_group(&only_down, &verbose, None).contains("127.0.0.9 [host down]"));
+    }
+
+    /// "Not shown" says "port" for a state of one port (`output.cc:576`,
+    /// `:598`), which only `--open` ignores. *Measured:* `-sT --open -p
+    /// 20001,20051` over one open and one closed port gives 7.94
+    /// "Not shown: 1 closed tcp port (conn-refused)".
+    #[test]
+    fn not_shown_is_singular_for_one_port() {
+        let open = ScanMeta {
+            open_only: true,
+            ..meta()
+        };
+        let h = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::Open, Reason::ConnAccept, 1),
+                (PortState::Closed, Reason::ConnRefused, 1),
+                (PortState::Filtered, Reason::NoResponse, 2),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &open, None);
+        assert!(
+            normal.contains(
+                "Not shown: 2 filtered tcp ports (no-response), 1 closed tcp port (conn-refused)\n"
+            ),
+            "{normal}"
+        );
     }
 
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule

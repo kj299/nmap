@@ -869,5 +869,24 @@
     "expect": [
       "output::tests::open_only_drops_down_hosts_and_keeps_list_scan_hosts"
     ]
+  },
+  {
+    "name": "Not shown is always plural",
+    "file": "crates/core/src/output.rs",
+    "old": "                    if *n == 1 { \"\" } else { \"s\" },",
+    "new": "                    \"s\",",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::not_shown_is_singular_for_one_port"
+    ]
   }
 ]

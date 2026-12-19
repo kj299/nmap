@@ -285,14 +285,17 @@ narrower *rendering* of the same result.
       `a_host_without_ports_has_no_ports_record` and
       `os_fields_follow_the_ignored_state` in `output::tests`. *(Found in review
       round 7 of M7 cutover step c; it dated from M1.)*
-- [ ] `open-only-keeps-possibly-open-hosts` (`core::output::host_is_reportable`;
-      ports `nmap.cc:2312`, `PortList::hasOpenPorts`) — **under `--open` the port
-      drops a host whose ports are only possibly open.** 7.94 keeps a host with
-      any port `open`, `open|filtered` or `unfiltered`; the port keeps one only
-      with an `open` port. *Measured in review round 8:* `--open -sF -Pn -n` over
-      50 silent and 10 closed loopback ports gives 7.94 the host's "All 60
-      scanned ports" line and summary, and the port nothing; `--open -sA` and
-      `-sU --open` are the same. Open.
+- [x] `open-only-keeps-possibly-open-hosts` (`core::output::host_is_reportable`;
+      ports `nmap.cc:2312`, `PortList::hasOpenPorts`, `portlist.cc:856-860`) —
+      **under `--open` the port dropped a host whose ports are only possibly
+      open.** 7.94 keeps a host with any port `open`, `open|filtered` or
+      `unfiltered`; the port kept one only with an `open` port. *Measured in
+      review round 8:* `--open -sF -Pn -n` over 50 silent and 10 closed
+      loopback ports gave 7.94 the host's "All 60 scanned ports" line and
+      summary, and the port nothing; `--open -sA` and `-sU --open` were the
+      same. The port now asks what `hasOpenPorts` asks. Pinned by
+      `output::tests::open_only_keeps_a_possibly_open_host`. *(Found in review
+      round 8 of the ignored-state output; it dated from M1's `--open`.)*
 - [ ] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
       **"Not shown" says "ports" for a state with one port.** 7.94 writes
       `1 closed tcp port (conn-refused)`; the port `1 closed tcp ports`. Seen

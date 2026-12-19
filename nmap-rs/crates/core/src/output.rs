@@ -136,8 +136,10 @@ fn shown_ports<'a>(host: &'a Host, meta: &ScanMeta) -> Vec<&'a crate::model::Por
 }
 
 /// `--open` drops a host with no open ports from the report entirely
-/// (`nmap.cc:2312`). It still counts as up in the footer — the host was found,
-/// it just has nothing the operator asked to see.
+/// (`nmap.cc:2312`), where "open" is `PortList::hasOpenPorts`'s: `open`,
+/// `open|filtered` or `unfiltered` (`portlist.cc:856-860`), so a UDP, flag or
+/// ACK scan's host is kept. A dropped host still counts as up in the footer —
+/// it was found, it just has nothing the operator asked to see.
 fn host_is_reportable(host: &Host, meta: &ScanMeta) -> bool {
     // A host found down is reported only under `-v` (`nmap.cc:2153`); otherwise it
     // shows only in the closing count, and in the note about it.
@@ -149,7 +151,13 @@ fn host_is_reportable(host: &Host, meta: &ScanMeta) -> bool {
     if timed_out(host) {
         return true;
     }
-    !meta.open_only || host.ports.iter().any(|p| p.state == PortState::Open)
+    !meta.open_only
+        || host.ports.iter().any(|p| {
+            matches!(
+                p.state,
+                PortState::Open | PortState::OpenFiltered | PortState::Unfiltered
+            )
+        })
 }
 
 /// Whether `host` is reported as timed out: an up host whose budget ran out
@@ -2573,6 +2581,67 @@ mod tests {
             .expect("ignored");
         let os = grepable.find("\tOS: ").expect("os");
         assert!(ignored < os, "{grepable}");
+    }
+
+    /// `--open` keeps a host with any port `open`, `open|filtered` or
+    /// `unfiltered` (`hasOpenPorts`, `portlist.cc:856-860`), and drops one with
+    /// none. *Measured:* `--open -sF` over 50 silent and 10 closed ports, and
+    /// `--open -sA`, keep the host under 7.94.
+    #[test]
+    fn open_only_keeps_a_possibly_open_host() {
+        let open = ScanMeta {
+            open_only: true,
+            ..meta()
+        };
+        for (state, kept) in [
+            (PortState::Open, true),
+            (PortState::OpenFiltered, true),
+            (PortState::Unfiltered, true),
+            (PortState::Closed, false),
+            (PortState::Filtered, false),
+            (PortState::ClosedFiltered, false),
+        ] {
+            let h = with_ports(1, Protocol::Tcp, &[(state, Reason::NoResponse, 3)]);
+            let results = ScanResults {
+                hosts: vec![h],
+                ..Default::default()
+            };
+            let normal = normal_group(&results, &open, None);
+            assert_eq!(
+                normal.contains("Nmap scan report"),
+                kept,
+                "{state:?}: {normal}"
+            );
+            assert_eq!(
+                grepable_group(&results, &open, None).contains("Host: "),
+                kept,
+                "{state:?}"
+            );
+            assert_eq!(
+                xml_group(&results, &open, None).contains("<host"),
+                kept,
+                "{state:?}"
+            );
+        }
+        // A flag scan's host, every port ignored but the possibly-open ones:
+        // 7.94 keeps it and lists them.
+        let flag = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::OpenFiltered, Reason::NoResponse, 50),
+                (PortState::Closed, Reason::Reset, 10),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![flag],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &open, None);
+        assert!(
+            normal.contains("Nmap scan report for 127.0.0.1"),
+            "{normal}"
+        );
     }
 
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule

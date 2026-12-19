@@ -812,5 +812,24 @@
     "expect": [
       "output::tests::os_fields_follow_the_ignored_state"
     ]
+  },
+  {
+    "name": "--open keeps only a host with an open port",
+    "file": "crates/core/src/output.rs",
+    "old": "                PortState::Open | PortState::OpenFiltered | PortState::Unfiltered\n",
+    "new": "                PortState::Open\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::open_only_keeps_a_possibly_open_host"
+    ]
   }
 ]

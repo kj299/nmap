@@ -2509,6 +2509,72 @@ mod tests {
         assert!(filtered < closed, "{xml}");
     }
 
+    /// Every port ignored across two states, a flag scan's usual result
+    /// (*measured*, `-sX` over 50 silent and 60 closed ports): 7.94 still says
+    /// "All N scanned ports", counting both, and its grepable `Ports:` record
+    /// has no `Ignored State`, which holds only one.
+    #[test]
+    fn all_ports_ignored_across_two_states() {
+        let h = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::OpenFiltered, Reason::NoResponse, 50),
+                (PortState::Closed, Reason::Reset, 60),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &meta(), None);
+        assert!(
+            normal.contains(
+                "All 110 scanned ports on 127.0.0.1 are in ignored states.\n\
+             Not shown: 60 closed tcp ports (reset), 50 open|filtered tcp ports (no-response)\n"
+            ),
+            "{normal}"
+        );
+        assert!(grepable_group(&results, &meta(), None).ends_with("\tPorts: \n"));
+    }
+
+    /// A host with no ports scanned, a list scan's, has no `Ports:` record:
+    /// 7.94 writes a list-scan host's header and nothing more
+    /// (`nmap.cc:2123-2134`), and `printportoutput` returns before the record
+    /// for any other host with no ports (`output.cc:510`).
+    #[test]
+    fn a_host_without_ports_has_no_ports_record() {
+        let results = ScanResults {
+            hosts: vec![Host::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                HostState::Unknown,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            grepable_group(&results, &meta(), None),
+            "Host: 127.0.0.1 ()\tStatus: Unknown\n"
+        );
+    }
+
+    /// The OS fields follow the ignored state on the `Ports:` record, as
+    /// `printportoutput` writes before `printosscanoutput` does.
+    #[test]
+    fn os_fields_follow_the_ignored_state() {
+        let mut h = with_ports(1, Protocol::Tcp, &[(PortState::Closed, Reason::Reset, 30)]);
+        h.os = Some(os_report());
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let grepable = grepable_group(&results, &meta(), None);
+        let ignored = grepable
+            .find("\tIgnored State: closed (30)")
+            .expect("ignored");
+        let os = grepable.find("\tOS: ").expect("os");
+        assert!(ignored < os, "{grepable}");
+    }
+
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule
     /// summarises like any other state (*measured*, `-sU -Pn -n` over 30
     /// silent loopback ports and 11 closed): "Not shown: 30 open|filtered udp

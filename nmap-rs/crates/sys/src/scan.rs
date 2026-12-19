@@ -568,6 +568,7 @@ mod tests {
     /// out near its budget, its ports discarded (D3), and the scan ends then,
     /// not when the ports would have run out (D4): 3,000 ports at 20 ms apart
     /// is a minute; the budget is 300 ms.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_past_its_budget_times_out_at_the_deadline() {
         let mut c = cfg((1..=3000).collect());
@@ -596,6 +597,7 @@ mod tests {
     }
 
     /// A budget the scan fits in changes nothing.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_within_its_budget_is_reported_whole() {
         let mut c = cfg(vec![1, 2, 3]);
@@ -610,6 +612,7 @@ mod tests {
     /// Q4: a host that finishes inside its budget is kept, however small the
     /// budget (7.94 keeps a one-port host under `--host-timeout 1ms`). Here
     /// 50 ms, so a loaded machine does not make the test flaky.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_small_budget_that_is_met_keeps_the_host() {
         let mut c = cfg(vec![1]);
@@ -622,6 +625,7 @@ mod tests {
 
     /// With no budget (the default) a host never times out, and its clock has
     /// none.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn no_budget_no_timeout() {
         let mut c = cfg(vec![1, 2]);
@@ -636,6 +640,7 @@ mod tests {
     /// Each host has its own clock, started at its own first probe: of two
     /// hosts under the same budget and delay, both time out, and the group
     /// ends near one budget, not two.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn each_host_has_its_own_clock() {
         let mut c = cfg((1..=2000).collect());
@@ -680,6 +685,7 @@ mod tests {
     /// not when its group ends: a one-port host sharing a group with a slow
     /// one has spent a moment, not the slow host's time, and is not out of a
     /// budget the slow host's scan alone would exceed.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_that_finishes_stops_its_clock() {
         let mut ctxs = vec![
@@ -707,6 +713,7 @@ mod tests {
     /// sends all its ports before the second sends any, so the second has
     /// used a moment, not the first host's whole scan. (Milliseconds, as
     /// `start_time` is whole seconds, like 7.94's `StartTime`.)
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_host_clock_starts_at_its_first_probe() {
         let mut ctxs = vec![
@@ -769,6 +776,7 @@ mod tests {
 
     /// A timed-out host keeps why it is up, the first port that answered,
     /// when its ports are dropped (D3), so `--reason` without `-Pn` can say it.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_timed_out_host_keeps_its_liveness_reason() {
         let mut c = cfg((1..=3000).collect());
@@ -834,6 +842,7 @@ mod tests {
 
     /// D4 in flight: a probe still out at its host's deadline is cancelled
     /// then, not left to its own timeout (5 s here; the listener drops its SYN).
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_probe_in_flight_at_the_deadline_is_cancelled() {
         let (_listener, _filler, port) = a_full_listener();
@@ -851,6 +860,7 @@ mod tests {
     /// D4 between probes: a host waiting out a `--scan-delay` longer than its
     /// budget is retired at its deadline, not when the delay ends: three
     /// closed ports 5 s apart, a 300 ms budget.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_long_scan_delay_does_not_outlast_the_budget() {
         let mut c = cfg(vec![1, 2, 3]);

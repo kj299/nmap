@@ -740,8 +740,8 @@
   {
     "name": "open|filtered is left out of the summary",
     "file": "crates/core/src/output.rs",
-    "old": "        PortState::OpenFiltered,\n        PortState::ClosedFiltered,\n    ];",
-    "new": "        PortState::ClosedFiltered,\n    ];",
+    "old": "    const STATES: [PortState; 5] = [\n        PortState::Closed,\n        PortState::Filtered,\n        PortState::Unfiltered,\n        PortState::OpenFiltered,\n        PortState::ClosedFiltered,\n    ];",
+    "new": "    const STATES: [PortState; 4] = [\n        PortState::Closed,\n        PortState::Filtered,\n        PortState::Unfiltered,\n        PortState::ClosedFiltered,\n    ];",
     "cmd": [
       "cargo",
       "test",

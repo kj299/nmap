@@ -32,6 +32,7 @@ use nmap_core::build::{BuildError, Ipv4Spec, Ipv6Spec, PacketOverrides, ProbeSpe
 use nmap_core::classify::{default_port_state, ScanType};
 use nmap_core::engine::{GroupScheduler, HostScheduler, Probe};
 use nmap_core::flagscan::{build_flag_probe, flags_for, match_flag_response, FlagMatchCtx};
+use nmap_core::hosttimeout::Timeval;
 use nmap_core::ipfamily::IpFamily;
 use nmap_core::model::{Host, HostState, Port, PortState, Protocol, Reason};
 use nmap_core::payload::UdpPayloads;
@@ -482,44 +483,48 @@ where
     let end = crate::hostclock::now();
     Ok(ctxs
         .into_iter()
-        .map(|mut ctx| {
-            // As at output in 7.94 (`nmap.cc:2296`): a host is out of time on
-            // its total, whether it was retired in the loop or its last result
-            // came in past the deadline. Its partial results are discarded (D3).
-            ctx.clock.stop(end);
-            let timed_out = ctx.timed_out || ctx.clock.timed_out(end);
-            // Liveness from what answered, before the results are dropped: a
-            // host that replied and then ran out of time is up and skipped, as
-            // in 7.94, not down.
-            let up = ctx
-                .finals
-                .iter()
-                .any(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered));
-            // Kept for a timed-out host: why it is up (`Host::discarded_reason`).
-            let mut answered: Vec<_> = ctx.finals.iter().collect();
-            answered.sort_by_key(|f| f.0);
-            let discarded_reason = answered
-                .into_iter()
-                .find(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered))
-                .map(|f| f.2)
-                .filter(|_| timed_out);
-            if timed_out {
-                ctx.finals.clear();
-            }
-            let mut host = Host::new(
-                ctx.target.into(),
-                if up { HostState::Up } else { HostState::Down },
-            );
-            host.discarded_reason = discarded_reason;
-            for (port, state, reason) in ctx.finals.drain(..) {
-                host.ports.push(Port::new(port, proto, state, reason));
-            }
-            host.ports.sort_by_key(|p| (p.protocol, p.number));
-            host.clock = ctx.clock;
-            host.timed_out = timed_out;
-            host
-        })
+        .map(|ctx| finish_host(ctx, proto, end))
         .collect())
+}
+
+/// A host as the scan leaves it at `end`. As at output in 7.94 (`nmap.cc:2296`):
+/// a host is out of time on its total, whether it was retired in the loop or its
+/// last result came in past the deadline. Its partial results are discarded (D3).
+fn finish_host<A: Into<IpAddr>>(mut ctx: HostCtx<A>, proto: Protocol, end: Timeval) -> Host {
+    ctx.clock.stop(end);
+    let timed_out = ctx.timed_out || ctx.clock.timed_out(end);
+    // Liveness from what answered, before the results are dropped: a host that
+    // replied and then ran out of time is up and skipped, as in 7.94, not down.
+    // One cut off before anything answered is down: with no discovery ping, its
+    // ports are all there is to judge it by
+    // (`host-timeout-before-any-answer-is-down`).
+    let up = ctx
+        .finals
+        .iter()
+        .any(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered));
+    // Kept for a timed-out host: why it is up (`Host::discarded_reason`).
+    let mut answered: Vec<_> = ctx.finals.iter().collect();
+    answered.sort_by_key(|f| f.0);
+    let discarded_reason = answered
+        .into_iter()
+        .find(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered))
+        .map(|f| f.2)
+        .filter(|_| timed_out);
+    if timed_out {
+        ctx.finals.clear();
+    }
+    let mut host = Host::new(
+        ctx.target.into(),
+        if up { HostState::Up } else { HostState::Down },
+    );
+    host.discarded_reason = discarded_reason;
+    for (port, state, reason) in ctx.finals.drain(..) {
+        host.ports.push(Port::new(port, proto, state, reason));
+    }
+    host.ports.sort_by_key(|p| (p.protocol, p.number));
+    host.clock = ctx.clock;
+    host.timed_out = timed_out;
+    host
 }
 
 impl<A> HostCtx<A> {
@@ -1365,6 +1370,18 @@ mod tests {
         let mut params = TimingParams::for_template(TimingTemplate::Insane);
         params.scan_delay_ms = scan_delay_ms;
         params.host_timeout_ms = host_timeout_ms;
+        run_params(kind, targets, ports, base, frames, params).await
+    }
+
+    /// `run` with the test's own timing parameters, from `-T5`'s.
+    async fn run_params<K: RawScanKind>(
+        kind: &K,
+        targets: &[Ipv4Addr],
+        ports: &[u16],
+        base: u16,
+        frames: Vec<Vec<u8>>,
+        params: TimingParams,
+    ) -> Vec<Host> {
         group_scan(
             Ipv4Addr::from(US),
             targets,
@@ -1473,6 +1490,167 @@ mod tests {
         .await;
         assert!(!hosts[0].timed_out);
         assert_eq!(hosts[0].ports.len(), 2);
+    }
+
+    /// A host's clock stops when its last port resolves (`scan_engine.cc:1202`),
+    /// not when the group ends: of two hosts, one answering at once and one
+    /// silent, the first has spent a moment, not the silent host's wait.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_host_that_finishes_stops_its_clock() {
+        let seqmask = 0x1357_9BDF;
+        let base = 40000u16;
+        let fast = Ipv4Addr::new(127, 0, 0, 2);
+        let hosts = run_timed(
+            &SynKind { seqmask },
+            &[fast, Ipv4Addr::new(127, 0, 0, 3)],
+            &[81],
+            base,
+            vec![tcp_reply(
+                seqmask,
+                fast.octets(),
+                81,
+                base,
+                TH_RST | TH_ACK,
+                0,
+            )],
+            0,
+            60_000,
+        )
+        .await;
+        let now = crate::hostclock::now();
+        let (fast_ms, silent_ms) = (hosts[0].clock.used_ms(now), hosts[1].clock.used_ms(now));
+        assert_eq!(hosts[0].ports.len(), 1, "{:?}", hosts[0]);
+        assert!(!hosts[0].clock.is_running() && !hosts[1].clock.is_running());
+        assert!(
+            silent_ms >= 20,
+            "the silent host waited out its probe: {silent_ms} ms"
+        );
+        assert!(
+            fast_ms.saturating_mul(4) < silent_ms,
+            "the answering host used {fast_ms} ms, the silent one {silent_ms} ms"
+        );
+    }
+
+    /// A host that answered and then ran out of time keeps why it is up, the
+    /// port that answered, when its ports are dropped (D3), so `--reason`
+    /// without `-Pn` can still say it.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_timed_out_host_keeps_its_liveness_reason() {
+        let seqmask = 0x5555_AAAA;
+        let base = 40000u16;
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let mut ports = vec![81];
+        ports.extend(2000..=2200);
+        let hosts = run_timed(
+            &SynKind { seqmask },
+            &[target],
+            &ports,
+            base,
+            vec![tcp_reply(
+                seqmask,
+                target.octets(),
+                81,
+                base,
+                TH_RST | TH_ACK,
+                0,
+            )],
+            20,
+            300,
+        )
+        .await;
+        let mut h = hosts.into_iter().next().expect("one host");
+        assert!(h.timed_out && h.ports.is_empty(), "{h:?}");
+        assert_eq!(h.discarded_reason, Some(Reason::Reset));
+        h.settle_liveness(false);
+        assert_eq!(h.reason, Some(Reason::Reset));
+    }
+
+    /// D4 between probes: a silent host waiting out a `--scan-delay` longer than
+    /// its budget is retired at its deadline, not when the delay ends or its
+    /// probe times out (10 s and 20 s here; the budget is 300 ms).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_long_scan_delay_does_not_outlast_the_budget() {
+        let mut params = TimingParams::for_template(TimingTemplate::Insane);
+        params.scan_delay_ms = 10_000;
+        params.host_timeout_ms = 300;
+        params.initial_rtt_timeout_ms = 20_000;
+        params.max_rtt_timeout_ms = 20_000;
+        let started = Instant::now();
+        let hosts = run_params(
+            &SynKind { seqmask: 1 },
+            &[Ipv4Addr::new(127, 0, 0, 2)],
+            &[1, 2, 3],
+            40000,
+            Vec::new(),
+            params,
+        )
+        .await;
+        let took = started.elapsed();
+        assert!(hosts[0].timed_out, "{:?}", hosts[0]);
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+        assert!(took >= Duration::from_millis(300), "took {took:?}");
+    }
+
+    fn tv(sec: i64) -> Timeval {
+        Timeval { sec, usec: 0 }
+    }
+
+    /// A host context as the loop leaves it, for `finish_host`.
+    fn ended(budget_ms: u64, finals: Vec<(u16, PortState, Reason)>) -> HostCtx<Ipv4Addr> {
+        let mut clock = nmap_core::hosttimeout::HostClock::new(budget_ms);
+        clock.start(tv(100));
+        clock.stop(tv(101));
+        HostCtx {
+            sched: HostScheduler::new(&[80], TimingTemplate::Normal),
+            target: Ipv4Addr::new(127, 0, 0, 2),
+            finals,
+            clock,
+            timed_out: false,
+            next_send_us: 0,
+        }
+    }
+
+    /// The verdict at the end is on the total (`nmap.cc:2296`): a host whose
+    /// clock came to more than its budget is timed out though it finished in
+    /// the loop, up from the port that answered, its ports dropped (D3) and
+    /// that port's reason kept; within its budget it is kept whole.
+    #[test]
+    fn a_host_is_judged_at_the_end_on_its_total() {
+        for (budget, out) in [(500, true), (5000, false)] {
+            let c = ended(budget, vec![(80, PortState::Closed, Reason::Reset)]);
+            let h = finish_host(c, Protocol::Tcp, tv(102));
+            assert_eq!(h.timed_out, out, "budget {budget}");
+            assert_eq!(h.state, HostState::Up);
+            assert_eq!(h.ports.len(), usize::from(!out));
+            assert_eq!(h.discarded_reason, out.then_some(Reason::Reset));
+            assert_eq!(h.clock.used_ms(tv(103)), 1000, "stopped, not charged on");
+        }
+    }
+
+    /// A host cut off before any port answered is down, with nothing to say
+    /// why it would be up: without a discovery ping its ports are all the port
+    /// judges it by (`host-timeout-before-any-answer-is-down`).
+    #[test]
+    fn a_host_cut_off_before_any_answer_is_down() {
+        let mut c = ended(500, vec![(80, PortState::Filtered, Reason::NoResponse)]);
+        c.timed_out = true;
+        let h = finish_host(c, Protocol::Tcp, tv(102));
+        assert!(h.timed_out);
+        assert_eq!(h.state, HostState::Down);
+        assert_eq!(h.discarded_reason, None);
+        assert!(h.ports.is_empty());
     }
 
     /// Look up one port's resolved state on one host.

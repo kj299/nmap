@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use std::collections::HashMap;
 
 use nmap_core::engine::{GroupScheduler, HostScheduler, Probe, RateLimiter, RateVerdict};
-use nmap_core::hosttimeout::HostClock;
+use nmap_core::hosttimeout::{HostClock, Timeval};
 use nmap_core::model::{Host, HostState, Port, PortState, Protocol, Reason, ScanResults};
 use nmap_core::timing::{TimingParams, TimingTemplate};
 use tokio::task::{AbortHandle, Id, JoinSet};
@@ -122,29 +122,33 @@ pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> Sca
 
     let mut results = ScanResults::new();
     let end = hostclock::now();
-    for mut ctx in ctxs {
-        // A host that finished in the loop has its clock stopped there; one
-        // whose last result came in after its deadline is out of time all the
-        // same, as 7.94 judges at output on the total (`nmap.cc:2296`).
-        ctx.host.clock.stop(end);
-        if ctx.host.clock.timed_out(end) {
-            ctx.host.timed_out = true;
-        }
-        // A timed-out host's partial results are discarded (decision D3).
-        // Its liveness reason is kept: the first port that answered.
-        if ctx.host.timed_out {
-            ctx.host.discarded_reason = first_answer(&ctx.finals);
-            ctx.finals.clear();
-        }
-        for (port, state, reason) in ctx.finals.drain(..) {
-            ctx.host
-                .ports
-                .push(Port::new(port, Protocol::Tcp, state, reason));
-        }
-        ctx.host.ports.sort_by_key(|p| (p.protocol, p.number));
-        results.hosts.push(ctx.host);
-    }
     results
+        .hosts
+        .extend(ctxs.into_iter().map(|ctx| finish_host(ctx, end)));
+    results
+}
+
+/// A host as the scan leaves it at `end`. One that finished in the loop has its
+/// clock stopped there; one whose last result came in after its deadline is out
+/// of time all the same, as 7.94 judges at output on the total (`nmap.cc:2296`).
+/// A timed-out host's partial results are discarded (decision D3), and its
+/// liveness reason kept: the first port that answered.
+fn finish_host(mut ctx: HostCtx, end: Timeval) -> Host {
+    ctx.host.clock.stop(end);
+    if ctx.host.clock.timed_out(end) {
+        ctx.host.timed_out = true;
+    }
+    if ctx.host.timed_out {
+        ctx.host.discarded_reason = first_answer(&ctx.finals);
+        ctx.finals.clear();
+    }
+    for (port, state, reason) in ctx.finals.drain(..) {
+        ctx.host
+            .ports
+            .push(Port::new(port, Protocol::Tcp, state, reason));
+    }
+    ctx.host.ports.sort_by_key(|p| (p.protocol, p.number));
+    ctx.host
 }
 
 /// The reason of the first port in `finals` that answered (not one of the two
@@ -776,6 +780,88 @@ mod tests {
         assert_eq!(h.discarded_reason, Some(Reason::ConnRefused));
         h.settle_liveness(false);
         assert_eq!(h.reason, Some(Reason::ConnRefused));
+    }
+
+    fn tv(sec: i64) -> Timeval {
+        Timeval { sec, usec: 0 }
+    }
+
+    /// The verdict at the end is on the total (`nmap.cc:2296`): a host whose
+    /// clock came to more than its budget is timed out though it finished in
+    /// the loop, its ports dropped (D3) and its liveness reason kept; within
+    /// its budget it is kept whole. Its clock is stopped either way.
+    #[test]
+    fn a_host_is_judged_at_the_end_on_its_total() {
+        for (budget, out) in [(500, true), (5000, false)] {
+            let mut c = ctx(Ipv4Addr::LOCALHOST, &[80], budget, 0);
+            c.host.clock.start(tv(100));
+            c.host.clock.stop(tv(101));
+            c.host.state = HostState::Up;
+            c.finals.push((80, PortState::Closed, Reason::ConnRefused));
+            let h = finish_host(c, tv(102));
+            assert_eq!(h.timed_out, out, "budget {budget}");
+            assert_eq!(h.ports.len(), usize::from(!out));
+            assert_eq!(h.discarded_reason, out.then_some(Reason::ConnRefused));
+            assert_eq!(h.clock.used_ms(tv(103)), 1000, "stopped, not charged on");
+        }
+    }
+
+    /// A clock still running at the end is stopped there and judged on it.
+    #[test]
+    fn a_running_clock_is_stopped_and_judged_at_the_end() {
+        let mut c = ctx(Ipv4Addr::LOCALHOST, &[80], 500, 0);
+        c.host.clock.start(tv(100));
+        let h = finish_host(c, tv(101));
+        assert!(h.timed_out);
+        assert!(!h.clock.is_running());
+        assert_eq!(h.clock.used_ms(tv(105)), 1000);
+    }
+
+    /// A listener whose one place in its accept queue is taken, so a SYN to it
+    /// goes unanswered and a connect to it waits out its timeout.
+    fn a_full_listener() -> (socket2::Socket, std::net::TcpStream, u16) {
+        use socket2::{Domain, Socket, Type};
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        listener
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+            .unwrap();
+        listener.listen(0).unwrap();
+        let port = listener.local_addr().unwrap().as_socket().unwrap().port();
+        let filler = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        (listener, filler, port)
+    }
+
+    /// D4 in flight: a probe still out at its host's deadline is cancelled
+    /// then, not left to its own timeout (5 s here; the listener drops its SYN).
+    #[tokio::test]
+    async fn a_probe_in_flight_at_the_deadline_is_cancelled() {
+        let (_listener, _filler, port) = a_full_listener();
+        let mut c = cfg(vec![port]);
+        c.params.initial_rtt_timeout_ms = 5000;
+        c.params.max_rtt_timeout_ms = 10_000;
+        c.params.host_timeout_ms = 200;
+        let started = Instant::now();
+        let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
+        let took = started.elapsed();
+        assert!(results.hosts[0].timed_out, "{:?}", results.hosts[0]);
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    /// D4 between probes: a host waiting out a `--scan-delay` longer than its
+    /// budget is retired at its deadline, not when the delay ends: three
+    /// closed ports 5 s apart, a 300 ms budget.
+    #[tokio::test]
+    async fn a_long_scan_delay_does_not_outlast_the_budget() {
+        let mut c = cfg(vec![1, 2, 3]);
+        c.params.scan_delay_ms = 5000;
+        c.params.host_timeout_ms = 300;
+        let started = Instant::now();
+        let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
+        let took = started.elapsed();
+        assert!(results.hosts[0].timed_out, "{:?}", results.hosts[0]);
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+        assert!(took >= Duration::from_millis(300), "took {took:?}");
     }
 
     #[test]

@@ -441,5 +441,202 @@
     "expect": [
       "a_zero_host_timeout_is_no_bound_and_not_refused"
     ]
+  },
+  {
+    "name": "the raw engine does not stop a finished host's clock",
+    "file": "crates/sys/src/group.rs",
+    "old": "            if ctx.sched.is_done() {\n                ctx.clock.stop(clock_now);\n            } else if ctx.clock.timed_out(clock_now) {",
+    "new": "            if ctx.sched.is_done() {\n            } else if ctx.clock.timed_out(clock_now) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_host_that_finishes_stops_its_clock"
+    ]
+  },
+  {
+    "name": "a timed-out raw host loses its liveness reason",
+    "file": "crates/sys/src/group.rs",
+    "old": "            host.discarded_reason = discarded_reason;",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_timed_out_host_keeps_its_liveness_reason"
+    ]
+  },
+  {
+    "name": "the connect engine's waits are not bounded by a host's deadline",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        let deadline = earliest_deadline(ctxs);",
+    "new": "        let deadline: Option<i64> = None;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_long_scan_delay_does_not_outlast_the_budget",
+      "scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled"
+    ]
+  },
+  {
+    "name": "the connect engine waits out a probe in flight past its host's deadline",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        let joined = match deadline {",
+    "new": "        let joined = match None::<i64> {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled"
+    ]
+  },
+  {
+    "name": "the connect engine does not judge a finished host on its total",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if ctx.host.clock.timed_out(end) {\n        ctx.host.timed_out = true;\n    }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_host_is_judged_at_the_end_on_its_total",
+      "scan::tests::a_running_clock_is_stopped_and_judged_at_the_end"
+    ]
+  },
+  {
+    "name": "the raw engine's waits are not bounded by a host's deadline",
+    "file": "crates/sys/src/group.rs",
+    "old": ".filter_map(move |c| c.clock.micros_until_timeout(clock_now))",
+    "new": ".filter_map(move |c| c.clock.micros_until_timeout(clock_now).filter(|_| false))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_long_scan_delay_does_not_outlast_the_budget"
+    ]
+  },
+  {
+    "name": "the raw engine does not judge a finished host on its total",
+    "file": "crates/sys/src/group.rs",
+    "old": "    let timed_out = ctx.timed_out || ctx.clock.timed_out(end);",
+    "new": "    let timed_out = ctx.timed_out;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_host_is_judged_at_the_end_on_its_total"
+    ]
+  },
+  {
+    "name": "a raw host cut off before any answer is made up",
+    "file": "crates/sys/src/group.rs",
+    "old": "        if up { HostState::Up } else { HostState::Down },",
+    "new": "        if up || timed_out { HostState::Up } else { HostState::Down },",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_host_cut_off_before_any_answer_is_down"
+    ]
+  },
+  {
+    "name": "a down host that timed out is reported as timed out",
+    "file": "crates/core/src/output.rs",
+    "old": "    host.timed_out && host.state == crate::model::HostState::Up",
+    "new": "    host.timed_out",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_timed_out_host_found_down_is_reported_down"
+    ]
+  },
+  {
+    "name": "grepable names a host by its target name",
+    "file": "crates/core/src/output.rs",
+    "old": "        let rdns = \"\";",
+    "new": "        let rdns = host.hostname.as_deref().unwrap_or(\"\");",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::grepable_names_the_reverse_name_not_the_target"
+    ]
   }
 ]

@@ -802,18 +802,19 @@ pub fn grepable_group(
         if !host_is_reportable(host, meta) {
             continue;
         }
-        let hostname = host.hostname.as_deref().unwrap_or("");
+        // The name in parentheses is C's `HostName()`, the reverse-DNS name
+        // (`output.cc:514`, `:1464`; `nmap.cc:2308`), not the name the target
+        // was given by, which only the normal and XML reports carry. The port
+        // does no reverse lookup (the `-n` carve-out, `options`), so it is
+        // empty, as 7.94's is under `-n` (`grepable-name-is-the-reverse-name`).
+        let rdns = "";
         let status = match host.state {
             crate::model::HostState::Up => "Up",
             crate::model::HostState::Down => "Down",
             // C emits `Status: Unknown` for a list scan.
             crate::model::HostState::Unknown => "Unknown",
         };
-        let _ = writeln!(
-            out,
-            "Host: {} ({})\tStatus: {}",
-            host.address, hostname, status
-        );
+        let _ = writeln!(out, "Host: {} ({})\tStatus: {}", host.address, rdns, status);
         // A down host is its status record alone (`write_host_status`): it was not
         // scanned, so has no `Ports:` record, even if a probe the scan sent before
         // finding it down left a port behind.
@@ -823,11 +824,7 @@ pub fn grepable_group(
         // A timed-out host is a second status record instead of its ports
         // (`nmap.cc:2308`).
         if timed_out(host) {
-            let _ = writeln!(
-                out,
-                "Host: {} ({})\tStatus: Timeout",
-                host.address, hostname
-            );
+            let _ = writeln!(out, "Host: {} ({})\tStatus: Timeout", host.address, rdns);
             continue;
         }
 
@@ -874,7 +871,7 @@ pub fn grepable_group(
                 out,
                 "Host: {} ({})\tPorts: {}{}",
                 host.address,
-                hostname,
+                rdns,
                 entries.join(", "),
                 host.os.as_ref().map(os_grepable).unwrap_or_default()
             );
@@ -882,13 +879,7 @@ pub fn grepable_group(
             // nmap appends the OS fields to the record it is already building, which is
             // the `Ports:` line. With nothing shown there is no such line, so the fields
             // get their own record rather than being dropped.
-            let _ = writeln!(
-                out,
-                "Host: {} ({}){}",
-                host.address,
-                hostname,
-                os_grepable(os)
-            );
+            let _ = writeln!(out, "Host: {} ({}){}", host.address, rdns, os_grepable(os));
         }
     }
     out
@@ -2388,6 +2379,92 @@ mod tests {
     /// not applied to it, and still counted up. The port's own differences are
     /// the ledgered ones: no latency, and no `reason`, `<times>` or start and end
     /// times in XML.
+    /// Grepable output names a host by its reverse-DNS name, C's `HostName()`
+    /// (`output.cc:514`, `:1464`; `nmap.cc:2308`), which the port never looks
+    /// up: `()`, as 7.94 writes under `-n`, though the target was given by
+    /// name. The normal and XML reports name it as it was given.
+    #[test]
+    fn grepable_names_the_reverse_name_not_the_target() {
+        let named = |state: HostState, timed_out: bool| {
+            let mut h = Host::new(IpAddr::V4(Ipv4Addr::LOCALHOST), state);
+            h.hostname = Some("localhost".to_string());
+            h.ports.push(Port::new(
+                22,
+                Protocol::Tcp,
+                PortState::Closed,
+                Reason::ConnRefused,
+            ));
+            h.timed_out = timed_out;
+            h
+        };
+        let verbose = ScanMeta {
+            verbose: 1,
+            ..meta()
+        };
+        for (state, timed_out, records) in [
+            (
+                HostState::Up,
+                false,
+                ["Status: Up", "Ports: 22/closed/tcp//"].as_slice(),
+            ),
+            (
+                HostState::Up,
+                true,
+                ["Status: Up", "Status: Timeout"].as_slice(),
+            ),
+            (HostState::Down, false, ["Status: Down"].as_slice()),
+        ] {
+            let results = ScanResults {
+                hosts: vec![named(state, timed_out)],
+                ..Default::default()
+            };
+            let grepable = grepable_group(&results, &verbose, None);
+            let got: Vec<&str> = grepable.lines().collect();
+            assert_eq!(got.len(), records.len(), "{grepable}");
+            for (line, record) in got.iter().zip(records) {
+                assert!(
+                    line.starts_with(&format!("Host: 127.0.0.1 ()\t{record}")),
+                    "{grepable}"
+                );
+            }
+            assert!(
+                normal_group(&results, &verbose, None)
+                    .starts_with("Nmap scan report for localhost (127.0.0.1)"),
+                "the normal report names it as given"
+            );
+        }
+    }
+
+    /// A host cut off before any port answered was never found up: without a
+    /// discovery ping the port judges a host by its ports (IPv6 scans D1), so
+    /// it is reported down, as any host is that nothing answered, and not as
+    /// timed out (`host-timeout-before-any-answer-is-down`).
+    #[test]
+    fn a_timed_out_host_found_down_is_reported_down() {
+        let mut h = Host::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), HostState::Down);
+        h.reason = Some(Reason::NoResponse);
+        h.timed_out = true;
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let verbose = ScanMeta {
+            verbose: 1,
+            ..meta()
+        };
+        let normal = normal_group(&results, &verbose, None);
+        assert_eq!(normal, "Nmap scan report for 127.0.0.2 [host down]\n");
+        assert_eq!(
+            grepable_group(&results, &verbose, None),
+            "Host: 127.0.0.2 ()\tStatus: Down\n"
+        );
+        let xml = xml_group(&results, &verbose, None);
+        assert!(!xml.contains("timedout"), "{xml}");
+        assert!(xml.contains("<status state=\"down\""), "{xml}");
+        let t = RunTotals::of(&results);
+        assert_eq!((t.up, t.down), (0, 1));
+    }
+
     #[test]
     fn a_timed_out_host_is_its_header_and_the_timeout() {
         let timed = |last: u8| {

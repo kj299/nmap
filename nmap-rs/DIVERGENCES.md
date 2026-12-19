@@ -293,8 +293,14 @@ narrower *rendering* of the same result.
       review round 8:* `--open -sF -Pn -n` over 50 silent and 10 closed
       loopback ports gave 7.94 the host's "All 60 scanned ports" line and
       summary, and the port nothing; `--open -sA` and `-sU --open` were the
-      same. The port now asks what `hasOpenPorts` asks. Pinned by
-      `output::tests::open_only_keeps_a_possibly_open_host`. *(Found in review
+      same. The port now asks what `hasOpenPorts` asks, of an up host only:
+      a down host is never reported under `--open`, even under `-v`
+      (`nmap.cc:2152-2153`; 7.94 never port-scans it, so it has no port to
+      find), and a list-scan host always is (`nmap.cc:2123-2125`), where the
+      port had dropped it: `-n -sL --open 127.0.0.1` reported nothing here.
+      Pinned by `open_only_keeps_a_possibly_open_host` and
+      `open_only_drops_down_hosts_and_keeps_list_scan_hosts` in
+      `output::tests`. *(Found in review
       round 8 of the ignored-state output; it dated from M1's `--open`.)*
 - [ ] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
       **"Not shown" says "ports" for a state with one port.** 7.94 writes

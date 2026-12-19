@@ -141,10 +141,17 @@ fn shown_ports<'a>(host: &'a Host, meta: &ScanMeta) -> Vec<&'a crate::model::Por
 /// ACK scan's host is kept. A dropped host still counts as up in the footer —
 /// it was found, it just has nothing the operator asked to see.
 fn host_is_reportable(host: &Host, meta: &ScanMeta) -> bool {
-    // A host found down is reported only under `-v` (`nmap.cc:2153`); otherwise it
-    // shows only in the closing count, and in the note about it.
-    if host.state == crate::model::HostState::Down && meta.verbose == 0 {
-        return false;
+    // A host found down is reported only under `-v`, and never under `--open`
+    // (`nmap.cc:2152-2153`): 7.94 does not port-scan a down host, so it has no
+    // port for `hasOpenPorts` to find, whatever ports the port's scan left on
+    // it. Otherwise it shows only in the closing count, and in the note about it.
+    if host.state == crate::model::HostState::Down {
+        return meta.verbose > 0 && !meta.open_only;
+    }
+    // A list-scan host is up to 7.94 and reported whatever `--open` says
+    // (`nmap.cc:2123-2125`): it has no ports to filter on.
+    if host.state == crate::model::HostState::Unknown {
+        return true;
     }
     // A timed-out host is reported whatever `--open` says: C tests `--open` only
     // on the hosts that did not time out (`nmap.cc:2296`, `:2312`).
@@ -2623,8 +2630,8 @@ mod tests {
                 "{state:?}"
             );
         }
-        // A flag scan's host, every port ignored but the possibly-open ones:
-        // 7.94 keeps it and lists them.
+        // A flag scan's host, every port in an ignored state: 7.94 keeps it,
+        // and summarises the 50 `open|filtered` ports, past the 25 it lists.
         let flag = with_ports(
             1,
             Protocol::Tcp,
@@ -2642,6 +2649,53 @@ mod tests {
             normal.contains("Nmap scan report for 127.0.0.1"),
             "{normal}"
         );
+    }
+
+    /// Under `--open` a down host is never reported, even under `-v` and even
+    /// with `open|filtered` ports left by a scan that found it down
+    /// (`nmap.cc:2152-2153`); a list-scan host always is (`nmap.cc:2123-2125`).
+    /// *Measured:* `-n -sL --open 127.0.0.1` reports the host under 7.94.
+    #[test]
+    fn open_only_drops_down_hosts_and_keeps_list_scan_hosts() {
+        let open_v = ScanMeta {
+            open_only: true,
+            verbose: 1,
+            ..meta()
+        };
+        let mut down = with_ports(
+            9,
+            Protocol::Udp,
+            &[(PortState::OpenFiltered, Reason::NoResponse, 3)],
+        );
+        down.state = HostState::Down;
+        let listed = Host::new(IpAddr::V4(Ipv4Addr::LOCALHOST), HostState::Unknown);
+        let results = ScanResults {
+            hosts: vec![down.clone(), listed],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &open_v, None);
+        assert!(!normal.contains("127.0.0.9"), "{normal}");
+        assert!(
+            normal.contains("Nmap scan report for 127.0.0.1"),
+            "{normal}"
+        );
+        let grepable = grepable_group(&results, &open_v, None);
+        assert!(!grepable.contains("127.0.0.9"), "{grepable}");
+        assert!(
+            grepable.contains("Host: 127.0.0.1 ()\tStatus: Unknown"),
+            "{grepable}"
+        );
+        assert!(!xml_group(&results, &open_v, None).contains("127.0.0.9"));
+        // Without `--open`, `-v` still reports the down host.
+        let verbose = ScanMeta {
+            verbose: 1,
+            ..meta()
+        };
+        let only_down = ScanResults {
+            hosts: vec![down],
+            ..Default::default()
+        };
+        assert!(normal_group(&only_down, &verbose, None).contains("127.0.0.9 [host down]"));
     }
 
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule

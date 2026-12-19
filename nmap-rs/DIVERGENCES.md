@@ -305,7 +305,8 @@ narrower *rendering* of the same result.
       `<extraports>`; the port writes one part per state, with its first
       port's reason, and no `<extrareasons>`. *Measured in review round 8.*
       Open.
-- [ ] `os-too-many-matches-listed` (`core::output::os_grepable`, `cli`; ports
+- [ ] `os-too-many-matches-listed` (`core::output::os_grepable`,
+      `core::osscan::render`, `cli`; ports
       `output.cc:1866-1869`, `:1875-1885`, `:1948-1951`) — **when too many fingerprints match, the port
       still lists them.** 7.94 writes no `OS:` field, no `<osmatch>` and no
       "may be unreliable" warning then; the port writes ten names, ten

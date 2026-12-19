@@ -260,25 +260,28 @@ narrower *rendering* of the same result.
       *(Found in review round 2 of M7 cutover step c; it dated from M1.)*
 - [ ] `reverse-dns-unported` (`cli`, `core::output`, `cli::nse`; ports
       `targets.cc:604-605`, `nmap_dns.cc`'s `nmap_mass_rdns`) — **the port
-      never looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves the
-      PTR names of the hosts it found up (`targets.cc:604-605`;
-      `nmap_dns.cc:165` skips the rest unless `-R`) and uses a name it finds:
-      - in normal output's report line, when the target was not given by name
-        (`Target.cc:351-354`), and in an "rDNS record for IP: NAME" line when
-        the given name differs from it (`output.cc:1408-1414`);
-      - in XML, as a `type="PTR"` hostname (`output.cc:1284-1289`);
-      - in grepable output, as `Host: IP (NAME)` (`output.cc:514`, `:1464-1467`);
-      - as NSE's `host.name` (`nse_nmaplib.cc:158`);
-      - to leave out a "Service Info: Host:" that equals it (`output.cc:2093`).
-
-      The port has no reverse lookup. It accepts `-n` as already satisfied
-      (`options::ALREADY_SATISFIED`), refuses `-R`, and has no reverse name to
-      write or hand a script: grepable writes `()`
+      never looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves a
+      name for each host it found up (`targets.cc:604-605`; `nmap_dns.cc:165`
+      skips the rest unless `-R`): from its own cache first, which holds
+      `localhost` for 127.0.0.1 and `::1` and the hosts file's entries
+      (`libnetutil/massdns.cc:1537-1546`, `:1617-1624`, `:653-656`), else by a
+      PTR query. It writes that name where `Target::NameIP` names a host whose
+      target was not given by name (`Target.cc:351-354`): the report line, and
+      the "Skipping host" line of a host out of time (`nmap.cc:2306-2307`). It
+      also writes an "rDNS record for IP: NAME" line when a given name differs
+      from it (`output.cc:1408-1414`), a `type="PTR"` hostname in XML
+      (`output.cc:1284-1289`) and the grepable `Host: IP (NAME)`
+      (`output.cc:514`, `:1464-1467`); it hands it to scripts as `host.name`
+      (`nse_nmaplib.cc:158`), and leaves out a "Service Info: Host:" equal to
+      it (`output.cc:2093`). The port has no reverse lookup. It accepts `-n` as
+      already satisfied (`options::ALREADY_SATISFIED`), refuses `-R`, and has
+      no name to write or hand a script: grepable writes `()`
       (`grepable-name-is-the-reverse-name`), and `host.name` is empty
       (`cli::nse::script_host`). So a run without `-n` differs for a host found
-      up that has a PTR record: `-sT 127.0.0.1` reports `localhost (127.0.0.1)`
-      under 7.94 and `127.0.0.1` here. A host found down is nameless in both.
-      The differential cases pass `-n`, except the OS-detection runner
+      up that 7.94 can name, which on any machine includes 127.0.0.1:
+      `-sT 127.0.0.1` reports `localhost (127.0.0.1)` under 7.94 and
+      `127.0.0.1` here. A host found down is nameless in both. The
+      differential cases pass `-n`, except the OS-detection runner
       (`m5/run_os_differential.sh`), which compares only the fingerprint and
       the network distance, so none sees it. Open: a resolver is its own work.
       *(Ledgered in review round 3 of M7 cutover step c; dates from M1.)*

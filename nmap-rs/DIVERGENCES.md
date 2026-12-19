@@ -258,6 +258,27 @@ narrower *rendering* of the same result.
       that is `reverse-dns-unported`. Pinned by
       `output::tests::grepable_names_the_reverse_name_not_the_target`.
       *(Found in review round 2 of M7 cutover step c; it dated from M1.)*
+- [x] `ignored-states-output` (`core::output`; ports `output.cc:556-566`,
+      `:812-817`, `portlist.cc:747-783`) — **a host's ignored states are now
+      written as 7.94 writes them.** Three differences, all from M1. When every
+      port is in an ignored state, 7.94 says "All N scanned ports on X are in
+      ignored states." before "Not shown:" (`output.cc:559-561`); the port did
+      not. 7.94's grepable `Ports:` record ends with `Ignored State: STATE (N)`
+      when exactly one state is ignored (`:812-817`), and is written, listing
+      no port, when every port is (`:562-566`); the port wrote neither the
+      field nor that record. And the port's "Not shown" never listed
+      `open|filtered`: a UDP or flag scan's silent ports, hidden from the table
+      by the same rule as any other state, were left out of the summary too;
+      its states came in a fixed order where 7.94 puts the one with the most
+      ports first, a tie to the lower state number (`nextIgnoredState`), in
+      "Not shown" and in XML's `<extraports>`. *Measured* against 7.94 on
+      loopback: `-sT -Pn -n -p 1-100 127.0.0.2`, the same with a listener on
+      port 50, and `-sU -Pn -n` over 30 silent and 11 closed ports. The
+      differential harness compares port states, not these lines, so it saw
+      none of it. Pinned by `all_ports_ignored_is_said_and_recorded`,
+      `ignored_states_in_grepable_and_in_count_order` and
+      `open_filtered_ports_are_summarised` in `output::tests`. *(Found in review
+      round 7 of M7 cutover step c; it dated from M1.)*
 - [ ] `reverse-dns-unported` (`cli`, `core::output`, `cli::nse`; ports
       `targets.cc:604-605`, `nmap_dns.cc`'s `nmap_mass_rdns`) — **the port
       never looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves a
@@ -265,9 +286,11 @@ narrower *rendering* of the same result.
       skips the rest unless `-R`): from its own cache first, which holds
       `localhost` for 127.0.0.1 and `::1` and the hosts file's entries
       (`libnetutil/massdns.cc:1537-1546`, `:1617-1624`, `:653-656`), else by a
-      PTR query. It writes that name where `Target::NameIP` names a host whose
-      target was not given by name (`Target.cc:351-354`): the report line, and
-      the "Skipping host" line of a host out of time (`nmap.cc:2306-2307`). It
+      PTR query. It writes that name wherever `Target::NameIP` names a host
+      whose target was not given by name (`Target.cc:351-354`), the report
+      line, "All N scanned ports on X are in ignored states."
+      (`output.cc:560-561`) and the "Skipping host" line of a host out of time
+      (`nmap.cc:2306-2307`) among them. It
       also writes an "rDNS record for IP: NAME" line when a given name differs
       from it (`output.cc:1408-1414`), a `type="PTR"` hostname in XML
       (`output.cc:1284-1289`) and the grepable `Host: IP (NAME)`

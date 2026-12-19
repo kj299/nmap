@@ -658,5 +658,102 @@
       "scan::tests::a_host_cut_off_before_any_answer_is_down",
       "scan::tests::a_probe_in_flight_at_the_deadline_is_cancelled"
     ]
+  },
+  {
+    "name": "normal output does not say every port is ignored",
+    "file": "crates/core/src/output.rs",
+    "old": "        if hidden == host.ports.len() {",
+    "new": "        if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::all_ports_ignored_is_said_and_recorded"
+    ]
+  },
+  {
+    "name": "grepable writes no Ports record when every port is ignored",
+    "file": "crates/core/src/output.rs",
+    "old": "        if !host.ports.is_empty() {\n            let ignored = match",
+    "new": "        if !shown.is_empty() {\n            let ignored = match",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::all_ports_ignored_is_said_and_recorded"
+    ]
+  },
+  {
+    "name": "grepable leaves out the one ignored state",
+    "file": "crates/core/src/output.rs",
+    "old": "                [(state, n)] => format!(\"\\tIgnored State: {} ({n})\", state.as_str()),",
+    "new": "                [(state, n)] => String::new(),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::all_ports_ignored_is_said_and_recorded",
+      "output::tests::ignored_states_in_grepable_and_in_count_order",
+      "output::tests::open_filtered_ports_are_summarised"
+    ]
+  },
+  {
+    "name": "ignored states keep a fixed order",
+    "file": "crates/core/src/output.rs",
+    "old": "    out.sort_by_key(|&(_, n)| std::cmp::Reverse(n));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::ignored_states_in_grepable_and_in_count_order"
+    ]
+  },
+  {
+    "name": "open|filtered is left out of the summary",
+    "file": "crates/core/src/output.rs",
+    "old": "        PortState::OpenFiltered,\n        PortState::ClosedFiltered,\n    ];",
+    "new": "        PortState::ClosedFiltered,\n    ];",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::open_filtered_ports_are_summarised"
+    ]
   }
 ]

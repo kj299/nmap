@@ -240,30 +240,35 @@ fn service_column<'a>(
     }
 }
 
-/// Ignored states (state → count), in nmap's display order, for a host.
+/// Ignored states (state → count), in nmap's display order, for a host: most
+/// ports first, a tie to the lower state number (`PortList::nextIgnoredState`,
+/// `portlist.cc:747-783`). Every state the ignore rule can summarise is a
+/// candidate, `open|filtered` included: a UDP or FIN scan's silent ports.
 fn ignored_states(host: &Host, meta: &ScanMeta) -> Vec<(PortState, usize)> {
-    // Order: closed, filtered, then any others we might carry.
-    const ORDER: [PortState; 5] = [
+    // In C's state-number order, so the stable sort below breaks ties as C does.
+    const STATES: [PortState; 5] = [
         PortState::Closed,
         PortState::Filtered,
         PortState::Unfiltered,
+        PortState::OpenFiltered,
         PortState::ClosedFiltered,
-        PortState::Unknown,
     ];
-    let mut out = Vec::new();
-    for state in ORDER {
+    let mut out: Vec<(PortState, usize)> = STATES
+        .into_iter()
         // Only states the ignore rule actually ignores belong here. Listing a
         // state in "Not shown" while also printing its ports would double-count
         // them, and claiming ports are hidden when they are visible is the kind
         // of small lie an operator reasonably relies on.
-        if !is_ignored_state(host, state, meta) {
-            continue;
-        }
-        let n = host.ports.iter().filter(|p| p.state == state).count();
-        if n > 0 {
-            out.push((state, n));
-        }
-    }
+        .filter(|&state| is_ignored_state(host, state, meta))
+        .map(|state| {
+            (
+                state,
+                host.ports.iter().filter(|p| p.state == state).count(),
+            )
+        })
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    out.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     out
 }
 
@@ -609,6 +614,15 @@ fn render_host_normal(
     // ports (a `-sU` scan reports "udp ports"), defaulting to tcp.
     let ignored = ignored_states(host, meta);
     if !ignored.is_empty() {
+        // Every port in an ignored state: C says so before the summary
+        // (`output.cc:559-561`), naming the host as `NameIP` does.
+        let hidden: usize = ignored.iter().map(|&(_, n)| n).sum();
+        if hidden == host.ports.len() {
+            let _ = writeln!(
+                out,
+                "All {hidden} scanned ports on {name} are in ignored states."
+            );
+        }
         let proto = host
             .ports
             .first()
@@ -828,8 +842,16 @@ pub fn grepable_group(
             continue;
         }
 
+        // A scanned host has a `Ports:` record, though every port is in an
+        // ignored state and it lists none (`output.cc:514`, `:562`). It ends
+        // with the ignored state, when there is just one: grepable has room
+        // for no more (`output.cc:563-566`, `:812-817`).
         let shown = shown_ports(host, meta);
-        if !shown.is_empty() {
+        if !host.ports.is_empty() {
+            let ignored = match ignored_states(host, meta).as_slice() {
+                [(state, n)] => format!("\tIgnored State: {} ({n})", state.as_str()),
+                _ => String::new(),
+            };
             let entries: Vec<String> = shown
                 .iter()
                 .map(|p| {
@@ -869,16 +891,17 @@ pub fn grepable_group(
                 .collect();
             let _ = writeln!(
                 out,
-                "Host: {} ({})\tPorts: {}{}",
+                "Host: {} ({})\tPorts: {}{}{}",
                 host.address,
                 rdns,
                 entries.join(", "),
+                ignored,
                 host.os.as_ref().map(os_grepable).unwrap_or_default()
             );
         } else if let Some(os) = &host.os {
             // nmap appends the OS fields to the record it is already building, which is
-            // the `Ports:` line. With nothing shown there is no such line, so the fields
-            // get their own record rather than being dropped.
+            // the `Ports:` line. With no ports scanned there is no such line, so the
+            // fields get their own record rather than being dropped.
             let _ = writeln!(out, "Host: {} ({}){}", host.address, rdns, os_grepable(os));
         }
     }
@@ -2369,6 +2392,149 @@ mod tests {
         assert!(!xml.contains("portid=\"443\""), "{xml}");
         assert_eq!(xml.matches("<ports>").count(), 2, "{xml}");
         assert!(xml.contains("<hosts up=\"2\" down=\"1\" total=\"3\"/>"));
+    }
+
+    /// A host with `n` ports in each `(state, reason, n)`, from port 1 up.
+    fn with_ports(last: u8, proto: Protocol, spec: &[(PortState, Reason, u16)]) -> Host {
+        let mut h = Host::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), HostState::Up);
+        let mut number = 1u16;
+        for &(state, reason, n) in spec {
+            for _ in 0..n {
+                h.ports.push(Port::new(number, proto, state, reason));
+                number = number.saturating_add(1);
+            }
+        }
+        h
+    }
+
+    /// Every port in an ignored state, as 7.94 writes it (*measured*,
+    /// `-sT -Pn -n -p 1-100 127.0.0.2`): "All N scanned ports on X are in
+    /// ignored states." before the summary, naming the host as `NameIP` does
+    /// (`output.cc:559-561`), and a grepable `Ports:` record that lists no port
+    /// and ends with the ignored state (`output.cc:562-566`).
+    #[test]
+    fn all_ports_ignored_is_said_and_recorded() {
+        let mut h = with_ports(
+            2,
+            Protocol::Tcp,
+            &[(PortState::Closed, Reason::ConnRefused, 100)],
+        );
+        let results = ScanResults {
+            hosts: vec![h.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            normal_group(&results, &meta(), None),
+            "Nmap scan report for 127.0.0.2\nHost is up.\n\
+             All 100 scanned ports on 127.0.0.2 are in ignored states.\n\
+             Not shown: 100 closed tcp ports (conn-refused)\n\n"
+        );
+        assert_eq!(
+            grepable_group(&results, &meta(), None),
+            "Host: 127.0.0.2 ()\tStatus: Up\nHost: 127.0.0.2 ()\tPorts: \tIgnored State: closed (100)\n"
+        );
+        h.hostname = Some("localhost".to_string());
+        let named = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        assert!(normal_group(&named, &meta(), None)
+            .contains("All 100 scanned ports on localhost (127.0.0.2) are in ignored states.\n"));
+    }
+
+    /// The grepable `Ports:` record ends with the ignored state when there is
+    /// exactly one (`output.cc:812-817`), and with none when there are more;
+    /// "Not shown" lists the ignored states most ports first, a tie to the
+    /// lower state number (`nextIgnoredState`, `portlist.cc:747-783`), as does
+    /// XML's `<extraports>`. None of these hosts has every port ignored.
+    #[test]
+    fn ignored_states_in_grepable_and_in_count_order() {
+        let one = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::Open, Reason::ConnAccept, 1),
+                (PortState::Closed, Reason::ConnRefused, 99),
+            ],
+        );
+        let two = with_ports(
+            2,
+            Protocol::Tcp,
+            &[
+                (PortState::Open, Reason::ConnAccept, 1),
+                (PortState::Closed, Reason::ConnRefused, 30),
+                (PortState::Filtered, Reason::NoResponse, 40),
+            ],
+        );
+        let tied = with_ports(
+            3,
+            Protocol::Tcp,
+            &[
+                (PortState::Open, Reason::ConnAccept, 1),
+                (PortState::Filtered, Reason::NoResponse, 30),
+                (PortState::Closed, Reason::ConnRefused, 30),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![one, two, tied],
+            ..Default::default()
+        };
+        let grepable = grepable_group(&results, &meta(), None);
+        let ports: Vec<&str> = grepable
+            .lines()
+            .filter(|l| l.contains("\tPorts: "))
+            .collect();
+        assert_eq!(ports.len(), 3, "{grepable}");
+        assert!(
+            ports[0].ends_with("///\tIgnored State: closed (99)"),
+            "{grepable}"
+        );
+        assert!(!ports[1].contains("Ignored State"), "{grepable}");
+        assert!(!ports[2].contains("Ignored State"), "{grepable}");
+        let normal = normal_group(&results, &meta(), None);
+        assert!(!normal.contains("in ignored states"), "{normal}");
+        assert!(normal.contains(
+            "Not shown: 40 filtered tcp ports (no-response), 30 closed tcp ports (conn-refused)\n"
+        ));
+        assert!(normal.contains(
+            "Not shown: 30 closed tcp ports (conn-refused), 30 filtered tcp ports (no-response)\n"
+        ));
+        let xml = xml_group(&results, &meta(), None);
+        let filtered = xml
+            .find("<extraports state=\"filtered\" count=\"40\"")
+            .expect("filtered");
+        let closed = xml
+            .find("<extraports state=\"closed\" count=\"30\"")
+            .expect("closed");
+        assert!(filtered < closed, "{xml}");
+    }
+
+    /// A UDP scan's silent ports are `open|filtered`, which the ignore rule
+    /// summarises like any other state (*measured*, `-sU -Pn -n` over 30
+    /// silent loopback ports and 11 closed): "Not shown: 30 open|filtered udp
+    /// ports (no-response)", and `Ignored State: open|filtered (30)`.
+    #[test]
+    fn open_filtered_ports_are_summarised() {
+        let h = with_ports(
+            2,
+            Protocol::Udp,
+            &[
+                (PortState::OpenFiltered, Reason::NoResponse, 30),
+                (PortState::Closed, Reason::PortUnreach, 11),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &meta(), None);
+        assert!(
+            normal.contains("Not shown: 30 open|filtered udp ports (no-response)\n"),
+            "{normal}"
+        );
+        assert_eq!(normal.matches("/udp closed").count(), 11, "{normal}");
+        assert!(grepable_group(&results, &meta(), None)
+            .contains("///\tIgnored State: open|filtered (30)\n"));
     }
 
     /// Grepable output names a host by its reverse-DNS name, C's `HostName()`

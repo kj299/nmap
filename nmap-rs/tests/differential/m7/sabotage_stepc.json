@@ -1078,5 +1078,43 @@
     "expect": [
       "osscan::tests::too_many_matches_lists_none"
     ]
+  },
+  {
+    "name": "perfect matches are capped and windowed like guesses",
+    "file": "crates/core/src/osscan.rs",
+    "old": "    if matches.outcome == Some(ScanOutcome::Success) && matches.num_perfect_matches > 0 {",
+    "new": "    if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::too_many_matches_lists_none"
+    ]
+  },
+  {
+    "name": "render ignores -d",
+    "file": "crates/core/src/osscan.rs",
+    "old": "    let too_many = too_many_matches(r.matches, r.debugging);",
+    "new": "    let too_many = too_many_matches(r.matches, false);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::debugging_names_more_than_eight_perfect_matches"
+    ]
   }
 ]

@@ -692,6 +692,17 @@ pub fn listed_guesses(
     if too_many_matches(matches, debugging) {
         return Vec::new();
     }
+    // With perfect matches 7.94 lists those, every one and nothing else
+    // (`output.cc:1878-1883`): more than ten under `-d`, and no close
+    // imperfect match beside them. The window and the cap of ten are for
+    // guesses, when none is perfect (`:1910`).
+    if matches.outcome == Some(ScanOutcome::Success) && matches.num_perfect_matches > 0 {
+        return matches
+            .matches
+            .iter()
+            .take(matches.num_perfect_matches)
+            .collect();
+    }
     let Some(best) = matches.matches.first() else {
         return Vec::new();
     };
@@ -1037,6 +1048,19 @@ mod tests {
         assert!(!too_many_matches(&nine, true));
         assert_eq!(listed_guesses(&nine, true).len(), 9);
         assert!(too_many_matches(&said, true));
+        // Every perfect match under `-d`, past the cap of ten guesses.
+        assert_eq!(listed_guesses(&perfect(12), true).len(), 12);
+        // Perfect matches alone: not a close imperfect one beside them.
+        let mixed = results(
+            ScanOutcome::Success,
+            2,
+            vec![os_match("a", 1.0), os_match("b", 1.0), os_match("c", 0.94)],
+        );
+        let names: Vec<&str> = listed_guesses(&mixed, false)
+            .iter()
+            .map(|m| m.os_name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     fn report_for<'a>(
@@ -1186,6 +1210,30 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    /// Under `-d` more than eight perfect matches are named, and warned about
+    /// like any shown result (`output.cc:1867-1868`, `:1875-1891`). *Measured*
+    /// with a test OS database of nine perfect matches.
+    #[test]
+    fn debugging_names_more_than_eight_perfect_matches() {
+        let (fp, seq) = (FingerPrint::default(), SeqReport::default());
+        let nine = results(
+            ScanOutcome::Success,
+            MAX_NAMED_PERFECT_MATCHES + 1,
+            (0..9).map(|i| os_match(&format!("os{i}"), 1.0)).collect(),
+        );
+        let mut r = report_for(&nine, &fp, &seq, None);
+        r.reliable = false;
+        r.debugging = true;
+        let out = render(&r);
+        assert!(
+            out.contains("Warning: OSScan results may be unreliable"),
+            "{out}"
+        );
+        assert!(out.contains("OS details: os0, os1,"), "{out}");
+        assert!(out.contains(", os8\n"), "{out}");
+        assert!(!out.contains("Too many fingerprints"), "{out}");
     }
 
     #[test]

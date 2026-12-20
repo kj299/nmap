@@ -350,17 +350,28 @@ narrower *rendering* of the same result.
       `not-shown-singular`; refused since 2026-12-20.)*
 - [ ] `os-output-details` (`core::osscan`, `core::output`; ports
       `output.cc:1870-1946`, `printosclassificationoutput`, `write_merged_fpr`)
-      — **the rest of the `-O` block differs from 7.94 in five ways.** With
-      perfect matches 7.94 lists only those as `<osmatch>` and in grepable
-      `OS:` (`output.cc:1878-1883`); the port also lists close imperfect ones
-      (two perfect and one at 94% gave three where 7.94 gave two). With none
-      perfect 7.94 writes no grepable `OS:` field; the port writes up to ten
-      guesses. The "Device type:", "Running:" and "OS CPE:" lines are not
+      — **the rest of the `-O` block differs from 7.94 in four ways.** With
+      none perfect 7.94 writes no grepable `OS:` field; the port writes up to
+      ten guesses. (With perfect matches the port had also listed close
+      imperfect ones as `<osmatch>` and in `OS:`; it now lists the perfect
+      ones alone, as 7.94 does, `output.cc:1878-1883`, pinned by
+      `too_many_matches_lists_none`.) The "Device type:", "Running:" and "OS CPE:" lines are not
       ported. The fingerprint block has no "TCP/IP fingerprint:" header, no
       `SCAN(...)` line, and no `OS:`-prefixed wrapping. And normal output has
       a blank line after the port table where 7.94 has none, and none after
-      the fingerprint where 7.94 has one. *Measured in the review of
+      the fingerprint where 7.94 has one: symptoms of the OS block's
+      placement after "Nmap done" (`os-block-held-for-the-run`,
+      `nse-os-block-after-scripts`). *Measured in the review of
       `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
+- [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
+      `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's
+      is.** Against a test OS database with two perfect matches for the
+      loopback fingerprint, `-sS -O -Pn -n -p 1-100,2024 127.0.0.1` gave 7.94
+      "OS details" with the two, four runs of four, and the port the same in
+      three runs and "Aggressive OS guesses" in the fourth, its fingerprint no
+      longer perfect. The review that found it saw the UDP probe's test (`U1`)
+      come back `R=N`, as if the probe went unanswered. Cause not yet traced.
+      *(Measured in the reviews of `os-too-many-matches-listed`.)* Open.
 - [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
       `get_state_reason_summary`) — **an ignored state's reasons are not
       broken down.** 7.94 writes one "Not shown" part per (reason, protocol)
@@ -380,9 +391,11 @@ narrower *rendering* of the same result.
       match perfectly), now decides the line, the warning and the list, so
       the three cannot disagree; the run now matches 7.94 in all three formats.
       Under `-d` more than eight perfect matches are not too many, in 7.94 and
-      now in the port, which names them in every format and warns as 7.94
-      does (measured with a test OS database of nine perfect matches, with and
-      without `-d`). Pinned by `too_many_matches_lists_none` and
+      now in the port, which names every one in every format and warns as
+      7.94 does (measured with test OS databases of nine and twelve perfect
+      matches, with and without `-d`; XML and grepable had stopped at ten,
+      the cap for guesses, until `listed_guesses` listed perfect matches
+      apart). Pinned by `debugging_names_more_than_eight_perfect_matches` and `too_many_matches_lists_none` and
       `too_many_matches_gives_no_reliability_warning` in `osscan::tests`.
 - [x] `list-scan-empty-ports-element` (`core::output::xml_group`; ports
       `nmap.cc:2123-2134`, `output.cc:510`) — **a host with no ports scanned,

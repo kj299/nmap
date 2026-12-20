@@ -812,5 +812,81 @@
     "expect": [
       "output::tests::os_fields_follow_the_ignored_state"
     ]
+  },
+  {
+    "name": "--open keeps only a host with an open port",
+    "file": "crates/core/src/output.rs",
+    "old": "                PortState::Open | PortState::OpenFiltered | PortState::Unfiltered\n",
+    "new": "                PortState::Open\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::open_only_keeps_a_possibly_open_host"
+    ]
+  },
+  {
+    "name": "--open lets a down host through under -v",
+    "file": "crates/core/src/output.rs",
+    "old": "        return meta.verbose > 0 && !meta.open_only;",
+    "new": "        return meta.verbose > 0;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::open_only_drops_down_hosts_and_keeps_list_scan_hosts"
+    ]
+  },
+  {
+    "name": "--open drops a list-scan host",
+    "file": "crates/core/src/output.rs",
+    "old": "    if host.state == crate::model::HostState::Unknown {\n        return true;\n    }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::open_only_drops_down_hosts_and_keeps_list_scan_hosts"
+    ]
+  },
+  {
+    "name": "Not shown is always plural",
+    "file": "crates/core/src/output.rs",
+    "old": "                    if *n == 1 { \"\" } else { \"s\" },",
+    "new": "                    \"s\",",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::not_shown_is_singular_for_one_port"
+    ]
   }
 ]

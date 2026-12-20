@@ -285,19 +285,42 @@ narrower *rendering* of the same result.
       `a_host_without_ports_has_no_ports_record` and
       `os_fields_follow_the_ignored_state` in `output::tests`. *(Found in review
       round 7 of M7 cutover step c; it dated from M1.)*
-- [ ] `open-only-keeps-possibly-open-hosts` (`core::output::host_is_reportable`;
-      ports `nmap.cc:2312`, `PortList::hasOpenPorts`) — **under `--open` the port
-      drops a host whose ports are only possibly open.** 7.94 keeps a host with
-      any port `open`, `open|filtered` or `unfiltered`; the port keeps one only
-      with an `open` port. *Measured in review round 8:* `--open -sF -Pn -n` over
-      50 silent and 10 closed loopback ports gives 7.94 the host's "All 60
-      scanned ports" line and summary, and the port nothing; `--open -sA` and
-      `-sU --open` are the same. Open.
-- [ ] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
-      **"Not shown" says "ports" for a state with one port.** 7.94 writes
-      `1 closed tcp port (conn-refused)`; the port `1 closed tcp ports`. Seen
-      only under `--open`, the one case where a state of one port is ignored.
-      *Measured in review round 8.* Open.
+- [x] `open-only-keeps-possibly-open-hosts` (`core::output::host_is_reportable`;
+      ports `nmap.cc:2312`, `PortList::hasOpenPorts`, `portlist.cc:856-860`) —
+      **under `--open` the port dropped a host whose ports are only possibly
+      open.** 7.94 keeps a host with any port `open`, `open|filtered` or
+      `unfiltered`; the port kept one only with an `open` port. *Measured in
+      review round 8:* `--open -sF -Pn -n` over 50 silent and 10 closed
+      loopback ports gave 7.94 the host's "All 60 scanned ports" line and
+      summary, and the port nothing; `--open -sA` and `-sU --open` were the
+      same. The port now asks what `hasOpenPorts` asks, of an up host only:
+      a down host is never reported under `--open`, even under `-v`
+      (`nmap.cc:2152-2153`; 7.94 never port-scans it, so it has no port to
+      find), and a list-scan host always is (`nmap.cc:2123-2125`), where the
+      port had dropped it: `-n -sL --open 127.0.0.1` reported nothing here.
+      Pinned by `open_only_keeps_a_possibly_open_host` and
+      `open_only_drops_down_hosts_and_keeps_list_scan_hosts` in
+      `output::tests`. *(Found in review
+      round 8 of the ignored-state output; it dated from M1's `--open`.)*
+- [x] `not-shown-singular` (`core::output`; ports `output.cc:576`, `:598`) —
+      **"Not shown" said "ports" for a state with one port.** 7.94 writes
+      `1 closed tcp port (conn-refused)`; the port wrote `1 closed tcp ports`.
+      Seen only under `--open`, the one case where a state of one port is
+      ignored. *Measured in review round 8* of the ignored-state output; the
+      port now chooses the word by the state's count, as C does. Pinned by
+      `output::tests::not_shown_is_singular_for_one_port`.
+- [ ] `one-scan-type-per-run` (`cli`) — **given two scan types, the port
+      runs only the last, and says the other was not asked for.** 7.94 runs
+      a TCP and a UDP scan together (`-sS -sU`), each over its own ports. The
+      port keeps the last scan type on the command line: `-sS -sU -p T:1,U:1`
+      runs only the UDP scan and warns "Your ports include "T:" but you
+      haven't specified any TCP scan type", and `-sU -sS` runs only the SYN
+      scan with the matching UDP warning. The warning is 7.94's for a run
+      that truly has no such scan type; here the scan was given and dropped,
+      so a requested scan does not happen. Measured on loopback, 127.0.0.2.
+      Open: either run both, or refuse the combination, as the port refuses
+      other options it cannot honour. *(Found in the review of
+      `not-shown-singular`.)*
 - [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
       `get_state_reason_summary`) — **an ignored state's reasons are not
       broken down.** 7.94 writes one "Not shown" part per (reason, protocol)
@@ -2922,7 +2945,9 @@ removed: that one was theatre, this one is unobservable.
       a host is up only once one of its ports answers. One cut off before that
       has nothing to say it is up, and is reported as any host that nothing
       answered: down, `no-response`, its report line only under `-v`,
-      `Status: Down`, and no `timedout` attribute. Calling it up would claim
+      `Status: Down`, and no `timedout` attribute; under `--open`, not at all,
+      as for any down host (`open-only-keeps-possibly-open-hosts`), where 7.94
+      reports it skipped. Calling it up would claim
       evidence the port does not have. This touches connect scans of any
       target, and raw scans of any target but two kinds that something besides
       the ports finds up: a loopback target, up before any probe

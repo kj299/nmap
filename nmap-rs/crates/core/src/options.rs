@@ -844,6 +844,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     let mut keybuf2 = String::new();
     // Every scan type given, once each, in command-line order.
     let mut kinds: Vec<ScanKind> = Vec::new();
+    // `-O` itself, as against the OS scan `-A` turns on only as root.
+    let mut explicit_os = false;
     let mut i = 0;
     while i < args.len() {
         let s = args[i].as_str();
@@ -1151,7 +1153,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 }
             }
             "-sV" => cfg.service_version = true,
-            "-O" => cfg.os_detection = true,
+            "-O" => {
+                cfg.os_detection = true;
+                explicit_os = true;
+            }
             // nmap accepts both spellings for the same behaviour.
             "--osscan-guess" | "--fuzzy" => cfg.osscan_guess = true,
             "--osscan-limit" => cfg.osscan_limit = true,
@@ -1417,9 +1422,13 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     }
     if let Some(msg) = scan_types_error(&kinds) {
         cfg.invalid.push(msg);
-    } else if cfg.scan == ScanKind::List && cfg.os_detection {
-        // `-O` (or `-A`) with no port scan: 7.94's `fatal` (`NmapOps.cc:486-487`).
-        // The port had listed the hosts and dropped the OS scan.
+    } else if cfg.scan == ScanKind::List && explicit_os {
+        // `-O` with no port scan: 7.94's `fatal` (`NmapOps.cc:486-487`); the
+        // port had listed the hosts and dropped the OS scan. Without root 7.94
+        // refuses `-O` earlier, for want of root (`NmapOps.cc:455`). `-A`
+        // alone is let through: 7.94's `-A` turns the OS scan on only as root
+        // (`nmap.cc:1457-1460`), so without root it lists the hosts, and the
+        // port cannot tell root here (`one-scan-type-per-run`).
         cfg.invalid.push(
             "WARNING: OS Scan is unreliable without a port scan.  You need to use a scan \
              type along with it, such as -sS, -sT, -sF, etc instead of -sn"
@@ -2345,20 +2354,30 @@ mod tests {
             &["-sT", "-sT"],
             &["-sL"],
             &["-sL", "-sV"],
+            &["-A", "-sL"],
         ] {
             let mut args = ok.to_vec();
             args.push("127.0.0.1");
             assert!(cfg(&args).invalid.is_empty(), "{args:?}");
         }
         for (bad, says) in [
-            (&["-sS", "-sU"][..], "one scan type per run"),
-            (&["-sU", "-sX"], "one scan type per run"),
+            (
+                &["-sS", "-sU"][..],
+                "-sS with -sU: nmap-rs runs one scan type per run",
+            ),
+            (
+                &["-sU", "-sX"],
+                "-sX with -sU: nmap-rs runs one scan type per run",
+            ),
             (&["-sS", "-sT"], "more than one type of TCP scan"),
             (&["-sA", "-sW", "-sU"], "more than one type of TCP scan"),
             (&["-sL", "-sU"], "not valid with any other scan types"),
             (&["-sT", "-sL"], "not valid with any other scan types"),
             (&["-sL", "-O"], "OS Scan is unreliable without a port scan"),
-            (&["-A", "-sL"], "OS Scan is unreliable without a port scan"),
+            (
+                &["-sL", "-A", "-O"],
+                "OS Scan is unreliable without a port scan",
+            ),
         ] {
             let mut args = bad.to_vec();
             args.push("127.0.0.1");

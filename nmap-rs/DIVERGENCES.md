@@ -322,18 +322,23 @@ narrower *rendering* of the same result.
       one type of TCP scan…", `NmapOps.cc:464-465`) and `-sL` with another
       ("-sL and -sn (skip port scan) are not valid with any other scan
       types"); the port had run the last of those too. The same scan type
-      twice is one, as in C. `-sL` with `-O`, or `-A`, which the port had run
-      as a list scan, dropping the OS scan, is refused with 7.94's words too
-      ("WARNING: OS Scan is unreliable without a port scan…",
-      `NmapOps.cc:486-487`); `-sL -sV` and `-sL -sC` list the hosts in both.
-      Three differences remain, all refusals on both sides. A port list of
-      one protocol: `-sS -sU -p U:1` makes 7.94 skip the TCP scan with a
-      warning and run the UDP scan alone, and the port refuses it; to run it,
-      the port would also need 7.94's host groups, sized for UDP whatever
-      remains (`-sU -sS -p T:1` groups by 128 in 7.94). And the wording, where
-      another of 7.94's checks comes first: with `-sO` or `-sn` also given,
-      7.94 names those, and without root it says the scan type needs root,
-      where the port names the combination. Open: running both is its own
+      twice is one, as in C. `-sL -O`, which the port had run as a list scan,
+      dropping the OS scan, is refused with 7.94's words too ("WARNING: OS
+      Scan is unreliable without a port scan…", `NmapOps.cc:486-487`);
+      `-sL -sV` and `-sL -sC` list the hosts in both. What still differs:
+      - A port list of one protocol: `-sS -sU -p U:1` makes 7.94 skip the TCP
+        scan with a warning and run the UDP scan alone; the port refuses it.
+        To run it, the port would also need 7.94's host groups, sized for UDP
+        whatever remains (`-sU -sS -p T:1` groups by 128 in 7.94).
+      - `-sL -A` lists the hosts in the port. 7.94's `-A` turns the OS scan on
+        only as root (`nmap.cc:1457-1460`): without root it lists them too,
+        and as root it refuses, as for `-sL -O`. The port cannot tell root
+        when it reads its options.
+      - The wording, where another of 7.94's checks comes first, both
+        refusing: with `-sO` or `-sn` also given, 7.94 names those; without
+        root it says the scan type needs root, and for `-sL -O` that OS
+        detection does (`NmapOps.cc:455`), where the port names the
+        combination. Open: running both is its own
       work. Pinned by
       `options::tests::scan_types_that_cannot_run_together` and
       `scan_types_that_cannot_run_together_are_refused` in

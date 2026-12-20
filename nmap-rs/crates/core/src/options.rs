@@ -842,6 +842,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     let mut cfg = RunConfig::default();
     let mut keybuf = String::new();
     let mut keybuf2 = String::new();
+    // Every scan type given, once each, in command-line order.
+    let mut kinds: Vec<ScanKind> = Vec::new();
+    // `-O` itself, as against the OS scan `-A` turns on only as root.
+    let mut explicit_os = false;
     let mut i = 0;
     while i < args.len() {
         let s = args[i].as_str();
@@ -856,16 +860,16 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             "-Pn" => cfg.assume_up = true,
             // Accepted as a no-op: see ALREADY_SATISFIED.
             _ if ALREADY_SATISFIED.iter().any(|(opt, _)| *opt == s) => {}
-            "-sT" => cfg.scan = ScanKind::Connect,
-            "-sS" => cfg.scan = ScanKind::Syn,
-            "-sU" => cfg.scan = ScanKind::Udp,
-            "-sA" => cfg.scan = ScanKind::Ack,
-            "-sW" => cfg.scan = ScanKind::Window,
-            "-sM" => cfg.scan = ScanKind::Maimon,
-            "-sF" => cfg.scan = ScanKind::Fin,
-            "-sN" => cfg.scan = ScanKind::Null,
-            "-sX" => cfg.scan = ScanKind::Xmas,
-            "-sL" => cfg.scan = ScanKind::List,
+            "-sT" => set_scan(&mut cfg, &mut kinds, ScanKind::Connect),
+            "-sS" => set_scan(&mut cfg, &mut kinds, ScanKind::Syn),
+            "-sU" => set_scan(&mut cfg, &mut kinds, ScanKind::Udp),
+            "-sA" => set_scan(&mut cfg, &mut kinds, ScanKind::Ack),
+            "-sW" => set_scan(&mut cfg, &mut kinds, ScanKind::Window),
+            "-sM" => set_scan(&mut cfg, &mut kinds, ScanKind::Maimon),
+            "-sF" => set_scan(&mut cfg, &mut kinds, ScanKind::Fin),
+            "-sN" => set_scan(&mut cfg, &mut kinds, ScanKind::Null),
+            "-sX" => set_scan(&mut cfg, &mut kinds, ScanKind::Xmas),
+            "-sL" => set_scan(&mut cfg, &mut kinds, ScanKind::List),
             // `--allports` takes no argument. It only widens what `-sV`
             // probes; see the field docs for why it is not related to
             // `--exclude-ports` despite the name.
@@ -1149,7 +1153,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 }
             }
             "-sV" => cfg.service_version = true,
-            "-O" => cfg.os_detection = true,
+            "-O" => {
+                cfg.os_detection = true;
+                explicit_os = true;
+            }
             // nmap accepts both spellings for the same behaviour.
             "--osscan-guess" | "--fuzzy" => cfg.osscan_guess = true,
             "--osscan-limit" => cfg.osscan_limit = true,
@@ -1413,7 +1420,87 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     if cfg.verbose > 1 {
         cfg.reason = true;
     }
+    if let Some(msg) = scan_types_error(&kinds) {
+        cfg.invalid.push(msg);
+    } else if cfg.scan == ScanKind::List && explicit_os {
+        // `-O` with no port scan: 7.94's `fatal` (`NmapOps.cc:486-487`); the
+        // port had listed the hosts and dropped the OS scan. Without root 7.94
+        // refuses `-O` earlier, for want of root (`NmapOps.cc:455`). `-A`
+        // alone is let through: 7.94's `-A` turns the OS scan on only as root
+        // (`nmap.cc:1457-1460`), so without root it lists the hosts, and the
+        // port cannot tell root here (`one-scan-type-per-run`).
+        cfg.invalid.push(
+            "WARNING: OS Scan is unreliable without a port scan.  You need to use a scan \
+             type along with it, such as -sS, -sT, -sF, etc instead of -sn"
+                .to_string(),
+        );
+    }
     cfg
+}
+
+/// Record a scan type. The last one given is the one `cfg.scan` names; every
+/// one given is kept, so a combination the port cannot run is refused rather
+/// than all but one being dropped (`scan_types_error`).
+fn set_scan(cfg: &mut RunConfig, kinds: &mut Vec<ScanKind>, kind: ScanKind) {
+    cfg.scan = kind;
+    if !kinds.contains(&kind) {
+        kinds.push(kind);
+    }
+}
+
+/// Why the scan types given cannot be run together, if they cannot.
+///
+/// - `-sL` with any other: 7.94's `fatal`, "-sL and -sn (skip port scan) are
+///   not valid with any other scan types" (*measured*, `-sL -sS`).
+/// - Two TCP scan types: 7.94's `fatal` (`NmapOps.cc:464-465`).
+/// - A TCP scan type with `-sU`: 7.94 runs both, each over its own ports. The
+///   port runs one scan type per run, and used to keep the last and drop the
+///   rest, warning that the dropped one was never given. It refuses instead:
+///   a scan the operator asked for must not silently not happen
+///   (`one-scan-type-per-run`).
+///
+/// The same scan type twice is one scan type, as in C, where each sets a flag.
+fn scan_types_error(kinds: &[ScanKind]) -> Option<String> {
+    if kinds.len() < 2 {
+        return None;
+    }
+    if kinds.contains(&ScanKind::List) {
+        return Some(
+            "-sL and -sn (skip port scan) are not valid with any other scan types".to_string(),
+        );
+    }
+    let tcp = kinds.iter().filter(|k| **k != ScanKind::Udp).count();
+    if tcp > 1 {
+        return Some(
+            "You specified more than one type of TCP scan.  Please choose only one of -sA, -b, \
+             -sT, -sF, -sI, -sM, -sN, -sS, -sW, and -sX"
+                .to_string(),
+        );
+    }
+    let tcp_flag = kinds
+        .iter()
+        .find(|k| **k != ScanKind::Udp)
+        .map_or("a TCP scan type", |k| scan_flag(*k));
+    Some(format!(
+        "{tcp_flag} with -sU: nmap-rs runs one scan type per run, and will not drop one \
+         of them. Run the TCP and the UDP scan separately."
+    ))
+}
+
+/// The flag that selects `kind`.
+fn scan_flag(kind: ScanKind) -> &'static str {
+    match kind {
+        ScanKind::Connect => "-sT",
+        ScanKind::Syn => "-sS",
+        ScanKind::Udp => "-sU",
+        ScanKind::Ack => "-sA",
+        ScanKind::Window => "-sW",
+        ScanKind::Maimon => "-sM",
+        ScanKind::Fin => "-sF",
+        ScanKind::Null => "-sN",
+        ScanKind::Xmas => "-sX",
+        ScanKind::List => "-sL",
+    }
 }
 
 #[cfg(test)]
@@ -1906,8 +1993,10 @@ mod tests {
         assert_eq!(cfg(&["-sT", "10.0.0.1"]).scan, ScanKind::Connect);
         assert_eq!(cfg(&["-sS", "10.0.0.1"]).scan, ScanKind::Syn);
         assert_eq!(cfg(&["-sU", "10.0.0.1"]).scan, ScanKind::Udp);
-        // Last technique flag wins, like nmap's getopt.
-        assert_eq!(cfg(&["-sS", "-sT", "10.0.0.1"]).scan, ScanKind::Connect);
+        // The same technique twice is one technique.
+        let twice = cfg(&["-sS", "-sS", "10.0.0.1"]);
+        assert_eq!(twice.scan, ScanKind::Syn);
+        assert!(twice.invalid.is_empty(), "{:?}", twice.invalid);
         // The stateless TCP flag scans.
         assert_eq!(cfg(&["-sA", "10.0.0.1"]).scan, ScanKind::Ack);
         assert_eq!(cfg(&["-sW", "10.0.0.1"]).scan, ScanKind::Window);
@@ -2250,6 +2339,51 @@ mod tests {
             &["--exclude", "10.0.0.1", "-sT", "127.0.0.1"][..],
         ] {
             assert!(!cfg(args).raw_scan_options, "{args:?}");
+        }
+    }
+
+    /// Scan types the port cannot run together (`scan_types_error`): `-sL`
+    /// with another, two TCP types (7.94's fatal errors), and a TCP type with
+    /// `-sU` (7.94 runs both; the port cannot). Any one type, given once or
+    /// twice, is fine.
+    #[test]
+    fn scan_types_that_cannot_run_together() {
+        for ok in [
+            &["-sS"][..],
+            &["-sU", "-sU"],
+            &["-sT", "-sT"],
+            &["-sL"],
+            &["-sL", "-sV"],
+            &["-A", "-sL"],
+        ] {
+            let mut args = ok.to_vec();
+            args.push("127.0.0.1");
+            assert!(cfg(&args).invalid.is_empty(), "{args:?}");
+        }
+        for (bad, says) in [
+            (
+                &["-sS", "-sU"][..],
+                "-sS with -sU: nmap-rs runs one scan type per run",
+            ),
+            (
+                &["-sU", "-sX"],
+                "-sX with -sU: nmap-rs runs one scan type per run",
+            ),
+            (&["-sS", "-sT"], "more than one type of TCP scan"),
+            (&["-sA", "-sW", "-sU"], "more than one type of TCP scan"),
+            (&["-sL", "-sU"], "not valid with any other scan types"),
+            (&["-sT", "-sL"], "not valid with any other scan types"),
+            (&["-sL", "-O"], "OS Scan is unreliable without a port scan"),
+            (
+                &["-sL", "-A", "-O"],
+                "OS Scan is unreliable without a port scan",
+            ),
+        ] {
+            let mut args = bad.to_vec();
+            args.push("127.0.0.1");
+            let c = cfg(&args);
+            assert_eq!(c.invalid.len(), 1, "{args:?}: {:?}", c.invalid);
+            assert!(c.invalid[0].contains(says), "{args:?}: {:?}", c.invalid);
         }
     }
 

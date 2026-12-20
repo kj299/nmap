@@ -888,5 +888,100 @@
     "expect": [
       "output::tests::not_shown_is_singular_for_one_port"
     ]
+  },
+  {
+    "name": "scan types are never refused together",
+    "file": "crates/core/src/options.rs",
+    "old": "    if kinds.len() < 2 {\n        return None;\n    }",
+    "new": "    if kinds.len() < 99 {\n        return None;\n    }",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "two TCP scan types are let through",
+    "file": "crates/core/src/options.rs",
+    "old": "    if tcp > 1 {",
+    "new": "    if tcp > 2 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "-sL is let through with another scan type",
+    "file": "crates/core/src/options.rs",
+    "old": "    if kinds.contains(&ScanKind::List) {",
+    "new": "    if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "-sL with -O is let through",
+    "file": "crates/core/src/options.rs",
+    "old": "    } else if cfg.scan == ScanKind::List && explicit_os {",
+    "new": "    } else if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "the TCP-with-UDP refusal does not name the flag",
+    "file": "crates/core/src/options.rs",
+    "old": "        .map_or(\"a TCP scan type\", |k| scan_flag(*k));",
+    "new": "        .map_or(\"a TCP scan type\", |_| \"a TCP scan type\");",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
   }
 ]

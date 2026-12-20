@@ -322,7 +322,19 @@ narrower *rendering* of the same result.
       one type of TCP scan…", `NmapOps.cc:464-465`) and `-sL` with another
       ("-sL and -sn (skip port scan) are not valid with any other scan
       types"); the port had run the last of those too. The same scan type
-      twice is one, as in C. Open: running both is its own work. Pinned by
+      twice is one, as in C. `-sL` with `-O`, or `-A`, which the port had run
+      as a list scan, dropping the OS scan, is refused with 7.94's words too
+      ("WARNING: OS Scan is unreliable without a port scan…",
+      `NmapOps.cc:486-487`); `-sL -sV` and `-sL -sC` list the hosts in both.
+      Three differences remain, all refusals on both sides. A port list of
+      one protocol: `-sS -sU -p U:1` makes 7.94 skip the TCP scan with a
+      warning and run the UDP scan alone, and the port refuses it; to run it,
+      the port would also need 7.94's host groups, sized for UDP whatever
+      remains (`-sU -sS -p T:1` groups by 128 in 7.94). And the wording, where
+      another of 7.94's checks comes first: with `-sO` or `-sn` also given,
+      7.94 names those, and without root it says the scan type needs root,
+      where the port names the combination. Open: running both is its own
+      work. Pinned by
       `options::tests::scan_types_that_cannot_run_together` and
       `scan_types_that_cannot_run_together_are_refused` in
       `cli/tests/fail_closed.rs`. *(Found in the review of

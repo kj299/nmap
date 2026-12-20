@@ -1417,6 +1417,14 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     }
     if let Some(msg) = scan_types_error(&kinds) {
         cfg.invalid.push(msg);
+    } else if cfg.scan == ScanKind::List && cfg.os_detection {
+        // `-O` (or `-A`) with no port scan: 7.94's `fatal` (`NmapOps.cc:486-487`).
+        // The port had listed the hosts and dropped the OS scan.
+        cfg.invalid.push(
+            "WARNING: OS Scan is unreliable without a port scan.  You need to use a scan \
+             type along with it, such as -sS, -sT, -sF, etc instead of -sn"
+                .to_string(),
+        );
     }
     cfg
 }
@@ -1460,11 +1468,30 @@ fn scan_types_error(kinds: &[ScanKind]) -> Option<String> {
                 .to_string(),
         );
     }
-    Some(
-        "a TCP scan type with -sU: nmap-rs runs one scan type per run, so it would drop \
-         one of them. Run the TCP and the UDP scan separately."
-            .to_string(),
-    )
+    let tcp_flag = kinds
+        .iter()
+        .find(|k| **k != ScanKind::Udp)
+        .map_or("a TCP scan type", |k| scan_flag(*k));
+    Some(format!(
+        "{tcp_flag} with -sU: nmap-rs runs one scan type per run, and will not drop one \
+         of them. Run the TCP and the UDP scan separately."
+    ))
+}
+
+/// The flag that selects `kind`.
+fn scan_flag(kind: ScanKind) -> &'static str {
+    match kind {
+        ScanKind::Connect => "-sT",
+        ScanKind::Syn => "-sS",
+        ScanKind::Udp => "-sU",
+        ScanKind::Ack => "-sA",
+        ScanKind::Window => "-sW",
+        ScanKind::Maimon => "-sM",
+        ScanKind::Fin => "-sF",
+        ScanKind::Null => "-sN",
+        ScanKind::Xmas => "-sX",
+        ScanKind::List => "-sL",
+    }
 }
 
 #[cfg(test)]
@@ -2306,15 +2333,19 @@ mod tests {
         }
     }
 
-    /// `-S` must not be confused with the lowercase scan-type flags that
-    /// surround it in the match.
     /// Scan types the port cannot run together (`scan_types_error`): `-sL`
     /// with another, two TCP types (7.94's fatal errors), and a TCP type with
     /// `-sU` (7.94 runs both; the port cannot). Any one type, given once or
     /// twice, is fine.
     #[test]
     fn scan_types_that_cannot_run_together() {
-        for ok in [&["-sS"][..], &["-sU", "-sU"], &["-sT", "-sT"], &["-sL"]] {
+        for ok in [
+            &["-sS"][..],
+            &["-sU", "-sU"],
+            &["-sT", "-sT"],
+            &["-sL"],
+            &["-sL", "-sV"],
+        ] {
             let mut args = ok.to_vec();
             args.push("127.0.0.1");
             assert!(cfg(&args).invalid.is_empty(), "{args:?}");
@@ -2326,6 +2357,8 @@ mod tests {
             (&["-sA", "-sW", "-sU"], "more than one type of TCP scan"),
             (&["-sL", "-sU"], "not valid with any other scan types"),
             (&["-sT", "-sL"], "not valid with any other scan types"),
+            (&["-sL", "-O"], "OS Scan is unreliable without a port scan"),
+            (&["-A", "-sL"], "OS Scan is unreliable without a port scan"),
         ] {
             let mut args = bad.to_vec();
             args.push("127.0.0.1");
@@ -2335,6 +2368,8 @@ mod tests {
         }
     }
 
+    /// `-S` must not be confused with the lowercase scan-type flags that
+    /// surround it in the match.
     #[test]
     fn uppercase_s_does_not_collide_with_scan_types() {
         assert_eq!(cfg(&["-sS", "127.0.0.1"]).scan, ScanKind::Syn);

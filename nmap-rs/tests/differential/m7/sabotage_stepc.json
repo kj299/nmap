@@ -1021,5 +1021,43 @@
     "expect": [
       "output::tests::no_ports_element_without_ports"
     ]
+  },
+  {
+    "name": "too many matches are still listed",
+    "file": "crates/core/src/osscan.rs",
+    "old": "    if too_many_matches(matches) {\n        return Vec::new();\n    }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::too_many_matches_lists_none"
+    ]
+  },
+  {
+    "name": "too many matches still warn",
+    "file": "crates/core/src/osscan.rs",
+    "old": "    if !r.reliable && !too_many {",
+    "new": "    if !r.reliable {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::too_many_matches_gives_no_reliability_warning"
+    ]
   }
 ]

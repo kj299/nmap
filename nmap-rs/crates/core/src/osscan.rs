@@ -554,16 +554,17 @@ pub struct Report<'a> {
 #[must_use]
 pub fn render(r: &Report) -> String {
     let mut out = String::new();
+    let too_many = too_many_matches(r.matches);
 
-    if !r.reliable {
+    // Not when too many match: 7.94 gives no warning about results it does
+    // not show (`output.cc:1866-1869`).
+    if !r.reliable && !too_many {
         out.push_str(
             "Warning: OSScan results may be unreliable because we could not find at least 1 open and 1 closed port\n",
         );
     }
 
     let perfect = r.matches.num_perfect_matches;
-    let too_many = r.matches.outcome == Some(ScanOutcome::TooManyMatches)
-        || perfect > MAX_NAMED_PERFECT_MATCHES;
 
     if too_many {
         out.push_str("Too many fingerprints match this host to give specific OS details\n");
@@ -666,9 +667,24 @@ pub fn render(r: &Report) -> String {
     out
 }
 
+/// Whether too many fingerprints match to name any (`output.cc:1948-1949`):
+/// the matcher said so, or more than eight match perfectly. 7.94 then writes
+/// only "Too many fingerprints match this host to give specific OS details":
+/// no match in any format, and no warning about their reliability.
+#[must_use]
+pub fn too_many_matches(matches: &MatchResults) -> bool {
+    matches.outcome == Some(ScanOutcome::TooManyMatches)
+        || matches.num_perfect_matches > MAX_NAMED_PERFECT_MATCHES
+}
+
 /// The matches worth listing as guesses: capped, and only those close enough to the best.
+/// None when too many match ([`too_many_matches`]): 7.94 writes no `<osmatch>`
+/// and no grepable `OS:` field then (`output.cc:1875-1885`).
 #[must_use]
 pub fn listed_guesses(matches: &MatchResults) -> Vec<&crate::osdb::score::OsMatch> {
+    if too_many_matches(matches) {
+        return Vec::new();
+    }
     let Some(best) = matches.matches.first() else {
         return Vec::new();
     };
@@ -979,6 +995,31 @@ mod tests {
         assert!(listed_guesses(&results(ScanOutcome::NoMatches, 0, vec![])).is_empty());
     }
 
+    /// Too many matches lists none (`output.cc:1875-1885`, `:1948-1951`),
+    /// whether the matcher said so or more than eight are perfect. *Measured:*
+    /// `-sS -O -Pn -n -p 1-100 127.0.0.1` gives 7.94 no `<osmatch>` and no
+    /// grepable `OS:` field; the port had written ten of each.
+    #[test]
+    fn too_many_matches_lists_none() {
+        let perfect = |n: usize| {
+            results(
+                ScanOutcome::Success,
+                n,
+                (0..n).map(|i| os_match(&format!("os{i}"), 1.0)).collect(),
+            )
+        };
+        assert_eq!(listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES)).len(), 8);
+        assert!(too_many_matches(&perfect(MAX_NAMED_PERFECT_MATCHES + 1)));
+        assert!(listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES + 1)).is_empty());
+        let said = results(
+            ScanOutcome::TooManyMatches,
+            0,
+            vec![os_match("a", 0.95), os_match("b", 0.94)],
+        );
+        assert!(too_many_matches(&said));
+        assert!(listed_guesses(&said).is_empty());
+    }
+
     fn report_for<'a>(
         matches: &'a MatchResults,
         fp: &'a FingerPrint,
@@ -1094,6 +1135,37 @@ mod tests {
             out.contains("Too many fingerprints match this host"),
             "{out}"
         );
+    }
+
+    /// The "may be unreliable" warning is given only for results 7.94 shows:
+    /// not when too many match (`output.cc:1866-1869`). *Measured:* `-sS -O
+    /// -Pn -n -p 1-100 127.0.0.1`, no open port, gives 7.94 the "Too many"
+    /// line alone.
+    #[test]
+    fn too_many_matches_gives_no_reliability_warning() {
+        let (fp, seq) = (FingerPrint::default(), SeqReport::default());
+        let warning = "Warning: OSScan results may be unreliable";
+        let one = results(ScanOutcome::Success, 1, vec![os_match("a", 1.0)]);
+        let mut r = report_for(&one, &fp, &seq, None);
+        r.reliable = false;
+        assert!(render(&r).contains(warning));
+        for many in [
+            results(ScanOutcome::TooManyMatches, 0, vec![]),
+            results(
+                ScanOutcome::Success,
+                MAX_NAMED_PERFECT_MATCHES + 1,
+                (0..9).map(|i| os_match(&format!("os{i}"), 1.0)).collect(),
+            ),
+        ] {
+            let mut r = report_for(&many, &fp, &seq, None);
+            r.reliable = false;
+            let out = render(&r);
+            assert!(!out.contains(warning), "{out}");
+            assert!(
+                out.contains("Too many fingerprints match this host"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

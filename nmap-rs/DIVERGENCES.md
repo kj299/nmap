@@ -355,13 +355,20 @@ narrower *rendering* of the same result.
       `<extraports>`; the port writes one part per state, with its first
       port's reason, and no `<extrareasons>`. *Measured in review round 8.*
       Open.
-- [ ] `os-too-many-matches-listed` (`core::output::os_grepable`,
-      `core::osscan::render`, `cli`; ports
-      `output.cc:1866-1869`, `:1875-1885`, `:1948-1951`) — **when too many fingerprints match, the port
-      still lists them.** 7.94 writes no `OS:` field, no `<osmatch>` and no
-      "may be unreliable" warning then; the port writes ten names, ten
-      `<osmatch>` elements and the warning. *Measured in review round 8,*
-      `-sS -O -Pn -n -p 1-100 127.0.0.1`. Open.
+- [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
+      `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
+      `:1948-1951`) — **when too many fingerprints matched, the port still
+      listed them.** 7.94 writes only "Too many fingerprints match this host to
+      give specific OS details" then: no `OS:` field, no `<osmatch>`, and no
+      "may be unreliable" warning. The port wrote the line, but also ten names,
+      ten `<osmatch>` elements and the warning. *Measured in review round 8* of
+      the ignored-state output, `-sS -O -Pn -n -p 1-100 127.0.0.1`. One
+      predicate, `too_many_matches` (the matcher says so, or more than eight
+      match perfectly), now decides the line, the warning and the list, so
+      the three cannot disagree; the run now matches 7.94 in all three formats.
+      7.94 names more than eight perfect matches under `-d`; the port does not,
+      as before. Pinned by `too_many_matches_lists_none` and
+      `too_many_matches_gives_no_reliability_warning` in `osscan::tests`.
 - [x] `list-scan-empty-ports-element` (`core::output::xml_group`; ports
       `nmap.cc:2123-2134`, `output.cc:510`) — **a host with no ports scanned,
       as under `-sL`, got an empty `<ports>` in XML.** 7.94 writes none: a

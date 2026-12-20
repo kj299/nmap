@@ -1273,6 +1273,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             // `-d` or `-vv`: show the raw observation even when it is unfit to submit.
             // Asking to see it is not the same as being invited to send it in.
             always_show_fingerprint: cfg.debugging > 0 || cfg.verbose > 1,
+            debugging: cfg.debugging > 0,
         };
         let text = render(&report);
 
@@ -1282,7 +1283,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             open_tcp_port: selected.open_tcp,
             closed_tcp_port: selected.closed_tcp,
             closed_udp_port: selected.closed_udp,
-            matches: nmap_core::osscan::listed_guesses(matches)
+            matches: nmap_core::osscan::listed_guesses(matches, cfg.debugging > 0)
                 .into_iter()
                 .map(|m| {
                     let record = db.prints.get(m.index);

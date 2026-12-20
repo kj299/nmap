@@ -94,7 +94,8 @@ narrower *rendering* of the same result.
   from collapsing. The differential is strictly stronger for it.
 - **No decorative XML preamble.** The MVP omits `<!DOCTYPE nmaprun>`,
   `<?xml-stylesheet?>`, `<scaninfo>`, `<verbose>`, `<debugging>`, `<hostnames>`,
-  `<times>`, `reason_ttl`, and `startstr`/`xmloutputversion` attributes. These are
+  `<times>`, `<status>`'s `reason` and `reason_ttl`, and
+  `startstr`/`xmloutputversion` attributes. These are
   non-load-bearing for the connect scan and land with the output-fidelity pass.
 - ~~**Unknown-service labelling.** In `-oN` the MVP prints `unknown` in the SERVICE
   column (matching nmap); in `-oX`/`-oG` nmap emits an *empty* service field / no
@@ -361,12 +362,18 @@ narrower *rendering* of the same result.
       "may be unreliable" warning then; the port writes ten names, ten
       `<osmatch>` elements and the warning. *Measured in review round 8,*
       `-sS -O -Pn -n -p 1-100 127.0.0.1`. Open.
-- [ ] `list-scan-empty-ports-element` (`core::output`; ports `nmap.cc:2123-2134`,
-      `output.cc:510`) — **a host with no ports scanned, as under `-sL`, gets an
-      empty `<ports>` in XML.** 7.94 writes none: a list-scan host gets its
-      header and nothing more (`nmap.cc:2123-2134`), and `printportoutput`
-      returns before `<ports>` for any other host with no ports
-      (`output.cc:510`). *Measured in review round 8.* Open.
+- [x] `list-scan-empty-ports-element` (`core::output::xml_group`; ports
+      `nmap.cc:2123-2134`, `output.cc:510`) — **a host with no ports scanned,
+      as under `-sL`, got an empty `<ports>` in XML.** 7.94 writes none: a
+      list-scan host gets its header and nothing more (`nmap.cc:2123-2134`),
+      and `printportoutput` returns before `<ports>` for any other host with
+      no ports (`output.cc:510`). *Measured in review round 8* of the
+      ignored-state output; the port now writes a list-scan host's status,
+      address and names alone, and `<ports>` only for a host with ports, so
+      `-sL -n 127.0.0.1 -oX -` differs from 7.94 only as the "No decorative XML
+      preamble" note says: `<status>` without `reason` and `reason_ttl`, and
+      the line breaks. Pinned by
+      `output::tests::no_ports_element_without_ports`.
 - [ ] `reverse-dns-unported` (`cli`, `core::output`, `cli::nse`; ports
       `targets.cc:604-605`, `nmap_dns.cc`'s `nmap_mass_rdns`) — **the port
       never looks up a host's name; 7.94 does unless `-n`.** 7.94 resolves a

@@ -1234,47 +1234,56 @@ pub fn xml_group(
         }
         // A down host is its status, address and names alone (`nmap.cc:2155`): no
         // `<ports>`, OS or script elements. So is a timed-out one (`nmap.cc:2297-
-        // 2305`: the header and `<times>`, which the port does not write).
-        if host.state == crate::model::HostState::Down || timed_out(host) {
+        // 2305`: the header and `<times>`, which the port does not write), and a
+        // list-scan host (`nmap.cc:2123-2134`: the header, MAC and times).
+        if matches!(
+            host.state,
+            crate::model::HostState::Down | crate::model::HostState::Unknown
+        ) || timed_out(host)
+        {
             let _ = writeln!(out, "</host>");
             continue;
         }
 
-        let _ = writeln!(out, "<ports>");
-        // <extraports> for each ignored state.
-        for (st, count) in ignored_states(host, meta) {
-            let _ = writeln!(
-                out,
-                "<extraports state=\"{}\" count=\"{}\"/>",
-                st.as_str(),
-                count
-            );
+        // No `<ports>` for a host with no ports scanned: `printportoutput`
+        // returns before writing it (`output.cc:510`).
+        if !host.ports.is_empty() {
+            let _ = writeln!(out, "<ports>");
+            // <extraports> for each ignored state.
+            for (st, count) in ignored_states(host, meta) {
+                let _ = writeln!(
+                    out,
+                    "<extraports state=\"{}\" count=\"{}\"/>",
+                    st.as_str(),
+                    count
+                );
+            }
+            for p in shown_ports(host, meta) {
+                let svc = service_name(p.number, p.protocol, p.service.name.as_deref(), services);
+                let script_xml: String = scripts
+                    .map_or(&[][..], |s| s.port(p.protocol, p.number))
+                    .iter()
+                    .map(|s| String::from_utf8_lossy(&s.xml()).into_owned())
+                    .collect();
+                // No `<service>` for a port with no name, fingerprint or tunnel.
+                let service = if has_service(p.number, p.protocol, &p.service, services) {
+                    service_xml(svc, &p.service, meta.service_version)
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "<port protocol=\"{}\" portid=\"{}\"><state state=\"{}\" reason=\"{}\"/>{}{}</port>",
+                    p.protocol.as_str(),
+                    p.number,
+                    p.state.as_str(),
+                    p.reason.as_str(),
+                    service,
+                    script_xml,
+                );
+            }
+            let _ = writeln!(out, "</ports>");
         }
-        for p in shown_ports(host, meta) {
-            let svc = service_name(p.number, p.protocol, p.service.name.as_deref(), services);
-            let script_xml: String = scripts
-                .map_or(&[][..], |s| s.port(p.protocol, p.number))
-                .iter()
-                .map(|s| String::from_utf8_lossy(&s.xml()).into_owned())
-                .collect();
-            // No `<service>` for a port with no name, fingerprint or tunnel.
-            let service = if has_service(p.number, p.protocol, &p.service, services) {
-                service_xml(svc, &p.service, meta.service_version)
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "<port protocol=\"{}\" portid=\"{}\"><state state=\"{}\" reason=\"{}\"/>{}{}</port>",
-                p.protocol.as_str(),
-                p.number,
-                p.state.as_str(),
-                p.reason.as_str(),
-                service,
-                script_xml,
-            );
-        }
-        let _ = writeln!(out, "</ports>");
         if let Some(os) = &host.os {
             out.push_str(&os_xml(os));
         }
@@ -2731,6 +2740,28 @@ mod tests {
             ),
             "{normal}"
         );
+    }
+
+    /// A list-scan host is its header alone in XML, with no `<ports>`
+    /// (`nmap.cc:2123-2134`), and so is any host with no ports scanned
+    /// (`output.cc:510`). *Measured:* `-sL -n 127.0.0.1 -oX -`.
+    #[test]
+    fn no_ports_element_without_ports() {
+        // An OS report on it, which only a scanned host may write, would show
+        // the list-scan host taken for one.
+        let mut listed = Host::new(IpAddr::V4(Ipv4Addr::LOCALHOST), HostState::Unknown);
+        listed.os = Some(os_report());
+        let portless = Host::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), HostState::Up);
+        let results = ScanResults {
+            hosts: vec![listed, portless],
+            ..Default::default()
+        };
+        let xml = xml_group(&results, &meta(), None);
+        assert!(xml.contains(
+            "<status state=\"unknown\"/>\n<address addr=\"127.0.0.1\" addrtype=\"ipv4\"/>\n</host>\n"
+        ), "{xml}");
+        assert!(!xml.contains("<ports"), "{xml}");
+        assert!(!xml.contains("<os>"), "{xml}");
     }
 
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule

@@ -348,6 +348,19 @@ narrower *rendering* of the same result.
       `scan_types_that_cannot_run_together_are_refused` in
       `cli/tests/fail_closed.rs`. *(Found in the review of
       `not-shown-singular`; refused since 2026-12-20.)*
+- [ ] `os-output-details` (`core::osscan`, `core::output`; ports
+      `output.cc:1870-1946`, `printosclassificationoutput`, `write_merged_fpr`)
+      — **the rest of the `-O` block differs from 7.94 in five ways.** With
+      perfect matches 7.94 lists only those as `<osmatch>` and in grepable
+      `OS:` (`output.cc:1878-1883`); the port also lists close imperfect ones
+      (two perfect and one at 94% gave three where 7.94 gave two). With none
+      perfect 7.94 writes no grepable `OS:` field; the port writes up to ten
+      guesses. The "Device type:", "Running:" and "OS CPE:" lines are not
+      ported. The fingerprint block has no "TCP/IP fingerprint:" header, no
+      `SCAN(...)` line, and no `OS:`-prefixed wrapping. And normal output has
+      a blank line after the port table where 7.94 has none, and none after
+      the fingerprint where 7.94 has one. *Measured in the review of
+      `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
 - [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
       `get_state_reason_summary`) — **an ignored state's reasons are not
       broken down.** 7.94 writes one "Not shown" part per (reason, protocol)
@@ -366,8 +379,10 @@ narrower *rendering* of the same result.
       predicate, `too_many_matches` (the matcher says so, or more than eight
       match perfectly), now decides the line, the warning and the list, so
       the three cannot disagree; the run now matches 7.94 in all three formats.
-      7.94 names more than eight perfect matches under `-d`; the port does not,
-      as before. Pinned by `too_many_matches_lists_none` and
+      Under `-d` more than eight perfect matches are not too many, in 7.94 and
+      now in the port, which names them in every format and warns as 7.94
+      does (measured with a test OS database of nine perfect matches, with and
+      without `-d`). Pinned by `too_many_matches_lists_none` and
       `too_many_matches_gives_no_reliability_warning` in `osscan::tests`.
 - [x] `list-scan-empty-ports-element` (`core::output::xml_group`; ports
       `nmap.cc:2123-2134`, `output.cc:510`) — **a host with no ports scanned,

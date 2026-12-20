@@ -545,6 +545,9 @@ pub struct Report<'a> {
     /// from being invited to submit it, and that holds whether or not the host was
     /// identified.
     pub always_show_fingerprint: bool,
+    /// `-d`: more than eight perfect matches are named all the same
+    /// (`too_many_matches`). `-vv` does not do this; only `o.debugging` does.
+    pub debugging: bool,
 }
 
 /// Render the plain-text `-O` block, porting `printosscanoutput`.
@@ -554,7 +557,7 @@ pub struct Report<'a> {
 #[must_use]
 pub fn render(r: &Report) -> String {
     let mut out = String::new();
-    let too_many = too_many_matches(r.matches);
+    let too_many = too_many_matches(r.matches, r.debugging);
 
     // Not when too many match: 7.94 gives no warning about results it does
     // not show (`output.cc:1866-1869`).
@@ -592,7 +595,7 @@ pub fn render(r: &Report) -> String {
         // Matches, but none perfect. Guesses are printed only when asked for, or when the
         // fingerprint is not submittable anyway — in which case a guess is more useful to
         // the user than a submission request.
-        let listed = listed_guesses(r.matches);
+        let listed = listed_guesses(r.matches, r.debugging);
         if (r.osscan_guess || r.submission_reason.is_some()) && !listed.is_empty() {
             let rendered: Vec<String> = listed
                 .iter()
@@ -667,22 +670,26 @@ pub fn render(r: &Report) -> String {
     out
 }
 
-/// Whether too many fingerprints match to name any (`output.cc:1948-1949`):
-/// the matcher said so, or more than eight match perfectly. 7.94 then writes
-/// only "Too many fingerprints match this host to give specific OS details":
-/// no match in any format, and no warning about their reliability.
+/// Whether too many fingerprints match to name any (`output.cc:1867-1868`,
+/// `:1875-1876`, `:1948-1949`): the matcher said so, or more than eight match
+/// perfectly and `debugging` (`-d`) is off. 7.94 then writes only "Too many
+/// fingerprints match this host to give specific OS details": no match in any
+/// format, and no warning about their reliability.
 #[must_use]
-pub fn too_many_matches(matches: &MatchResults) -> bool {
+pub fn too_many_matches(matches: &MatchResults, debugging: bool) -> bool {
     matches.outcome == Some(ScanOutcome::TooManyMatches)
-        || matches.num_perfect_matches > MAX_NAMED_PERFECT_MATCHES
+        || (matches.num_perfect_matches > MAX_NAMED_PERFECT_MATCHES && !debugging)
 }
 
 /// The matches worth listing as guesses: capped, and only those close enough to the best.
 /// None when too many match ([`too_many_matches`]): 7.94 writes no `<osmatch>`
 /// and no grepable `OS:` field then (`output.cc:1875-1885`).
 #[must_use]
-pub fn listed_guesses(matches: &MatchResults) -> Vec<&crate::osdb::score::OsMatch> {
-    if too_many_matches(matches) {
+pub fn listed_guesses(
+    matches: &MatchResults,
+    debugging: bool,
+) -> Vec<&crate::osdb::score::OsMatch> {
+    if too_many_matches(matches, debugging) {
         return Vec::new();
     }
     let Some(best) = matches.matches.first() else {
@@ -975,7 +982,7 @@ mod tests {
                 os_match("e", 0.80),
             ],
         );
-        let listed = listed_guesses(&matches);
+        let listed = listed_guesses(&matches, false);
         assert_eq!(
             listed
                 .iter()
@@ -991,8 +998,8 @@ mod tests {
             0,
             (0..20).map(|i| os_match(&format!("os{i}"), 0.99)).collect(),
         );
-        assert_eq!(listed_guesses(&many).len(), MAX_LISTED_GUESSES);
-        assert!(listed_guesses(&results(ScanOutcome::NoMatches, 0, vec![])).is_empty());
+        assert_eq!(listed_guesses(&many, false).len(), MAX_LISTED_GUESSES);
+        assert!(listed_guesses(&results(ScanOutcome::NoMatches, 0, vec![]), false).is_empty());
     }
 
     /// Too many matches lists none (`output.cc:1875-1885`, `:1948-1951`),
@@ -1008,16 +1015,28 @@ mod tests {
                 (0..n).map(|i| os_match(&format!("os{i}"), 1.0)).collect(),
             )
         };
-        assert_eq!(listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES)).len(), 8);
-        assert!(too_many_matches(&perfect(MAX_NAMED_PERFECT_MATCHES + 1)));
-        assert!(listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES + 1)).is_empty());
+        assert_eq!(
+            listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES), false).len(),
+            8
+        );
+        assert!(too_many_matches(
+            &perfect(MAX_NAMED_PERFECT_MATCHES + 1),
+            false
+        ));
+        assert!(listed_guesses(&perfect(MAX_NAMED_PERFECT_MATCHES + 1), false).is_empty());
         let said = results(
             ScanOutcome::TooManyMatches,
             0,
             vec![os_match("a", 0.95), os_match("b", 0.94)],
         );
-        assert!(too_many_matches(&said));
-        assert!(listed_guesses(&said).is_empty());
+        assert!(too_many_matches(&said, false));
+        assert!(listed_guesses(&said, false).is_empty());
+        // Under `-d` more than eight perfect matches are named all the same;
+        // a matcher that says "too many" is believed either way.
+        let nine = perfect(MAX_NAMED_PERFECT_MATCHES + 1);
+        assert!(!too_many_matches(&nine, true));
+        assert_eq!(listed_guesses(&nine, true).len(), 9);
+        assert!(too_many_matches(&said, true));
     }
 
     fn report_for<'a>(
@@ -1042,6 +1061,7 @@ mod tests {
             reliable: true,
             verbose: false,
             always_show_fingerprint: false,
+            debugging: false,
         }
     }
 

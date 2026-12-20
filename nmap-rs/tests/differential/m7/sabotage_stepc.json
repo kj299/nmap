@@ -173,8 +173,8 @@
   {
     "name": "XML reports a timed-out host's ports",
     "file": "crates/core/src/output.rs",
-    "old": "if host.state == crate::model::HostState::Down || timed_out(host) {",
-    "new": "if host.state == crate::model::HostState::Down {",
+    "old": "        ) || timed_out(host)\n        {",
+    "new": "        )\n        {",
     "cmd": [
       "cargo",
       "test",
@@ -982,6 +982,44 @@
     ],
     "expect": [
       "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "a list-scan host gets <ports>",
+    "file": "crates/core/src/output.rs",
+    "old": "            crate::model::HostState::Down | crate::model::HostState::Unknown\n",
+    "new": "            crate::model::HostState::Down\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::no_ports_element_without_ports"
+    ]
+  },
+  {
+    "name": "a host with no ports gets an empty <ports>",
+    "file": "crates/core/src/output.rs",
+    "old": "        if !host.ports.is_empty() {\n            let _ = writeln!(out, \"<ports>\");",
+    "new": "        if true {\n            let _ = writeln!(out, \"<ports>\");",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::no_ports_element_without_ports"
     ]
   }
 ]

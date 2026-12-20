@@ -162,3 +162,28 @@ fn help_and_version_are_unaffected() {
         assert!(!stdout.is_empty(), "{flag} should print something");
     }
 }
+
+/// Two scan types the port cannot run together are refused, not one of them
+/// dropped (`one-scan-type-per-run`). `-sS -sU` used to run only the UDP scan,
+/// warning that no TCP scan type was given; 7.94 runs both. Two TCP scan
+/// types and `-sL` with another are 7.94's own fatal errors.
+#[test]
+fn scan_types_that_cannot_run_together_are_refused() {
+    for (types, says) in [
+        (&["-sS", "-sU"][..], "one scan type per run"),
+        (&["-sU", "-sT"][..], "one scan type per run"),
+        (&["-sS", "-sT"][..], "more than one type of TCP scan"),
+        (&["-sF", "-sA"][..], "more than one type of TCP scan"),
+        (&["-sL", "-sS"][..], "not valid with any other scan types"),
+    ] {
+        let mut args = types.to_vec();
+        args.extend_from_slice(&["-Pn", "-n", "-p", "1", "127.0.0.1"]);
+        let (stdout, stderr, ok) = run(&args);
+        assert!(!ok, "{args:?} must be refused");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+        assert!(
+            !stdout.contains("Nmap scan report"),
+            "{args:?} scanned anyway:\n{stdout}"
+        );
+    }
+}

@@ -335,10 +335,13 @@ narrower *rendering* of the same result.
         and as root it refuses, as for `-sL -O`. The port cannot tell root
         when it reads its options.
       - The wording, where another of 7.94's checks comes first, both
-        refusing: with `-sO` or `-sn` also given, 7.94 names those; without
-        root it says the scan type needs root, and for `-sL -O` that OS
-        detection does (`NmapOps.cc:455`), where the port names the
-        combination. Open: running both is its own
+        refusing. With `-sO` or `-sn` also given, 7.94 names those; the port,
+        which has neither, names the combination when it refuses one
+        (`-sS -sU -sO`), and otherwise calls them unsupported options
+        (`-sS -sO`). Without root, 7.94 says the scan type needs root where
+        the port names the combination, and for `-sL -O` says OS detection
+        needs root (`NmapOps.cc:455`) where the port gives 7.94's message for
+        root, "WARNING: OS Scan is unreliable without a port scan…". Open: running both is its own
       work. Pinned by
       `options::tests::scan_types_that_cannot_run_together` and
       `scan_types_that_cannot_run_together_are_refused` in

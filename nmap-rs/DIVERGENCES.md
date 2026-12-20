@@ -357,11 +357,12 @@ narrower *rendering* of the same result.
       ones alone, as 7.94 does, `output.cc:1878-1883`, pinned by
       `too_many_matches_lists_none`.) The "Device type:", "Running:" and "OS CPE:" lines are not
       ported. The fingerprint block has no "TCP/IP fingerprint:" header, no
-      `SCAN(...)` line, and no `OS:`-prefixed wrapping. And normal output has
-      a blank line after the port table where 7.94 has none, and none after
-      the fingerprint where 7.94 has one: symptoms of the OS block's
-      placement after "Nmap done" (`os-block-held-for-the-run`,
-      `nse-os-block-after-scripts`). *Measured in the review of
+      `SCAN(...)` line, no `OS:`-prefixed wrapping, and no blank line after
+      it: 7.94 prints `"TCP/IP fingerprint:\n%s\n"` (`output.cc:1811-1813`)
+      over a fingerprint whose every line already ends in a newline. And
+      normal output has a blank line after the port table where 7.94 has
+      none, a symptom of the OS block's placement after "Nmap done"
+      (`os-block-held-for-the-run`, `nse-os-block-after-scripts`). *Measured in the review of
       `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
 - [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
       `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's

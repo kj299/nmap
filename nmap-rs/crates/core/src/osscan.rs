@@ -681,7 +681,9 @@ pub fn too_many_matches(matches: &MatchResults, debugging: bool) -> bool {
         || (matches.num_perfect_matches > MAX_NAMED_PERFECT_MATCHES && !debugging)
 }
 
-/// The matches worth listing as guesses: capped, and only those close enough to the best.
+/// The matches 7.94 lists as `<osmatch>` and in grepable `OS:`: every perfect
+/// match when there are any, else the guesses, capped at ten and only those
+/// close enough to the best.
 /// None when too many match ([`too_many_matches`]): 7.94 writes no `<osmatch>`
 /// and no grepable `OS:` field then (`output.cc:1875-1885`).
 #[must_use]

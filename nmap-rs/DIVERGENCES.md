@@ -94,7 +94,8 @@ narrower *rendering* of the same result.
   from collapsing. The differential is strictly stronger for it.
 - **No decorative XML preamble.** The MVP omits `<!DOCTYPE nmaprun>`,
   `<?xml-stylesheet?>`, `<scaninfo>`, `<verbose>`, `<debugging>`, `<hostnames>`,
-  `<times>`, `reason_ttl`, and `startstr`/`xmloutputversion` attributes. These are
+  `<times>`, `<status>`'s `reason` and `reason_ttl`, and
+  `startstr`/`xmloutputversion` attributes. These are
   non-load-bearing for the connect scan and land with the output-fidelity pass.
 - ~~**Unknown-service labelling.** In `-oN` the MVP prints `unknown` in the SERVICE
   column (matching nmap); in `-oX`/`-oG` nmap emits an *empty* service field / no
@@ -369,8 +370,9 @@ narrower *rendering* of the same result.
       no ports (`output.cc:510`). *Measured in review round 8* of the
       ignored-state output; the port now writes a list-scan host's status,
       address and names alone, and `<ports>` only for a host with ports, so
-      `-sL -n 127.0.0.1 -oX -` differs from 7.94 only in what the XML preamble
-      and status entries already say. Pinned by
+      `-sL -n 127.0.0.1 -oX -` differs from 7.94 only as the "No decorative XML
+      preamble" note says: `<status>` without `reason` and `reason_ttl`, and
+      the line breaks. Pinned by
       `output::tests::no_ports_element_without_ports`.
 - [ ] `reverse-dns-unported` (`cli`, `core::output`, `cli::nse`; ports
       `targets.cc:604-605`, `nmap_dns.cc`'s `nmap_mass_rdns`) — **the port

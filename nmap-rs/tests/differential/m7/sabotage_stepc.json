@@ -985,7 +985,7 @@
     ]
   },
   {
-    "name": "a list-scan host gets <ports>",
+    "name": "a list-scan host gets the elements after its header (OS, scripts)",
     "file": "crates/core/src/output.rs",
     "old": "            crate::model::HostState::Down | crate::model::HostState::Unknown\n",
     "new": "            crate::model::HostState::Down\n",

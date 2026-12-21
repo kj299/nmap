@@ -292,7 +292,7 @@ fn ignored_states(host: &Host, meta: &ScanMeta) -> Vec<(PortState, usize)> {
 /// builds them (`portreasons.cc:320-382`). Entries are made in port order,
 /// TCP before UDP, then sorted most ports first; on a tie the later entry
 /// comes first, as `reason_sort`'s merge takes the right-hand one when the
-/// counts are equal (`portreasons.cc:295-300`, in `reason_sort`, 267-316).
+/// counts are equal (`portreasons.cc:295-300`, in `reason_sort`, 267-317).
 fn reason_summary(host: &Host, state: PortState) -> Vec<(Reason, Protocol, Vec<u16>)> {
     let mut ports: Vec<&crate::model::Port> =
         host.ports.iter().filter(|p| p.state == state).collect();

@@ -292,7 +292,7 @@ fn ignored_states(host: &Host, meta: &ScanMeta) -> Vec<(PortState, usize)> {
 /// builds them (`portreasons.cc:320-382`). Entries are made in port order,
 /// TCP before UDP, then sorted most ports first; on a tie the later entry
 /// comes first, as `reason_sort`'s merge takes the right-hand one when the
-/// counts are equal (`portreasons.cc:296-300`).
+/// counts are equal (`portreasons.cc:295-300`, in `reason_sort`, 267-316).
 fn reason_summary(host: &Host, state: PortState) -> Vec<(Reason, Protocol, Vec<u16>)> {
     let mut ports: Vec<&crate::model::Port> =
         host.ports.iter().filter(|p| p.state == state).collect();
@@ -2859,6 +2859,35 @@ mod tests {
                  </extraports>\n"
             ),
             "{xml}"
+        );
+    }
+
+    /// "ports" for a one-port reason in a larger state: the word follows the
+    /// state's count, not the entry's (`output.cc:598`). *Measured:* `-sS`
+    /// over 30 dropped ports and one rejected with host-unreach gives 7.94
+    /// "30 filtered tcp ports (no-response), 1 filtered tcp ports
+    /// (host-unreach)".
+    #[test]
+    fn a_one_port_reason_in_a_larger_state_says_ports() {
+        let h = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::Filtered, Reason::NoResponse, 30),
+                (PortState::Filtered, Reason::HostUnreach, 1),
+                (PortState::Open, Reason::ConnAccept, 1),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &meta(), None);
+        assert!(
+            normal.contains(
+                "Not shown: 30 filtered tcp ports (no-response), 1 filtered tcp ports (host-unreach)\n"
+            ),
+            "{normal}"
         );
     }
 

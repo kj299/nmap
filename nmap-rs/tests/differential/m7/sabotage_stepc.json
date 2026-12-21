@@ -1193,5 +1193,24 @@
       "output::tests::port_ranges_join_runs",
       "output::tests::ignored_states_are_broken_down_by_reason"
     ]
+  },
+  {
+    "name": "a reason's part counts its own ports for the plural",
+    "file": "crates/core/src/output.rs",
+    "old": "                            if *n == 1 { \"\" } else { \"s\" },",
+    "new": "                            if ports.len() == 1 { \"\" } else { \"s\" },",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_one_port_reason_in_a_larger_state_says_ports"
+    ]
   }
 ]

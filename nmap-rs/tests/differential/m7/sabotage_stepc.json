@@ -1212,5 +1212,157 @@
     "expect": [
       "output::tests::a_one_port_reason_in_a_larger_state_says_ports"
     ]
+  },
+  {
+    "name": "an ICMP-rejected connect is retried like a timeout",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            PortState::Filtered if res.reason != Reason::NoResponse => {",
+    "new": "            PortState::Filtered if false => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::an_icmp_rejected_connect_is_an_answer_not_a_timeout"
+    ]
+  },
+  {
+    "name": "host unreachable is not told apart",
+    "file": "crates/sys/src/net.rs",
+    "old": "            io::ErrorKind::HostUnreachable => Self::HostUnreach,",
+    "new": "            io::ErrorKind::HostUnreachable => Self::Other,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests"
+    ],
+    "expect": [
+      "net::tests::connect_errors_are_told_apart_as_7_94_does"
+    ]
+  },
+  {
+    "name": "an ICMP-reported failure gets no reason",
+    "file": "crates/sys/src/net.rs",
+    "old": "            answered(PortState::Filtered, Reason::HostUnreach)\n",
+    "new": "            answered(PortState::Filtered, Reason::NoResponse)\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests"
+    ],
+    "expect": [
+      "net::tests::verdict_covers_every_branch"
+    ]
+  },
+  {
+    "name": "an ICMP answer to a retry adjusts the windows",
+    "file": "crates/sys/src/scan.rs",
+    "old": "                if probe.tryno > 0 {\n                    ctx.sched.on_reply_untimed",
+    "new": "                if false {\n                    ctx.sched.on_reply_untimed",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::an_icmp_answer_to_a_retry_adjusts_no_window"
+    ]
+  },
+  {
+    "name": "EPERM is called admin-prohibited",
+    "file": "crates/sys/src/net.rs",
+    "old": "            if code == libc::EPERM {\n                return Self::Other;\n            }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests"
+    ],
+    "expect": [
+      "net::tests::connect_errors_are_told_apart_as_7_94_does"
+    ]
+  },
+  {
+    "name": "an untimed host reply counts toward the growth scale",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
+  },
+  {
+    "name": "an untimed reply counts toward the growth scale",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_reply_untimed(&mut self) {\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self) {\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
+  },
+  {
+    "name": "an untimed host reply grows the window",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.ack(&self.perf, 1.0);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
   }
 ]

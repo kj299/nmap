@@ -283,6 +283,22 @@ async fn run_group<C, F>(
                 ctx.finals.push((probe.port, res.state, res.reason));
                 ctx.host.state = HostState::Up;
             }
+            // An ICMP-reported failure is an answer: the port is filtered for
+            // that reason and not probed again, as 7.94 updates it at once and
+            // marks only `no-response` timed out (`scan_engine_connect.cc:321-322`).
+            // It does not make the host up: 7.94 sets `HOST_DOWN` for these.
+            // Answering a retransmission, it adjusts no congestion window, as
+            // ICMP errors are often rate limited (`scan_engine.cc:2107-2118`).
+            PortState::Filtered if res.reason != Reason::NoResponse => {
+                if probe.tryno > 0 {
+                    ctx.sched.on_reply_untimed(probe, rtt_micros(&res));
+                    group.on_reply_untimed();
+                } else {
+                    ctx.sched.on_reply(probe, rtt_micros(&res));
+                    group.on_reply();
+                }
+                ctx.finals.push((probe.port, res.state, res.reason));
+            }
             _ => {
                 let before = ctx.sched.resolved();
                 ctx.sched.on_timeout(probe);
@@ -860,6 +876,95 @@ mod tests {
             reason: Reason::NoResponse,
             rtt: None,
         }
+    }
+
+    /// Probes made by `rejected`, the connect below.
+    static REJECTED_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A connect an ICMP host unreachable turns away at once.
+    async fn rejected(_: SocketAddr, _: Duration) -> ConnectResult {
+        REJECTED_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ConnectResult {
+            state: PortState::Filtered,
+            reason: Reason::HostUnreach,
+            rtt: Some(Duration::from_millis(1)),
+        }
+    }
+
+    /// An ICMP-reported failure is an answer: the port is filtered for that
+    /// reason after one probe, not retried as a timeout would be, and the host
+    /// is not made up by it (`scan_engine_connect.cc:282-286`, `:321-322`).
+    #[tokio::test]
+    async fn an_icmp_rejected_connect_is_an_answer_not_a_timeout() {
+        let c = cfg(vec![80, 81]);
+        let results =
+            connect_scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, rejected).await;
+        let h = &results.hosts[0];
+        assert_eq!(h.ports.len(), 2, "{h:?}");
+        for p in &h.ports {
+            assert_eq!(
+                (p.state, p.reason),
+                (PortState::Filtered, Reason::HostUnreach)
+            );
+        }
+        assert_eq!(
+            REJECTED_PROBES.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one probe a port"
+        );
+        assert_eq!(h.state, HostState::Down);
+    }
+
+    /// Probes made by `rejected_on_retry`, the connect below.
+    static RETRY_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A connect that gets no answer the first time and an ICMP host
+    /// unreachable the second.
+    async fn rejected_on_retry(_: SocketAddr, _: Duration) -> ConnectResult {
+        if RETRY_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            ConnectResult {
+                state: PortState::Filtered,
+                reason: Reason::NoResponse,
+                rtt: None,
+            }
+        } else {
+            ConnectResult {
+                state: PortState::Filtered,
+                reason: Reason::HostUnreach,
+                rtt: Some(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// An ICMP error answering a retransmission resolves the port but adjusts
+    /// no congestion window, as 7.94's `ultrascan_port_probe_update` refuses
+    /// for a filtered answer to a probe past its first try
+    /// (`scan_engine.cc:2107-2118`): the windows end as a timeout followed by
+    /// an untimed answer leaves them, not as a timed one would.
+    #[tokio::test]
+    async fn an_icmp_answer_to_a_retry_adjusts_no_window() {
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0)];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut rate = RateLimiter::new(None, None);
+        run_group(&mut ctxs, &mut group, &mut rate, 0, rejected_on_retry).await;
+        assert_eq!(RETRY_PROBES.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            (ctxs[0].finals[0].1, ctxs[0].finals[0].2),
+            (PortState::Filtered, Reason::HostUnreach)
+        );
+        // The same events by hand: a timeout, then an untimed answer.
+        let mut host = ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0).sched;
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let first = host.next_probe().unwrap();
+        g.on_send();
+        host.on_timeout(first);
+        g.on_timeout();
+        let retry = host.next_probe().unwrap();
+        g.on_send();
+        host.on_reply_untimed(retry, 1000);
+        g.on_reply_untimed();
+        assert!((ctxs[0].sched.cwnd() - host.cwnd()).abs() < f64::EPSILON);
+        assert!((group.cwnd() - g.cwnd()).abs() < f64::EPSILON);
     }
 
     /// D4 in flight: a probe still out at its host's deadline is cancelled

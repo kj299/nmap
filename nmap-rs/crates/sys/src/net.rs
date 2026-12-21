@@ -26,30 +26,109 @@ pub struct ConnectResult {
     pub rtt: Option<Duration>,
 }
 
+/// Why a connect failed, as 7.94's connect scan tells the errors apart
+/// (`handleConnectResult`, `scan_engine_connect.cc:243-319`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectFailure {
+    /// `ECONNREFUSED`: the port answered with a RST.
+    Refused,
+    /// `ETIMEDOUT`, `EHOSTDOWN`: nothing came back.
+    NoResponse,
+    /// `EHOSTUNREACH`: an ICMP host unreachable, or on Linux an
+    /// administratively prohibited reject (codes 10, 13).
+    HostUnreach,
+    /// `ENETUNREACH`.
+    NetUnreach,
+    /// `EACCES`: an administratively prohibited reject, where the system
+    /// reports it so (C notes IPv6 hosts).
+    AdminProhibited,
+    /// `ENOPROTOOPT`: an ICMP protocol unreachable.
+    ProtoUnreach,
+    /// `ENONET`: on Linux, ICMP host isolated (type 3 code 8).
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        allow(dead_code, reason = "ENONET is Linux's; elsewhere nothing maps to it")
+    )]
+    DestUnreach,
+    /// Anything else, `EPERM` among them. 7.94 calls an error it does not
+    /// name "Strange" and leaves the port as it was; some it treats apart
+    /// (`ENETDOWN`, `ENETRESET` and `ECONNABORTED` end the scan, `EAGAIN`
+    /// marks the host up, `scan_engine_connect.cc:263-318`), which the port
+    /// does not (`connect-scan-other-errors`). Here, as before, it is
+    /// filtered with no response.
+    Other,
+}
+
+impl ConnectFailure {
+    /// The failure an I/O error from `connect` stands for: by `errno` where
+    /// the standard library has no kind for it, else by kind.
+    fn of(e: &io::Error) -> Self {
+        #[cfg(unix)]
+        if let Some(code) = e.raw_os_error() {
+            if code == libc::ENOPROTOOPT {
+                return Self::ProtoUnreach;
+            }
+            // 7.94 names `EACCES` only; `EPERM`, which `std` folds into the
+            // same `PermissionDenied` kind, falls to its "Strange" branch.
+            if code == libc::EPERM {
+                return Self::Other;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if code == libc::ENONET {
+                return Self::DestUnreach;
+            }
+            if code == libc::EHOSTDOWN {
+                return Self::NoResponse;
+            }
+        }
+        match e.kind() {
+            io::ErrorKind::ConnectionRefused => Self::Refused,
+            io::ErrorKind::TimedOut => Self::NoResponse,
+            io::ErrorKind::HostUnreachable => Self::HostUnreach,
+            io::ErrorKind::NetworkUnreachable => Self::NetUnreach,
+            io::ErrorKind::PermissionDenied => Self::AdminProhibited,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Interpret a connect attempt's raw outcome into a [`ConnectResult`] — the
 /// pure decision logic, split out from the I/O so every branch is unit-testable
 /// without real network timing.
 ///
 /// `connect` is `None` if the timeout fired, else `Some(Ok(()))` for a completed
-/// handshake or `Some(Err(kind))` for a connect error. Only `ConnectionRefused`
-/// is a definite **closed**; a timeout or any other error is **filtered**.
-/// (Kept to `std`-stable error kinds so it holds on the declared MSRV.)
-fn verdict(connect: Option<Result<(), io::ErrorKind>>, elapsed: Duration) -> ConnectResult {
+/// handshake or `Some(Err(failure))` for a connect error. A refusal is
+/// **closed**. An ICMP-reported failure is **filtered** with its own reason
+/// and the RTT it took, a definite answer as in 7.94; a timeout, or an error
+/// 7.94 does not name, is **filtered**, `no-response`, with no RTT, a probe to
+/// try again.
+fn verdict(connect: Option<Result<(), ConnectFailure>>, elapsed: Duration) -> ConnectResult {
+    let answered = |state, reason| ConnectResult {
+        state,
+        reason,
+        rtt: Some(elapsed),
+    };
     match connect {
         // Handshake completed → open; the connect itself is a real round-trip.
-        Some(Ok(())) => ConnectResult {
-            state: PortState::Open,
-            reason: Reason::ConnAccept,
-            rtt: Some(elapsed),
-        },
+        Some(Ok(())) => answered(PortState::Open, Reason::ConnAccept),
         // Explicit refusal (RST) → closed; also a real round-trip.
-        Some(Err(io::ErrorKind::ConnectionRefused)) => ConnectResult {
-            state: PortState::Closed,
-            reason: Reason::ConnRefused,
-            rtt: Some(elapsed),
-        },
-        // Timeout (None) or any other error → no useful answer → filtered.
-        _ => ConnectResult {
+        Some(Err(ConnectFailure::Refused)) => answered(PortState::Closed, Reason::ConnRefused),
+        Some(Err(ConnectFailure::HostUnreach)) => {
+            answered(PortState::Filtered, Reason::HostUnreach)
+        }
+        Some(Err(ConnectFailure::NetUnreach)) => answered(PortState::Filtered, Reason::NetUnreach),
+        Some(Err(ConnectFailure::AdminProhibited)) => {
+            answered(PortState::Filtered, Reason::AdminProhibited)
+        }
+        Some(Err(ConnectFailure::ProtoUnreach)) => {
+            answered(PortState::Filtered, Reason::ProtoUnreach)
+        }
+        Some(Err(ConnectFailure::DestUnreach)) => {
+            answered(PortState::Filtered, Reason::DestUnreach)
+        }
+        // Timeout, `ETIMEDOUT`/`EHOSTDOWN`, or an error 7.94 does not name →
+        // no useful answer → filtered, and the probe times out.
+        None | Some(Err(ConnectFailure::NoResponse | ConnectFailure::Other)) => ConnectResult {
             state: PortState::Filtered,
             reason: Reason::NoResponse,
             rtt: None,
@@ -65,6 +144,9 @@ fn verdict(connect: Option<Result<(), io::ErrorKind>>, elapsed: Duration) -> Con
 ///   (`scan_engine_connect.cc:379-392`): the service sees the scan end as
 ///   nmap's ends, not as a graceful close.
 /// - `ConnectionRefused` → **closed** (`conn-refused`).
+/// - An ICMP-reported failure → **filtered**, with its reason
+///   (`host-unreach`, `net-unreach`, `admin-prohibited`, `proto-unreach`,
+///   `dest-unreach`), as 7.94's connect scan names it.
 /// - `timeout` elapsed, or any other error → **filtered** (`no-response`).
 ///
 /// Never panics; all outcomes map to a [`ConnectResult`].
@@ -75,7 +157,7 @@ pub async fn tcp_connect(addr: SocketAddr, timeout: Duration) -> ConnectResult {
             let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
             Some(Ok(()))
         }
-        Ok(Err(e)) => Some(Err(e.kind())),
+        Ok(Err(e)) => Some(Err(ConnectFailure::of(&e))),
         Err(_elapsed) => None,
     };
     verdict(connect, start.elapsed())
@@ -195,7 +277,7 @@ mod tests {
         );
         assert_eq!(open.rtt, Some(rtt));
         // Refused → closed, with an RTT.
-        let closed = verdict(Some(Err(io::ErrorKind::ConnectionRefused)), rtt);
+        let closed = verdict(Some(Err(ConnectFailure::Refused)), rtt);
         assert_eq!(
             (closed.state, closed.reason),
             (PortState::Closed, Reason::ConnRefused)
@@ -208,15 +290,75 @@ mod tests {
             (PortState::Filtered, Reason::NoResponse)
         );
         assert!(timed_out.rtt.is_none());
-        // Any other error → filtered, no RTT.
-        for kind in [
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::ConnectionReset,
-        ] {
-            let r = verdict(Some(Err(kind)), rtt);
-            assert_eq!(r.state, PortState::Filtered);
+        // No answer, or one 7.94 does not name → filtered, no-response, no RTT.
+        for f in [ConnectFailure::NoResponse, ConnectFailure::Other] {
+            let r = verdict(Some(Err(f)), rtt);
+            assert_eq!(
+                (r.state, r.reason),
+                (PortState::Filtered, Reason::NoResponse)
+            );
             assert!(r.rtt.is_none());
         }
+        // An ICMP-reported failure → filtered with its own reason and an RTT
+        // (`scan_engine_connect.cc:249-310`).
+        for (f, reason) in [
+            (ConnectFailure::HostUnreach, Reason::HostUnreach),
+            (ConnectFailure::NetUnreach, Reason::NetUnreach),
+            (ConnectFailure::AdminProhibited, Reason::AdminProhibited),
+            (ConnectFailure::ProtoUnreach, Reason::ProtoUnreach),
+            (ConnectFailure::DestUnreach, Reason::DestUnreach),
+        ] {
+            let r = verdict(Some(Err(f)), rtt);
+            assert_eq!((r.state, r.reason), (PortState::Filtered, reason));
+            assert_eq!(r.rtt, Some(rtt));
+        }
+    }
+
+    /// Connect errors as 7.94 tells them apart (`scan_engine_connect.cc:243-319`).
+    #[test]
+    fn connect_errors_are_told_apart_as_7_94_does() {
+        let of = |e: io::Error| ConnectFailure::of(&e);
+        assert_eq!(
+            of(io::ErrorKind::ConnectionRefused.into()),
+            ConnectFailure::Refused
+        );
+        assert_eq!(
+            of(io::ErrorKind::TimedOut.into()),
+            ConnectFailure::NoResponse
+        );
+        assert_eq!(
+            of(io::ErrorKind::HostUnreachable.into()),
+            ConnectFailure::HostUnreach
+        );
+        assert_eq!(
+            of(io::ErrorKind::NetworkUnreachable.into()),
+            ConnectFailure::NetUnreach
+        );
+        assert_eq!(
+            of(io::ErrorKind::PermissionDenied.into()),
+            ConnectFailure::AdminProhibited
+        );
+        assert_eq!(
+            of(io::ErrorKind::ConnectionReset.into()),
+            ConnectFailure::Other
+        );
+        #[cfg(unix)]
+        {
+            let os = io::Error::from_raw_os_error;
+            assert_eq!(of(os(libc::ECONNREFUSED)), ConnectFailure::Refused);
+            assert_eq!(of(os(libc::EHOSTUNREACH)), ConnectFailure::HostUnreach);
+            assert_eq!(of(os(libc::ENETUNREACH)), ConnectFailure::NetUnreach);
+            assert_eq!(of(os(libc::EACCES)), ConnectFailure::AdminProhibited);
+            assert_eq!(of(os(libc::EPERM)), ConnectFailure::Other);
+            assert_eq!(of(os(libc::ENOPROTOOPT)), ConnectFailure::ProtoUnreach);
+            assert_eq!(of(os(libc::EHOSTDOWN)), ConnectFailure::NoResponse);
+            assert_eq!(of(os(libc::ETIMEDOUT)), ConnectFailure::NoResponse);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            of(io::Error::from_raw_os_error(libc::ENONET)),
+            ConnectFailure::DestUnreach
+        );
     }
 
     #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]

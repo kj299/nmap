@@ -391,21 +391,73 @@ narrower *rendering* of the same result.
       in review with loopback-only firewall rules). Pinned by
       `ignored_states_are_broken_down_by_reason`, `port_ranges_join_runs` and
       `a_one_port_reason_in_a_larger_state_says_ports` in `output::tests`.
-- [ ] `connect-scan-filtered-reasons` (`sys::scan`, `sys::net`) — **the connect
-      scan calls every filtered port `no-response`.** 7.94's `-sT` names a
-      port by the error its connect failed with (`handleConnectResult`,
-      `scan_engine_connect.cc:243-319`): `EHOSTUNREACH` is `host-unreach`,
-      `ENETUNREACH` `net-unreach`, `EACCES` `admin-prohibited`, `ENOPROTOOPT`
-      `proto-unreach`, `ENONET` `dest-unreach`, and only `ETIMEDOUT` and
-      `EHOSTDOWN` `no-response`. On Linux an ICMP admin-prohibited reject
-      (codes 10 and 13) arrives as `EHOSTUNREACH`, so as `host-unreach`. The
-      port's `tcp_connect` (`sys::net::verdict`) maps only a refused connect
-      to closed and every other error to `no-response`, so `--reason` and the
-      "Not shown" breakdown
-      differ: 7.94 "56 filtered tcp ports (host-unreach), 30 … (net-unreach),
-      30 … (no-response)", the port "116 filtered tcp ports (no-response)".
-      *Measured in the review of `extrareasons-unported`,* with loopback-only
-      firewall rules. Open.
+- [x] `connect-scan-filtered-reasons` (`sys::net::verdict`, `sys::scan`;
+      ports `handleConnectResult`, `scan_engine_connect.cc:243-319`) — **the
+      connect scan called every filtered port `no-response`.** 7.94's `-sT`
+      names a port by the error its connect failed with: `EHOSTUNREACH` is
+      `host-unreach`, `ENETUNREACH` `net-unreach`, `EACCES`
+      `admin-prohibited`, `ENOPROTOOPT` `proto-unreach`, `ENONET`
+      `dest-unreach`, and only `ETIMEDOUT` and `EHOSTDOWN` `no-response`; on
+      Linux an ICMP admin-prohibited reject (codes 10 and 13) arrives as
+      `EHOSTUNREACH`. Only a `no-response` probe is marked timed out and
+      retried (`:321-322`); the others are answers. The port's `tcp_connect`
+      mapped only a refused connect to closed and every other error to
+      `no-response`, retried like a timeout. It now classifies the error as
+      7.94 does (`ConnectFailure::of`, by `errno` where the standard library
+      has no kind), and its scan loop takes an ICMP-reported failure as a
+      filtered answer with that reason, one probe and no retry, the host not
+      made up by it; answering a retransmission it adjusts no congestion
+      window and counts nothing toward the window's growth scale, as 7.94
+      skips `ultrascan_adjust_timing` for a filtered answer past the first
+      try, ICMP errors being often rate limited (`scan_engine.cc:2107-2118`,
+      `:1612-1616`); only the timeout estimate takes its RTT. `EPERM`,
+      which `std` folds into `EACCES`'s kind, stays unnamed, as in 7.94. On
+      Linux and the BSDs only: on Windows the fix cannot show, as a connect
+      there ignores ICMP errors unless told otherwise
+      (`connect-scan-windows-icmp`). *Measured:* with loopback-only rules rejecting TCP to
+      127.0.0.2 with host-, net- and admin-prohibited unreachables,
+      `-sT -Pn -n --reason` now matches 7.94's "Not shown" line and
+      `<extrareasons>` exactly. Pinned by
+      `net::tests::connect_errors_are_told_apart_as_7_94_does`,
+      `verdict_covers_every_branch` and
+      `scan::tests::an_icmp_rejected_connect_is_an_answer_not_a_timeout`,
+      `an_icmp_answer_to_a_retry_adjusts_no_window` and
+      `engine::tests::untimed_reply_resolves_without_touching_cwnd`. *(Found
+      in the review of `extrareasons-unported`; its review measured one
+      connect per rejected port with iptables counters, against the old
+      build's eleven, and 7.94's one.)*
+- [ ] `connect-scan-windows-icmp` (`sys::net::tcp_connect`; ports
+      `init_socket`, `scan_engine_connect.cc:395-405`) — **on Windows the
+      connect scan still calls an ICMP-rejected port `no-response`.** 7.94
+      sets `TCP_FAIL_CONNECT_ON_ICMP_ERROR` on each socket there, since
+      Windows otherwise ignores ICMP errors on connect; the port does not, so
+      `connect-scan-filtered-reasons` holds on Linux and the BSDs only. Not
+      run (no Windows host). Open.
+- [ ] `scan-engine-drop-accounting` (`core::engine::HostScheduler`,
+      `GroupScheduler`, `sys::scan::run_group`; ports
+      `ultrascan_adjust_timing`, `scan_engine.cc:1618-1640`, and
+      `HostScanStats::allowedTryno`, `:675-690`, `:2157-2170`) — **the port
+      scans' congestion control counts losses where 7.94 does not, and keeps
+      retrying where 7.94 stops.** 7.94 takes a timed-out non-ping probe as
+      no drop (`markProbeTimedout`, `:1672-1681`, reaches the `is_drop` test
+      with no reply) and counts a drop only when a retransmission is
+      answered, once per batch (`last_drop`); the port halves the window on
+      every timeout and never on an answered retry. 7.94 also lets a host
+      retry only one past its highest answered try (`max_successful_tryno`,
+      two tries in all for a silent host), raising the send delay as that
+      climbs; the port retries up to `max_tries` (ten at `-T3`) without it.
+      There is no group timeout estimate or `lastrcvd` either. Older than the
+      connect-reasons fix, found in its reviews; it bears on speed against
+      silent ports (see the UDP timing gap), not on port states. Open.
+- [ ] `connect-scan-other-errors` (`sys::net::ConnectFailure`, `sys::scan`;
+      ports `scan_engine_connect.cc:263-318`, `:515`) — **connect errors 7.94
+      treats apart are a retried `no-response` here.** 7.94 ends the scan on
+      `ENETDOWN`, `ENETRESET` and `ECONNABORTED` ("Strange SO_ERROR … bailing
+      scan"), marks the host up on `EAGAIN` ("MIGHT actually be listening")
+      and on Windows' `WSAENOTCONN`, prints "Strange read error" for any
+      other unnamed error, and does not retry a connect that fails at once.
+      The port gives each of these `no-response`, retried, with no message.
+      Older than the connect-reasons fix; found in its review. Open.
 - [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
       `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
       `:1948-1951`) — **when too many fingerprints matched, the port still

@@ -400,20 +400,46 @@ narrower *rendering* of the same result.
       `dest-unreach`, and only `ETIMEDOUT` and `EHOSTDOWN` `no-response`; on
       Linux an ICMP admin-prohibited reject (codes 10 and 13) arrives as
       `EHOSTUNREACH`. Only a `no-response` probe is marked timed out and
-      retried (`:319`); the others are answers. The port's `tcp_connect`
+      retried (`:321-322`); the others are answers. The port's `tcp_connect`
       mapped only a refused connect to closed and every other error to
       `no-response`, retried like a timeout. It now classifies the error as
       7.94 does (`ConnectFailure::of`, by `errno` where the standard library
       has no kind), and its scan loop takes an ICMP-reported failure as a
       filtered answer with that reason, one probe and no retry, the host not
-      made up by it. *Measured:* with loopback-only rules rejecting TCP to
+      made up by it; answering a retransmission it adjusts no congestion
+      window, as 7.94 refuses for a filtered answer past the first try, ICMP
+      errors being often rate limited (`scan_engine.cc:2107-2118`). `EPERM`,
+      which `std` folds into `EACCES`'s kind, stays unnamed, as in 7.94. On
+      Linux and the BSDs only: on Windows the fix cannot show, as a connect
+      there ignores ICMP errors unless told otherwise
+      (`connect-scan-windows-icmp`). *Measured:* with loopback-only rules rejecting TCP to
       127.0.0.2 with host-, net- and admin-prohibited unreachables,
       `-sT -Pn -n --reason` now matches 7.94's "Not shown" line and
       `<extrareasons>` exactly. Pinned by
       `net::tests::connect_errors_are_told_apart_as_7_94_does`,
       `verdict_covers_every_branch` and
-      `scan::tests::an_icmp_rejected_connect_is_an_answer_not_a_timeout`.
-      *(Found in the review of `extrareasons-unported`.)*
+      `scan::tests::an_icmp_rejected_connect_is_an_answer_not_a_timeout`,
+      `an_icmp_answer_to_a_retry_adjusts_no_window` and
+      `engine::tests::untimed_reply_resolves_without_touching_cwnd`. *(Found
+      in the review of `extrareasons-unported`; its review measured one
+      connect per rejected port with iptables counters, against the old
+      build's eleven, and 7.94's one.)*
+- [ ] `connect-scan-windows-icmp` (`sys::net::tcp_connect`; ports
+      `init_socket`, `scan_engine_connect.cc:395-405`) — **on Windows the
+      connect scan still calls an ICMP-rejected port `no-response`.** 7.94
+      sets `TCP_FAIL_CONNECT_ON_ICMP_ERROR` on each socket there, since
+      Windows otherwise ignores ICMP errors on connect; the port does not, so
+      `connect-scan-filtered-reasons` holds on Linux and the BSDs only. Not
+      run (no Windows host). Open.
+- [ ] `connect-scan-other-errors` (`sys::net::ConnectFailure`, `sys::scan`;
+      ports `scan_engine_connect.cc:263-318`, `:515`) — **connect errors 7.94
+      treats apart are a retried `no-response` here.** 7.94 ends the scan on
+      `ENETDOWN`, `ENETRESET` and `ECONNABORTED` ("Strange SO_ERROR … bailing
+      scan"), marks the host up on `EAGAIN` ("MIGHT actually be listening")
+      and on Windows' `WSAENOTCONN`, prints "Strange read error" for any
+      other unnamed error, and does not retry a connect that fails at once.
+      The port gives each of these `no-response`, retried, with no message.
+      Older than the connect-reasons fix; found in its review. Open.
 - [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
       `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
       `:1948-1951`) — **when too many fingerprints matched, the port still

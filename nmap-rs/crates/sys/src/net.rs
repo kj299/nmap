@@ -50,8 +50,12 @@ enum ConnectFailure {
         allow(dead_code, reason = "ENONET is Linux's; elsewhere nothing maps to it")
     )]
     DestUnreach,
-    /// Anything else. 7.94 calls it "Strange" and leaves the port as it was;
-    /// here, as before, it is filtered with no response.
+    /// Anything else, `EPERM` among them. 7.94 calls an error it does not
+    /// name "Strange" and leaves the port as it was; some it treats apart
+    /// (`ENETDOWN`, `ENETRESET` and `ECONNABORTED` end the scan, `EAGAIN`
+    /// marks the host up, `scan_engine_connect.cc:263-318`), which the port
+    /// does not (`connect-scan-other-errors`). Here, as before, it is
+    /// filtered with no response.
     Other,
 }
 
@@ -63,6 +67,11 @@ impl ConnectFailure {
         if let Some(code) = e.raw_os_error() {
             if code == libc::ENOPROTOOPT {
                 return Self::ProtoUnreach;
+            }
+            // 7.94 names `EACCES` only; `EPERM`, which `std` folds into the
+            // same `PermissionDenied` kind, falls to its "Strange" branch.
+            if code == libc::EPERM {
+                return Self::Other;
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if code == libc::ENONET {
@@ -340,6 +349,7 @@ mod tests {
             assert_eq!(of(os(libc::EHOSTUNREACH)), ConnectFailure::HostUnreach);
             assert_eq!(of(os(libc::ENETUNREACH)), ConnectFailure::NetUnreach);
             assert_eq!(of(os(libc::EACCES)), ConnectFailure::AdminProhibited);
+            assert_eq!(of(os(libc::EPERM)), ConnectFailure::Other);
             assert_eq!(of(os(libc::ENOPROTOOPT)), ConnectFailure::ProtoUnreach);
             assert_eq!(of(os(libc::EHOSTDOWN)), ConnectFailure::NoResponse);
             assert_eq!(of(os(libc::ETIMEDOUT)), ConnectFailure::NoResponse);

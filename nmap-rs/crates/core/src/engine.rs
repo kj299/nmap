@@ -143,6 +143,19 @@ impl HostScheduler {
         self.resolved = self.resolved.saturating_add(1);
     }
 
+    /// Record an answer that resolves the port and folds its RTT into the
+    /// timeout estimate (`ultrascan_adjust_timeouts`) but leaves the
+    /// congestion window alone: an ICMP error answering a retransmission,
+    /// which 7.94 does not let adjust timing, as such errors are often rate
+    /// limited (RFC 1812; `scan_engine.cc:2107-2118`).
+    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {
+        debug_assert!(self.active > 0, "reply with no probe in flight");
+        self.active = self.active.saturating_sub(1);
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.to.adjust(rtt_us, &self.params);
+        self.resolved = self.resolved.saturating_add(1);
+    }
+
     /// Record that an in-flight probe timed out: the congestion window drops
     /// (`ultra_timing_vals::drop`), and the port is re-queued for another attempt
     /// unless it has exhausted `max_tries`, in which case it resolves (no answer).
@@ -241,6 +254,13 @@ impl GroupScheduler {
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.timing.ack(&self.perf, 1.0);
+    }
+
+    /// An answer that frees its slot without growing the group window: an ICMP
+    /// error answering a retransmission (`HostScheduler::on_reply_untimed`).
+    pub fn on_reply_untimed(&mut self) {
+        self.active = self.active.saturating_sub(1);
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
     }
 
     /// A probe in the group timed out: free the slot and drop the group window —
@@ -409,6 +429,32 @@ mod tests {
         assert_eq!(s.in_flight(), 0);
         assert!(s.cwnd() > before, "ack grows cwnd in slow start");
         assert_eq!(s.resolved(), 1);
+    }
+
+    /// An untimed reply resolves the port, frees its slot and folds in its
+    /// RTT, but leaves both congestion windows as they were
+    /// (`scan_engine.cc:2107-2118`).
+    #[test]
+    fn untimed_reply_resolves_without_touching_cwnd() {
+        let mut s = sched(50);
+        s.timing_expected_seed();
+        let p = s.next_probe().unwrap();
+        let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us());
+        s.on_reply_untimed(p, 5_000);
+        assert_eq!(s.in_flight(), 0);
+        assert_eq!(s.resolved(), 1);
+        assert!((s.cwnd() - cwnd).abs() < f64::EPSILON, "cwnd unchanged");
+        assert_ne!(s.probe_timeout_us(), timeout, "the RTT still counts");
+
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        g.on_send();
+        let gcwnd = g.cwnd();
+        g.on_reply_untimed();
+        assert_eq!(g.in_flight(), 0);
+        assert!(
+            (g.cwnd() - gcwnd).abs() < f64::EPSILON,
+            "group cwnd unchanged"
+        );
     }
 
     #[test]

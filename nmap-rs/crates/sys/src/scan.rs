@@ -63,14 +63,6 @@ struct HostCtx {
     host: Host,
     /// Finalized port outcomes, recorded as each port resolves.
     finals: Vec<(u16, PortState, Reason)>,
-    /// Earliest time (microseconds since the scan started) this host may be
-    /// probed again — `--scan-delay`. Zero means "no delay pending".
-    ///
-    /// This is per host, not per group, because that is what nmap's scan delay
-    /// is: `-T0` waits five minutes between probes *to a host*, and without it
-    /// `-T0` is not Paranoid at all, just serialised. A group-wide delay would
-    /// be a different and much slower thing.
-    next_send_us: i64,
 }
 
 impl HostCtx {
@@ -124,17 +116,13 @@ where
                 h
             },
             finals: Vec::new(),
-            next_send_us: 0,
         })
         .collect();
 
     let mut group = GroupScheduler::new(config.template, min_par, max_par);
     let mut rate = RateLimiter::new(config.min_rate, config.max_rate);
-    // Milliseconds to microseconds, saturating: a scan delay is never negative
-    // (the CLI refuses that) and an absurd one simply means "effectively never".
-    let scan_delay_us = config.params.scan_delay_ms.max(0).saturating_mul(1000);
 
-    run_group(&mut ctxs, &mut group, &mut rate, scan_delay_us, connect).await;
+    run_group(&mut ctxs, &mut group, &mut rate, connect).await;
 
     let mut results = ScanResults::new();
     let end = hostclock::now();
@@ -183,7 +171,6 @@ async fn run_group<C, F>(
     ctxs: &mut [HostCtx],
     group: &mut GroupScheduler,
     rate: &mut RateLimiter,
-    scan_delay_us: i64,
     connect: C,
 ) where
     C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
@@ -197,20 +184,34 @@ async fn run_group<C, F>(
         // Each pass over the incomplete hosts retires those out of time
         // (`removeCompletedHosts`, `scan_engine.cc:1151`).
         retire_timed_out(ctxs, group, &mut in_flight);
-        launch_ready(
-            ctxs,
-            group,
-            rate,
-            start,
-            &mut set,
-            &mut in_flight,
-            scan_delay_us,
-            connect,
-        );
+        launch_ready(ctxs, group, rate, start, &mut set, &mut in_flight, connect);
 
         // The earliest host deadline: no wait below runs past it, so a host's
-        // work stops at its timeout (decision D4).
-        let deadline = earliest_deadline(ctxs);
+        // work stops at its timeout (decision D4). Nor past the moment a
+        // host's pacing (its send delay, or a rate-limit wait) lets it send
+        // again, so a waiting host is not left until some probe completes;
+        // nor past the moment `--min-rate` forces a send, or `--max-rate`
+        // lets one go (`UltraScanInfo::sendOK`, `scan_engine.cc:1036-1070`).
+        // A forced send already due finds no host with work (a host with
+        // work takes it), and only an event below can give one some.
+        let now = now_us(start);
+        let min_rate_wait = rate
+            .must_send_at()
+            .map(|t| t.saturating_sub(now))
+            .filter(|w| *w > 0);
+        let max_rate_wait = match rate.verdict(now) {
+            RateVerdict::TooEarly(t) => Some(t.saturating_sub(now)).filter(|w| *w > 0),
+            _ => None,
+        };
+        let deadline = [
+            earliest_deadline(ctxs),
+            pacing_wait(ctxs, now),
+            min_rate_wait,
+            max_rate_wait,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
         if set.is_empty() {
             // Nothing in flight. Either the whole group is finished, or the rate
@@ -232,25 +233,16 @@ async fn run_group<C, F>(
             // stuck. Retrying (never breaking) classifies every port; it cannot
             // spin, because `launch_ready` dispatches whenever a host can send.
             //
-            // With `--scan-delay` there is a second thing that can hold every
-            // host back, so the sleep is until whichever reopens first. Missing
-            // the delay here would busy-loop instead of waiting. A host's
-            // deadline is a third.
+            // A host's pacing (its send delay, or a rate-limit wait) can hold
+            // every host back too, so the sleep is until whichever reopens
+            // first; `deadline` carries it, and the hosts' own deadlines.
+            // Missing it here would busy-loop instead of waiting.
             let now = now_us(start);
             let rate_wait = match rate.verdict(now) {
                 RateVerdict::TooEarly(t) => Some(t.saturating_sub(now)),
                 _ => None,
             };
-            let delay_wait = ctxs
-                .iter()
-                .filter(|c| !c.finished())
-                .map(|c| c.next_send_us.saturating_sub(now))
-                .min()
-                .filter(|w| *w > 0);
-            let wait = [rate_wait, delay_wait, deadline]
-                .into_iter()
-                .flatten()
-                .min();
+            let wait = [rate_wait, deadline].into_iter().flatten().min();
             if let Some(w) = wait {
                 tokio::time::sleep(micros_to_duration(w)).await;
             }
@@ -361,7 +353,6 @@ fn launch_ready<C, F>(
     start: Instant,
     set: &mut JoinSet<(usize, Probe, i64, ConnectResult)>,
     in_flight: &mut InFlight,
-    scan_delay_us: i64,
     connect: C,
 ) where
     C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
@@ -393,18 +384,21 @@ fn launch_ready<C, F>(
             if ctx.host.clock.timed_out(clock_now) {
                 continue;
             }
-            // `--scan-delay`: this host sent too recently. Skip it rather than
-            // returning, so other hosts are not held up by one host's delay.
-            if ctx.next_send_us > now {
-                continue;
-            }
-            if let Some(probe) = ctx.sched.next_probe() {
+            // `next_probe` applies the host's pacing too: a host that sent too
+            // recently, or waits out a rate limit, is skipped, not the group.
+            // A send `--min-rate` forces passes those too (`sendOK`,
+            // `scan_engine.cc:552-560`).
+            let taken = if must_send {
+                ctx.sched.next_probe_forced(now)
+            } else {
+                ctx.sched.next_probe(now)
+            };
+            if let Some(probe) = taken {
                 // The host's clock starts with its first probe
                 // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
                 ctx.host.clock.start(clock_now);
                 group.on_send();
                 rate.record_send(now_us(start));
-                ctx.next_send_us = now.saturating_add(scan_delay_us);
                 let timeout = micros_to_duration(ctx.sched.probe_timeout_us());
                 let addr = SocketAddr::new(ctx.host.address, probe.port);
                 let sent_us = now_us(start);
@@ -419,6 +413,17 @@ fn launch_ready<C, F>(
             return;
         }
     }
+}
+
+/// The time to the first moment an unfinished host's pacing lets it send,
+/// in microseconds, if any host is held by it.
+fn pacing_wait(ctxs: &[HostCtx], now: i64) -> Option<i64> {
+    ctxs.iter()
+        .filter(|c| !c.finished())
+        .filter_map(|c| c.sched.send_wait_until())
+        .map(|t| t.saturating_sub(now))
+        .filter(|w| *w > 0)
+        .min()
 }
 
 fn all_done(ctxs: &[HostCtx]) -> bool {
@@ -708,20 +713,54 @@ mod tests {
 
     /// A host context for the group loop, with its own ports and budget.
     fn ctx(ip: Ipv4Addr, ports: &[u16], budget_ms: u64, max_par: u32) -> HostCtx {
+        ctx_with_delay(ip, ports, budget_ms, max_par, 0)
+    }
+
+    /// [`ctx`] with a `--scan-delay` of `delay_ms`.
+    fn ctx_with_delay(
+        ip: Ipv4Addr,
+        ports: &[u16],
+        budget_ms: u64,
+        max_par: u32,
+        delay_ms: i64,
+    ) -> HostCtx {
         let mut host = Host::new(IpAddr::V4(ip), HostState::Down);
         host.clock = HostClock::new(budget_ms);
+        let params = TimingParams {
+            scan_delay_ms: delay_ms,
+            ..TimingParams::default()
+        };
         HostCtx {
-            sched: HostScheduler::with_params(
-                ports,
-                TimingTemplate::Normal,
-                TimingParams::default(),
-                0,
-                max_par,
-            ),
+            sched: HostScheduler::with_params(ports, TimingTemplate::Normal, params, 0, max_par),
             host,
             finals: Vec::new(),
-            next_send_us: 0,
         }
+    }
+
+    /// The driver sleeps until the soonest host may send again, skipping
+    /// finished hosts and hosts free to send now.
+    #[test]
+    fn pacing_waits_for_the_soonest_host() {
+        let slow = ctx_with_delay(Ipv4Addr::LOCALHOST, &[1, 2], 1_000, 0, 30);
+        let fast = ctx_with_delay(Ipv4Addr::new(127, 0, 0, 2), &[1, 2], 1_000, 0, 10);
+        let free = ctx_with_delay(Ipv4Addr::new(127, 0, 0, 3), &[1, 2], 1_000, 0, 0);
+        let mut ctxs = vec![slow, fast, free];
+        assert_eq!(pacing_wait(&ctxs, 0), Some(10_000), "first probes wait too");
+        assert!(ctxs[0].sched.next_probe(30_000).is_some());
+        assert!(ctxs[1].sched.next_probe(10_000).is_some());
+        assert_eq!(pacing_wait(&ctxs, 14_000), Some(6_000));
+        assert_eq!(
+            pacing_wait(&ctxs, 20_000),
+            Some(40_000),
+            "the fast host may send"
+        );
+        assert_eq!(pacing_wait(&ctxs, 60_000), None);
+        ctxs[1].host.timed_out = true;
+        assert_eq!(
+            pacing_wait(&ctxs, 14_000),
+            Some(46_000),
+            "a finished host is skipped"
+        );
     }
 
     /// A host's clock stops when its last port resolves (`scan_engine.cc:1202`),
@@ -733,16 +772,17 @@ mod tests {
     async fn a_host_that_finishes_stops_its_clock() {
         let mut ctxs = vec![
             ctx(Ipv4Addr::LOCALHOST, &[1], 200, 0),
-            ctx(
+            ctx_with_delay(
                 Ipv4Addr::new(127, 0, 0, 2),
                 &(1..=2000).collect::<Vec<_>>(),
                 600,
                 0,
+                20,
             ),
         ];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, 20_000, tcp_connect).await;
+        run_group(&mut ctxs, &mut group, &mut rate, tcp_connect).await;
         let now = hostclock::now();
         let fast = &ctxs[0].host.clock;
         assert!(!fast.is_running());
@@ -765,7 +805,7 @@ mod tests {
         ];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, 0, tcp_connect).await;
+        run_group(&mut ctxs, &mut group, &mut rate, tcp_connect).await;
         let now = hostclock::now();
         let (first, second) = (
             ctxs[0].host.clock.used_ms(now),
@@ -1041,7 +1081,7 @@ mod tests {
         let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0)];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, 0, rejected_on_retry).await;
+        run_group(&mut ctxs, &mut group, &mut rate, rejected_on_retry).await;
         assert_eq!(RETRY_PROBES.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             (ctxs[0].finals[0].1, ctxs[0].finals[0].2),
@@ -1050,11 +1090,11 @@ mod tests {
         // The same events by hand: a timeout, then an untimed answer.
         let mut host = ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0).sched;
         let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
-        let first = host.next_probe().unwrap();
+        let first = host.next_probe(0).unwrap();
         g.on_send();
         host.on_timeout(first);
         g.on_timeout();
-        let retry = host.next_probe().unwrap();
+        let retry = host.next_probe(0).unwrap();
         g.on_send();
         host.on_reply_untimed(retry, 1000);
         g.on_reply_untimed();
@@ -1100,21 +1140,40 @@ mod tests {
         assert!(h.ports.is_empty());
     }
 
+    /// `--min-rate` sends past a host's send delay (`sendOK`,
+    /// `scan_engine.cc:552-560`), and the driver wakes when it falls due
+    /// (`:1065-1070`): five closed ports a second apart take about 5 s
+    /// alone, and some 50 ms at 100 probes a second.
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
+    #[tokio::test]
+    async fn min_rate_passes_the_send_delay() {
+        let mut c = cfg(vec![1, 2, 3, 4, 5]);
+        c.params.scan_delay_ms = 1000;
+        c.min_rate = Some(100.0);
+        let started = Instant::now();
+        let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
+        let took = started.elapsed();
+        assert_eq!(results.hosts[0].ports.len(), 5, "{:?}", results.hosts[0]);
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+    }
+
     /// D4 between probes: a host waiting out a `--scan-delay` longer than its
     /// budget is retired at its deadline, not when the delay ends: three
-    /// closed ports 5 s apart, a 300 ms budget.
+    /// closed ports 2 s apart, a 300 ms budget. The first probe waits the
+    /// delay too, as in 7.94 (`lastprobe_sent`, `scan_engine.cc:456`), and
+    /// the clock starts then; the next send would be at 4 s.
     #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
     #[tokio::test]
     async fn a_long_scan_delay_does_not_outlast_the_budget() {
         let mut c = cfg(vec![1, 2, 3]);
-        c.params.scan_delay_ms = 5000;
+        c.params.scan_delay_ms = 2000;
         c.params.host_timeout_ms = 300;
         let started = Instant::now();
         let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
         let took = started.elapsed();
         assert!(results.hosts[0].timed_out, "{:?}", results.hosts[0]);
-        assert!(took < Duration::from_secs(3), "took {took:?}");
-        assert!(took >= Duration::from_millis(300), "took {took:?}");
+        assert!(took < Duration::from_millis(3_500), "took {took:?}");
+        assert!(took >= Duration::from_millis(2_300), "took {took:?}");
     }
 
     #[test]

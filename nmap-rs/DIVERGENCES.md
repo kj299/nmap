@@ -452,11 +452,10 @@ narrower *rendering* of the same result.
       timed-out try at that limit waits on a bench, sent again if the limit
       rises (`retransmitBench`) and given up once nothing in flight or left
       to send could raise it (`dismissBench`). The bench takes a probe at
-      once, where 7.94 waits out `probeExpireTime` first; with late replies
-      already unmatched (`synscan-late-reply-no-grace-window`) nothing turns
-      on the wait. *Measured* on loopback, 40 ports silenced by an
-      `-o lo -d 127.0.0.2` DROP rule (removed after): `-sU` sent 80 probes
-      in 8.1 s, as 7.94 sent 80 in 7.3 s, where the old build sent 440 in
+      once, where 7.94 waits out `probeExpireTime` first
+      (`scan-engine-bench-expire-time`). *Measured* on loopback, 40 ports
+      silenced by an `-o lo -d 127.0.0.2` DROP rule (removed after): `-sU`
+      sent 80 probes in 8.1 s, as 7.94 sent 80 in 7.3 s, where the old build sent 440 in
       432 s; `-sT` sent 80 SYNs in 8.0 s, as 7.94 sent 80 in 9.0 s, where
       the old build sent 455 in 432 s. Same output each time. Tests:
       `engine::tests::a_silent_port_gets_two_tries`,
@@ -470,22 +469,151 @@ narrower *rendering* of the same result.
       `group::tests::a_silent_raw_port_is_sent_twice`,
       `an_icmp_answer_to_a_raw_retry_leaves_the_try_limit`;
       `options::timing_group_tests::open_defeats_the_rst_rate_limit`.
-- [ ] `scan-engine-send-delay-and-pings` (`core::engine`, `sys::scan`,
-      `sys::group`; ports `HostScanStats::boostScanDelay`,
-      `scan_engine.cc:1904-1915`, the send-delay update in
-      `ultrascan_adjust_timing`, `:1642-1667`, rate-limit detection,
-      `:2462-2475`, and timing pings, `:2285-2350`) — **the rest of 7.94's
-      loss response is not ported.** 7.94 raises a host's send delay when
-      answers come only to high tries (`max_successful_tryno` past 3, or 4
-      at `-T4` and up) or drops outrun good answers, waits a second
-      (`RLD_TIME_MS`) before first sending a new try number to detect rate
-      limiting, and probes a host that has answered with timing pings whose
-      loss drops the window; it also keeps a group timeout estimate and
-      `lastrcvd`. The port has only the fixed `--scan-delay`, sends a retry
-      as soon as the window allows, and has no timing pings. Against a
-      rate-limiting or lossy target it may send faster than 7.94; against
-      silent or answering loopback ports it matched 7.94's probe counts
-      (`scan-engine-drop-accounting`). Found while fixing that entry. Open.
+- [x] `scan-engine-send-delay` (`core::engine::HostScheduler`,
+      `sys::scan::run_group`, `sys::group`; ports
+      `HostScanStats::boostScanDelay`, `scan_engine.cc:1904-1915`, the
+      send-delay update in `ultrascan_adjust_timing`, `:1642-1667`, the
+      `max_successful_tryno` raise, `:2157-2170`, rate-limit detection,
+      `:2466-2478`, and `sendOK`, `:540-590`) — **the port kept a fixed
+      `--scan-delay`, sent a host's first probe without it, and sent a retry
+      as soon as the window allowed.**
+      *Fixed:* a host's send delay now rises as 7.94's does: past ten
+      answered retransmissions sent since the last rise making over 30% of
+      the answers (40% at `-T4` and up), or on an answer to a try above 3
+      (4 at `-T4` and up) higher than any before; from none to 5 ms (50 for
+      UDP), then doubled, to at most a second and never past
+      `--max-scan-delay` for the scan's protocol. Only answers that adjust
+      timing count (`scan-engine-drop-accounting`). The first time a host
+      with more than one port would retransmit at a try number above any
+      it has sent, it sends nothing for a second (`RLD_TIME_MS`), then
+      sends that retransmission; probes sent back from the bench skip the
+      wait, as 7.94's retry stack does. A host's first probe now waits out
+      the send delay too, as 7.94 starts `lastprobe_sent` when it builds the
+      host (`:456`): `--scan-delay 5s --host-timeout 300ms` on three
+      loopback ports takes 5.3 s, where the port took 0.3 s and 7.94 takes
+      10 s (it retires the host at its next send, the port at its deadline:
+      D4). A send `--min-rate` forces passes the wait, the delay and the
+      window, as in `sendOK` (`:552-560`), and the connect driver wakes
+      when one falls due, or `--max-rate` lets one go (`:1036-1070`); only
+      the connect scan has the rates (`raw-scan-ignores-rate`). A forced
+      send that marks a host's rate-limit wait goes to a benched or fresh
+      probe instead, as in 7.94 (`:2245-2271`); the next forced send ends
+      the wait, and with nothing else to send the retransmission goes at
+      once (in a group, see `connect-scan-host-order`). The drivers sleep until the soonest host may send. 7.94's `-v`
+      line "Increasing send delay for … from … to …" is not printed: the
+      port prints no scan-progress lines at `-v`.
+      *Measured* on loopback, 300 closed ports behind an `-o lo -d
+      127.0.0.2` rule passing 20 probes a second with a burst of 20 and
+      dropping the rest (removed after): `-sU` sent 340 probes and found
+      all 300 closed in 15.5 s, as 7.94 sent 340 in 15.3 s, both raising the
+      delay once, to 50 ms, where the previous build sent 900 and reported
+      one port `open|filtered`; `-sS` sent 390 and 425 in two runs, as 7.94
+      sent 397, where the previous build sent 900 and reported one
+      `filtered`. (Before `raw-scan-capture-snaplen`, lost replies counted
+      as drops raised the `-sU` delay a second time and doubled the time.)
+      40 silent ports took 9.1 s (`-sU`) and 9.0 s (`-sT`), with 7.94 at
+      9.2 s and 9.0 s, where the previous build, with no rate-limit wait,
+      took 8.1 s and 8.0 s. Tests:
+      `engine::tests::a_send_delay_spaces_a_hosts_probes`,
+      `a_new_try_number_waits_a_second`, `drops_raise_the_send_delay`,
+      `udp_send_delay_starts_at_fifty`,
+      `a_high_answered_try_raises_the_send_delay`,
+      `the_end_of_a_wait_passes_the_window`, `a_benched_probe_skips_the_wait`,
+      `a_forced_send_passes_every_gate`;
+      `scan::tests::pacing_waits_for_the_soonest_host`,
+      `min_rate_passes_the_send_delay`,
+      `a_long_scan_delay_does_not_outlast_the_budget`;
+      `group::tests::a_long_scan_delay_does_not_outlast_the_budget`.
+- [ ] `scan-engine-timing-pings` (`core::engine`, `sys::scan`,
+      `sys::group`; ports `doAnyPings`, `scan_engine.cc:2333-2364`,
+      `pingprobe_score`, `:1755-1818`, `ultrascan_ping_update`,
+      `:1966-1974`, the global ping in `processData`, `:2700-2720`,
+      `getTiming`, `:1715-1737`, and `probeTimeout`, `:507-518`) — **7.94
+      probes a host that has answered with timing pings, and times a host
+      with no RTT of its own by the group's; the port does neither.** 7.94 keeps the best answered
+      probe as a host's ping probe and resends it when the host has been
+      quiet for 1.25 s after ten probes, and to one host of the group
+      after twenty; an answered ping counts three times toward the window's
+      growth (`ping_magnifier`), an unanswered one is a drop that also
+      counts toward the send delay. It also falls back to the group's
+      window for a host with no ping probe past 80 probes, and keeps
+      `lastrcvd`. A host with no RTT sample takes the group's timeout
+      estimate, learned from every host's answers (`:1598`), where the port
+      keeps the host's initial timeout.
+      Against a target that answers rarely the port may send faster or
+      slower than 7.94; in a group, a silent host waits out the initial
+      timeout where 7.94 uses one learned from the others. Split from
+      `scan-engine-send-delay`. Open.
+- [ ] `scan-engine-bench-expire-time` (`core::engine::HostScheduler`; ports
+      the bench move in `processData`, `scan_engine.cc:2671-2677`, and
+      `probeExpireTime`, `:525-533`) — **the port benches a timed-out probe
+      at the try limit at once; 7.94 waits until it expires.** On a raw
+      scan 7.94 keeps it outstanding until `10 * min(1 s, timeout)` after
+      it was sent; a connect probe expires with its timeout, so there the
+      two agree. If the limit rises in that time, 7.94 retransmits it as a
+      timed-out probe, which waits out the rate-limit second the first time
+      that try number is sent; the port sends it back from the bench, which
+      does not. 7.94's `allowedTryno` also leaves the
+      retry stack out of whether the limit may still rise (`:693-705`),
+      where the port counts it, so the port may keep a bench a little
+      longer. Raw scans of lossy ports may send some try-2 probes up to a
+      second sooner than 7.94. Found in review of `scan-engine-send-delay`.
+      Open.
+- [x] `raw-scan-capture-snaplen` (`sys::group`; ports the capture open in
+      `ultra_scan`, `scan_engine_raw.cc:869`) — **the raw port scan lost
+      replies that came in a burst.** It captured 65535 bytes a frame, where
+      7.94 captures 256; with libpcap's default ring and immediate mode that
+      leaves room for about 30 frames, and a burst of probes and replies on
+      loopback overran it. A lost reply reads as a timeout, so the port was
+      retried, or wrongly reported `filtered` or `open|filtered` once
+      retries ran out. *Fixed:* the scan captures 256 bytes a frame
+      (`SCAN_SNAPLEN`). Replies are matched on headers, the validator takes
+      the shorter of the captured and IP lengths, and nothing on the receive
+      path checks a checksum, so a truncated answer still matches: a
+      1200-byte UDP answer still reads `open`. *Measured* on loopback, 300
+      closed ports behind an `-o lo -d 127.0.0.2` rule passing 20 UDP
+      probes a second with a burst of 20 (removed after): the kernel sent
+      304 port-unreachables to the port's 304 accepted probes (counted in
+      `/proc/net/snmp`), but the port matched only 300; it retried the 4
+      ports and, with them counted as drops, raised its send delay twice,
+      taking 28.3 s in every run. With 256 bytes it matched every answer,
+      sent 340 probes (7.94: 340) and took 15.5 s (7.94: 15.3 s) in four
+      runs of four. Older than `scan-engine-send-delay`, found measuring
+      it. Not unit-tested: the mocks bypass libpcap. The OS-detection and
+      neighbour-discovery captures are unchanged
+      (`osscan-capture-snaplen`).
+- [ ] `connect-scan-host-order` (`sys::scan::launch_ready`; ports
+      `doAnyNewProbes`, `scan_engine.cc:2244-2256`, and
+      `doAnyOutstandingRetransmits`, `:2478`) — **the connect driver offers
+      each send to the first host that can take it, starting from the
+      first host every time; 7.94 goes round the hosts.** In a group the
+      first host with room fills its window before the next is offered a
+      probe, and a burst of sends `--min-rate` forces, which pass the
+      window, all go to one host. Likewise a forced send a host could only
+      use for a retransmission at a new try number goes out at once, where
+      7.94 marks that host's wait (`:2466-2476`) and gives the send to
+      another host's probe, keeping the first waiting until a later forced
+      send reaches it or its second ends (`sendOK`, `:552-572`). Older
+      than `scan-engine-send-delay`, found in its review. Open.
+- [ ] `osscan-capture-snaplen` (`sys::osscan`, `sys::fpengine`; ports
+      `osscan2.cc:410`) — **OS detection captures 65535 bytes a frame;
+      7.94 captures 8192.** The same small capture ring that lost port-scan
+      replies (`raw-scan-capture-snaplen`) could lose OS-probe replies that
+      come in a burst. Not measured. Found in review of
+      `raw-scan-capture-snaplen`. Open.
+- [ ] `raw-scan-ignores-rate` (`sys::group`, `cli::main`; ports
+      `GroupScanStats::probeSent`, `scan_engine.cc:290-320`, and `sendOK`,
+      `:552-560`) — **`--min-rate` and `--max-rate` hold only for the
+      connect scan.** The raw driver has no rate limiter, and the CLI hands
+      the rates to the connect scan's config alone, so `-sS`, `-sU` and the
+      flag scans send at their windows' pace whatever the rates say. Older
+      than `scan-engine-send-delay`, found in its review. Open.
+- [ ] `reason-ttl-normal-output` (`core::output`; ports `output.cc:666-671`,
+      `:731-735`, `:1457-1458`) — **`--reason` does not print the reply's
+      TTL.** 7.94 prints "port-unreach ttl 64" in a port's REASON column,
+      and "Host is up, … ttl 64", when it knows the TTL of the answer (a raw
+      scan); the port prints the reason alone. Found while measuring
+      `raw-scan-capture-snaplen`. Open.
 - [ ] `open-rst-ratelimit-note` (`core::output`; ports `output.cc:822-824`)
       — **`--open` on a TCP scan with filtered ports does not print 7.94's
       "Some closed ports may be reported as filtered due to

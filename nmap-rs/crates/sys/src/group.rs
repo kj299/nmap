@@ -45,6 +45,13 @@ use crate::rawio::RawSender;
 
 const DEFAULT_TTL: u8 = 64;
 const CAPTURE_CAPACITY: usize = 4096;
+/// Bytes captured per frame, as 7.94's port scan asks for
+/// (`scan_engine_raw.cc:869`): headers are all a reply is matched on, and a
+/// short snap length keeps the kernel's capture ring from filling. At 65535
+/// libpcap's default ring holds about 30 frames, and a burst of replies
+/// overran it (`raw-scan-capture-snaplen`).
+#[cfg(feature = "pcap")]
+const SCAN_SNAPLEN: i32 = 256;
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 
 /// An IP family the engine scans, implemented by its address type ([`Ipv4Addr`],
@@ -225,10 +232,6 @@ struct HostCtx<A> {
     /// Whether it ran out of time: it sends nothing more, and its replies and
     /// results are dropped (decisions D3, D4).
     timed_out: bool,
-    /// `--scan-delay`: earliest time (microseconds since the scan started) this
-    /// host may be probed again. Per host, as nmap's scan delay is — `-T0`
-    /// waits five minutes between probes *to a host*.
-    next_send_us: i64,
 }
 
 /// Run a group scan over `targets` that share one route (interface + source), driving
@@ -261,7 +264,6 @@ where
     // --max-retries / --scan-delay). It used to be re-derived from the template
     // right here, which silently dropped every explicit knob.
     let max_tryno = params.max_retransmissions;
-    let scan_delay_us = params.scan_delay_ms.max(0).saturating_mul(1000);
     // `--min-parallelism`; the CLI used to pass a hardcoded 0 here.
     let min_par = params.min_parallelism;
     let match_params = MatchParams {
@@ -273,14 +275,14 @@ where
     let mut ctxs: Vec<HostCtx<A>> = targets
         .iter()
         .map(|&t| HostCtx {
-            sched: HostScheduler::with_params(ports, template, params, min_par, max_par),
+            sched: HostScheduler::with_params(ports, template, params, min_par, max_par)
+                .with_protocol(kind.protocol()),
             target: t,
             finals: Vec::new(),
             clock: nmap_core::hosttimeout::HostClock::new(
                 u64::try_from(params.host_timeout_ms).unwrap_or(0),
             ),
             timed_out: false,
-            next_send_us: 0,
         })
         .collect();
     // src IP -> host index, for O(1) reply demux.
@@ -337,7 +339,7 @@ where
             let now_launch = now_us(start);
             let clock_now = crate::hostclock::now();
             for (idx, ctx) in ctxs.iter_mut().enumerate() {
-                if ctx.finished() || !ctx.sched.may_send() {
+                if ctx.finished() {
                     continue;
                 }
                 // A host out of time sends nothing more (`sendOK`,
@@ -345,12 +347,9 @@ where
                 if ctx.clock.timed_out(clock_now) {
                     continue;
                 }
-                // `--scan-delay`: skip this host, not the whole group, so one
-                // host's delay does not stall the others.
-                if ctx.next_send_us > now_launch {
-                    continue;
-                }
-                let Some(probe) = ctx.sched.next_probe() else {
+                // `next_probe` applies the host's pacing (its send delay, or a
+                // rate-limit wait): a held host is skipped, not the group.
+                let Some(probe) = ctx.sched.next_probe(now_launch) else {
                     continue;
                 };
                 ipid = ipid.wrapping_add(1);
@@ -371,7 +370,6 @@ where
                         }
                         group.on_send();
                         let now = now_us(start);
-                        ctx.next_send_us = now.saturating_add(scan_delay_us);
                         outstanding.insert(
                             (idx, probe.port, probe.tryno),
                             (now, now.saturating_add(ctx.sched.probe_timeout_us())),
@@ -407,16 +405,17 @@ where
 
         let now = now_us(start);
         // Wake for whichever comes first: the next probe timeout, or the moment
-        // a scan-delayed host is allowed to send again. Leaving the delay out
-        // would sleep for IDLE_WAIT with work ready, making a delayed scan
-        // slower than it was asked to be.
+        // a host's pacing (its send delay, or a rate-limit wait) lets it send
+        // again. Leaving the pacing out would sleep for IDLE_WAIT with work
+        // ready, making a paced scan slower than it was asked to be.
         let next_deadline = outstanding
             .values()
             .map(|(_, d)| *d)
             .chain(
                 ctxs.iter()
-                    .filter(|c| !c.finished() && c.next_send_us > now)
-                    .map(|c| c.next_send_us),
+                    .filter(|c| !c.finished())
+                    .filter_map(|c| c.sched.send_wait_until())
+                    .filter(|&t| t > now),
             )
             // A host's deadline: no wait runs past it, so its work stops at its
             // timeout (decision D4).
@@ -1088,7 +1087,7 @@ impl RouteGroupRun<'_> {
         let (_seqmask, base_port) = random_scan_keys();
         let group_targets: Vec<A> = members.iter().map(|(_, ip)| *ip).collect();
         let filter = A::reply_filter(src, kind.protocol(), base_port, self.span);
-        let source = PcapSource::open_with(iface, 65535, 100, Some(&filter), promiscuous)?;
+        let source = PcapSource::open_with(iface, SCAN_SNAPLEN, 100, Some(&filter), promiscuous)?;
         // Ethernet framing or not is the capture's datalink to say (FreeBSD's
         // lo0 is DLT_NULL).
         let eth = source.eth_included();
@@ -1261,6 +1260,23 @@ mod tests {
         }
     }
 
+    /// A [`MockSource`] that hands over its frames only once something has
+    /// been sent, as a target answers only a probe: with a send delay the
+    /// first probe waits, and a reply read before it would go unmatched.
+    struct GatedSource {
+        inner: MockSource,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl PacketSource for GatedSource {
+        fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.sent.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_micros(200));
+                return Ok(None);
+            }
+            self.inner.next_frame()
+        }
+    }
+
     #[derive(Default)]
     struct MockSender {
         sent: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -1397,14 +1413,19 @@ mod tests {
         frames: Vec<Vec<u8>>,
         params: TimingParams,
     ) -> Vec<Host> {
+        let sender = MockSender::default();
+        let source = GatedSource {
+            inner: MockSource {
+                frames: Arc::new(Mutex::new(frames)),
+            },
+            sent: Arc::clone(&sender.sent),
+        };
         group_scan(
             Ipv4Addr::from(US),
             targets,
             ports,
-            MockSender::default(),
-            MockSource {
-                frames: Arc::new(Mutex::new(frames)),
-            },
+            sender,
+            source,
             kind,
             TimingTemplate::Insane,
             params,
@@ -1590,7 +1611,10 @@ mod tests {
 
     /// D4 between probes: a silent host waiting out a `--scan-delay` longer than
     /// its budget is retired at its deadline, not when the delay ends or its
-    /// probe times out (10 s and 20 s here; the budget is 300 ms).
+    /// probe times out. Its first probe waits the 2 s delay too, as in 7.94
+    /// (`lastprobe_sent`, `scan_engine.cc:456`), and its clock starts then;
+    /// the budget is 300 ms, the next send would be at 4 s and the probe's
+    /// timeout at 22 s.
     #[cfg_attr(
         miri,
         ignore = "spawns a capture thread; miri cannot run real threads/time"
@@ -1598,7 +1622,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_scan_delay_does_not_outlast_the_budget() {
         let mut params = TimingParams::for_template(TimingTemplate::Insane);
-        params.scan_delay_ms = 10_000;
+        params.scan_delay_ms = 2_000;
         params.host_timeout_ms = 300;
         params.initial_rtt_timeout_ms = 20_000;
         params.max_rtt_timeout_ms = 20_000;
@@ -1614,8 +1638,8 @@ mod tests {
         .await;
         let took = started.elapsed();
         assert!(hosts[0].timed_out, "{:?}", hosts[0]);
-        assert!(took < Duration::from_secs(3), "took {took:?}");
-        assert!(took >= Duration::from_millis(300), "took {took:?}");
+        assert!(took < Duration::from_millis(3_500), "took {took:?}");
+        assert!(took >= Duration::from_millis(2_300), "took {took:?}");
     }
 
     fn tv(sec: i64) -> Timeval {
@@ -1633,7 +1657,6 @@ mod tests {
             finals,
             clock,
             timed_out: false,
-            next_send_us: 0,
         }
     }
 

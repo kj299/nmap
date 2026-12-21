@@ -23,7 +23,7 @@
 use std::collections::VecDeque;
 
 use crate::congestion::{PerfVars, TimingVals};
-use crate::model::PortState;
+use crate::model::{PortState, Protocol};
 use crate::timing::{TimeoutInfo, TimingParams, TimingTemplate};
 
 /// One outstanding probe: a port and which attempt this is (`0` = first try).
@@ -58,9 +58,17 @@ pub struct HostScheduler {
     fresh: VecDeque<u16>,
     /// Probes that timed out and need another attempt.
     retransmit: VecDeque<Probe>,
+    /// Benched probes sent back for another try once the limit rose
+    /// (`retry_stack`, `retransmitBench`, `scan_engine.cc:1933-1945`), each
+    /// already at its new try number. Last in, first out, and free of the
+    /// rate-limit wait, as in 7.94 (`sendNextRetryStackProbe`, `:2212-2230`).
+    retry_stack: Vec<Probe>,
     /// Timed-out probes at the try limit, waiting to learn whether it rises
-    /// (`probe_bench`).
-    bench: Vec<Probe>,
+    /// (`probe_bench`). Marked `true` once benched: a probe at the limit
+    /// is benched as it times out, so only one under it when it timed out
+    /// goes to `retransmit`. (7.94 benches a raw probe only once it has
+    /// expired, up to 10 s later: `scan-engine-bench-expire-time`.)
+    bench: Vec<(Probe, bool)>,
     /// Ports given up on since the driver last asked: resolved with no
     /// answer, their scan's default state theirs.
     given_up: Vec<u16>,
@@ -70,7 +78,36 @@ pub struct HostScheduler {
     resolved: u32,
     /// Total ports to scan.
     total: u32,
+    /// The `-T` level, for the send-delay thresholds.
+    level: u8,
+    /// Whether this is a UDP scan, whose first send delay is 50 ms, not 5.
+    udp: bool,
+    /// The send delay between this host's probes, in ms (`sdn.delayms`):
+    /// `--scan-delay` at first, raised by [`boost_delay`](Self::boost_delay).
+    delay_ms: i64,
+    /// Its ceiling, `--max-scan-delay` for the scan's protocol
+    /// (`sdn.maxdelay`).
+    max_delay_ms: i64,
+    /// When this host last sent a probe (`lastprobe_sent`). 7.94 starts it
+    /// when the host's stats are built (`scan_engine.cc:456`), so the first
+    /// probe waits out the send delay too; the drivers' clocks start then,
+    /// at 0.
+    last_sent_us: Option<i64>,
+    /// When the delay last rose (`sdn.last_boost`), and the answers counted
+    /// as dropped or good since (`droppedRespSinceDelayChanged`,
+    /// `goodRespSinceDelayChanged`).
+    last_boost_us: Option<i64>,
+    dropped_since_boost: u32,
+    good_since_boost: u32,
+    /// Rate-limit detection (`rld`): the highest try number sent through it,
+    /// and, while the host waits before sending a new one, until when.
+    max_tryno_sent: u32,
+    rld_until_us: Option<i64>,
 }
+
+/// How long a host waits before first sending a new try number, so a rate
+/// limit has time to let up (`RLD_TIME_MS`, `scan_engine.cc:97`).
+const RLD_TIME_US: i64 = 1_000_000;
 
 impl HostScheduler {
     /// Build a scheduler for `ports` under a `-T` template. Congestion constants
@@ -96,6 +133,8 @@ impl HostScheduler {
         // At least one attempt; `max_retransmissions` additional tries.
         let max_tries = params.max_retransmissions.saturating_add(1);
         let total = u32::try_from(ports.len()).unwrap_or(u32::MAX);
+        let delay_ms = params.scan_delay_ms.max(0);
+        let max_delay_ms = params.max_tcp_scan_delay_ms;
         HostScheduler {
             perf,
             params,
@@ -106,45 +145,209 @@ impl HostScheduler {
             last_drop_us: None,
             fresh: ports.iter().copied().collect(),
             retransmit: VecDeque::new(),
+            retry_stack: Vec::new(),
             bench: Vec::new(),
             given_up: Vec::new(),
             active: 0,
             resolved: 0,
             total,
+            level: template.level(),
+            udp: false,
+            delay_ms,
+            max_delay_ms,
+            last_sent_us: Some(0),
+            last_boost_us: None,
+            dropped_since_boost: 0,
+            good_since_boost: 0,
+            max_tryno_sent: 0,
+            rld_until_us: None,
         }
+    }
+
+    /// Set the scan's protocol, which picks the send delay's ceiling
+    /// (`--max-scan-delay`, per protocol) and its first step (`sdn.maxdelay`,
+    /// `boostScanDelay`, `scan_engine.cc:468-470`, `:1904-1915`). TCP unless
+    /// set.
+    #[must_use]
+    pub fn with_protocol(mut self, proto: Protocol) -> Self {
+        self.udp = proto == Protocol::Udp;
+        self.max_delay_ms = match proto {
+            Protocol::Tcp => self.params.max_tcp_scan_delay_ms,
+            Protocol::Udp => self.params.max_udp_scan_delay_ms,
+            Protocol::Sctp => self.params.max_sctp_scan_delay_ms,
+        };
+        self
     }
 
     /// Is there any probe waiting to be sent (fresh port or pending retransmit)?
     fn has_work(&self) -> bool {
-        !self.fresh.is_empty() || !self.retransmit.is_empty()
+        !self.fresh.is_empty() || !self.retransmit.is_empty() || !self.retry_stack.is_empty()
     }
 
-    /// May another probe be launched right now? The port of the congestion gate
-    /// in `HostScanStats::sendOK`: the window must have room
-    /// (`cwnd >= num_probes_active + 0.5`) **and** there must be work to do.
-    /// (The wall-clock scan-delay / rate-limit gates are the driver's job.)
+    /// The congestion gate of `HostScanStats::sendOK`: the window has room
+    /// (`cwnd >= num_probes_active + 0.5`) **and** there is work to do. The
+    /// clock gates, the send delay and the rate-limit wait, are
+    /// [`next_probe`](Self::next_probe)'s.
     pub fn may_send(&self) -> bool {
         self.timing.cwnd >= f64::from(self.active) + 0.5 && self.has_work()
     }
 
-    /// Take the next probe to send, or `None` if the gate is closed or there is
-    /// no work. Retransmits are preferred over fresh ports (as in nmap, pending
-    /// retries drain before new ports open). Marks the probe in flight.
-    pub fn next_probe(&mut self) -> Option<Probe> {
-        if !self.may_send() {
-            return None;
+    /// When this host's pacing next lets it send, if it is holding the host
+    /// back: the end of a rate-limit wait, or of the send delay since its
+    /// last probe (`sendOK`'s `when`, `scan_engine.cc:562-579`). The driver
+    /// sleeps no later than this.
+    pub fn send_wait_until(&self) -> Option<i64> {
+        if let Some(until) = self.rld_until_us {
+            return Some(until);
         }
-        let probe = if let Some(p) = self.retransmit.pop_front() {
+        if self.delay_ms > 0 {
+            return self
+                .last_sent_us
+                .map(|l| l.saturating_add(self.delay_ms.saturating_mul(1000)));
+        }
+        None
+    }
+
+    /// The send delay now in force, in ms (`sdn.delayms`).
+    pub fn send_delay_ms(&self) -> i64 {
+        self.delay_ms
+    }
+
+    /// Take the next probe to send at `now_us`, or `None` if the host may
+    /// not send yet or has nothing to send; the probe is marked in flight.
+    /// `HostScanStats::sendOK` (`scan_engine.cc:540-590`) in its order:
+    /// - a rate-limit wait holds the host until it ends, and then the
+    ///   waiting retransmission goes at once, past the delay and the window;
+    /// - the send delay holds it until that long after its last probe;
+    /// - the window must have room.
+    ///
+    /// Retransmissions go before benched probes sent back, and those before
+    /// fresh ports (`ultra_scan`'s order, `:2788-2794`). The first time a
+    /// retransmission would carry a try number above any sent yet, the host
+    /// waits a second instead, in case the silence was a rate limit, when
+    /// it has more than one port (`doAnyOutstandingRetransmits`,
+    /// `:2466-2478`).
+    pub fn next_probe(&mut self, now_us: i64) -> Option<Probe> {
+        self.take_probe(now_us, false)
+    }
+
+    /// As [`next_probe`](Self::next_probe), for a send `--min-rate` forces:
+    /// 7.94's `sendOK` lets it past the rate-limit wait, the send delay and
+    /// the window (`scan_engine.cc:552-560`). A retransmission at a new try
+    /// number still marks the wait, and the next forced send ends it, as
+    /// `doAnyOutstandingRetransmits` does (`:2466-2478`).
+    pub fn next_probe_forced(&mut self, now_us: i64) -> Option<Probe> {
+        self.take_probe(now_us, true)
+    }
+
+    fn take_probe(&mut self, now_us: i64, forced: bool) -> Option<Probe> {
+        if let Some(until) = self.rld_until_us {
+            if now_us < until && !forced {
+                return None;
+            }
+            self.rld_until_us = None;
+            if let Some(p) = self.retransmit.pop_front() {
+                return Some(self.launch(p, now_us));
+            }
+        }
+        if forced {
+            if !self.has_work() {
+                return None;
+            }
+        } else {
+            if self.delay_ms > 0
+                && self
+                    .last_sent_us
+                    .is_some_and(|l| now_us.saturating_sub(l) < self.delay_ms.saturating_mul(1000))
+            {
+                return None;
+            }
+            if !self.may_send() {
+                return None;
+            }
+        }
+        let probe = if let Some(&p) = self.retransmit.front() {
+            if p.tryno > self.max_tryno_sent && self.total > 1 {
+                self.max_tryno_sent = p.tryno;
+                self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));
+                if !forced {
+                    return None;
+                }
+                // `--min-rate` still sends this pass: 7.94's retry stack and
+                // new probes pass `sendOK` on it (`scan_engine.cc:2245-2271`),
+                // and with neither, its next pass, at once, sends the
+                // retransmission past the wait (`:2466-2475`). (In a group,
+                // 7.94 would first offer the send to the other hosts'
+                // probes: `connect-scan-host-order`.)
+                if let Some(p) = self.retry_stack.pop() {
+                    p
+                } else if let Some(port) = self.fresh.pop_front() {
+                    Probe { port, tryno: 0 }
+                } else {
+                    self.rld_until_us = None;
+                    self.retransmit.pop_front()?
+                }
+            } else {
+                self.retransmit.pop_front()?
+            }
+        } else if let Some(p) = self.retry_stack.pop() {
             p
         } else {
-            // has_work() guaranteed a fresh port if the retransmit queue is empty.
+            // has_work() guaranteed a fresh port if both retry queues are empty.
             Probe {
                 port: self.fresh.pop_front()?,
                 tryno: 0,
             }
         };
+        Some(self.launch(probe, now_us))
+    }
+
+    /// Mark `probe` in flight, sent at `now_us` (`probeSent`).
+    fn launch(&mut self, probe: Probe, now_us: i64) -> Probe {
         self.active = self.active.saturating_add(1);
-        Some(probe)
+        self.last_sent_us = Some(now_us);
+        probe
+    }
+
+    /// Raise the send delay (`HostScanStats::boostScanDelay`,
+    /// `scan_engine.cc:1904-1915`): from none to 5 ms (50 for UDP), else
+    /// doubled, to at most a second, and never past `--max-scan-delay`; a
+    /// delay already a second or more is left. The counts start over.
+    fn boost_delay(&mut self, now_us: i64) {
+        if self.delay_ms < 1000 {
+            self.delay_ms = if self.delay_ms == 0 {
+                if self.udp {
+                    50
+                } else {
+                    5
+                }
+            } else {
+                self.delay_ms.saturating_mul(2).min(1000)
+            };
+        }
+        self.delay_ms = self.delay_ms.min(self.max_delay_ms);
+        self.last_boost_us = Some(now_us);
+        self.dropped_since_boost = 0;
+        self.good_since_boost = 0;
+    }
+
+    /// Count an answer toward the send delay, and raise it if drops have
+    /// grown too many (`ultrascan_adjust_timing`, `scan_engine.cc:1641-1667`):
+    /// an answered retransmission sent since the last raise is a drop, any
+    /// other answer good; past ten drops making over 30% of the count (40%
+    /// at `-T4` and up), the delay rises.
+    fn count_for_delay(&mut self, is_drop: bool, sent_us: i64, now_us: i64) {
+        if is_drop && self.last_boost_us.is_none_or(|b| sent_us > b) {
+            self.dropped_since_boost = self.dropped_since_boost.saturating_add(1);
+        } else {
+            self.good_since_boost = self.good_since_boost.saturating_add(1);
+        }
+        let bad = f64::from(self.dropped_since_boost);
+        let good = f64::from(self.good_since_boost);
+        let threshold = if self.level >= 4 { 0.40 } else { 0.30 };
+        if self.dropped_since_boost > 10 && bad / (bad + good) > threshold {
+            self.boost_delay(now_us);
+        }
     }
 
     /// Record a reply to an in-flight probe, sent at `sent_us` and seen at
@@ -167,8 +370,16 @@ impl HostScheduler {
             self.last_drop_us = Some(now_us);
         }
         self.timing.ack(&self.perf, 1.0);
+        self.count_for_delay(probe.tryno > 0, sent_us, now_us);
         self.to.adjust(rtt_us, &self.params);
-        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);
+        // An answered try above any before raises the try limit; past try 3
+        // (4 at `-T4` and up) it raises the send delay too (`:2157-2170`).
+        if probe.tryno > self.max_successful_tryno {
+            self.max_successful_tryno = probe.tryno;
+            if self.max_successful_tryno > if self.level >= 4 { 4 } else { 3 } {
+                self.boost_delay(now_us);
+            }
+        }
         self.resolved = self.resolved.saturating_add(1);
         self.settle();
     }
@@ -218,7 +429,7 @@ impl HostScheduler {
         debug_assert!(self.active > 0, "timeout with no probe in flight");
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
-        self.bench.push(probe);
+        self.bench.push((probe, false));
         self.settle();
     }
 
@@ -247,22 +458,31 @@ impl HostScheduler {
         }
         let (maxval, capped) = self.allowed_tryno();
         let mut waiting = Vec::new();
-        for p in std::mem::take(&mut self.bench) {
+        for (p, held) in std::mem::take(&mut self.bench) {
             if p.tryno < maxval {
-                self.retransmit.push_back(Probe {
-                    port: p.port,
-                    tryno: p.tryno.saturating_add(1),
-                });
+                // A timeout under the limit is retransmitted
+                // (`doAnyOutstandingRetransmits`); a benched one goes back by
+                // the retry stack (`retransmitBench`).
+                if held {
+                    self.retry_stack.push(Probe {
+                        port: p.port,
+                        tryno: p.tryno.saturating_add(1),
+                    });
+                } else {
+                    self.retransmit.push_back(Probe {
+                        port: p.port,
+                        tryno: p.tryno.saturating_add(1),
+                    });
+                }
             } else {
-                waiting.push(p);
+                waiting.push((p, true));
             }
         }
-        let may_increase =
-            !capped && (self.active > 0 || !self.fresh.is_empty() || !self.retransmit.is_empty());
+        let may_increase = !capped && (self.active > 0 || self.has_work());
         if may_increase {
             self.bench = waiting;
         } else {
-            for p in waiting {
+            for (p, _) in waiting {
                 self.resolved = self.resolved.saturating_add(1);
                 self.given_up.push(p.port);
             }
@@ -461,6 +681,13 @@ impl RateLimiter {
         }
     }
 
+    /// When `--min-rate` next forces a send (µs since start), if it is set:
+    /// the driver wakes no later than this, as 7.94's `UltraScanInfo::sendOK`
+    /// cuts its wait to `send_no_later_than` (`scan_engine.cc:1065-1070`).
+    pub fn must_send_at(&self) -> Option<i64> {
+        (self.min_rate_add != 0).then_some(self.send_no_later_than)
+    }
+
     /// The pacing verdict at `now_us` — the port of the rate branches of
     /// `sendOK`. `--max-rate` too-early wins over everything; then `--min-rate`
     /// behind-schedule forces a send; otherwise defer to congestion control.
@@ -501,6 +728,16 @@ fn rate_interval_us(rate: Option<f64>) -> i64 {
 mod tests {
     use super::*;
 
+    /// The next probe, the clock stepped past any send delay or rate-limit
+    /// wait: the tests here are about what is sent, not when.
+    fn take(s: &mut HostScheduler) -> Option<Probe> {
+        let now = s
+            .send_wait_until()
+            .unwrap_or_else(|| s.last_sent_us.unwrap_or(0));
+        s.next_probe(now)
+            .or_else(|| s.rld_until_us.and_then(|u| s.next_probe(u)))
+    }
+
     fn sched(nports: u16) -> HostScheduler {
         let ports: Vec<u16> = (1..=nports).collect();
         HostScheduler::new(&ports, TimingTemplate::Normal)
@@ -512,7 +749,7 @@ mod tests {
         // = 10 probes in flight before it closes.
         let mut s = sched(50);
         let mut sent = 0;
-        while let Some(_p) = s.next_probe() {
+        while let Some(_p) = take(&mut s) {
             sent += 1;
             if sent > 100 {
                 break;
@@ -527,7 +764,7 @@ mod tests {
     fn reply_frees_a_slot_and_grows_cwnd() {
         let mut s = sched(50);
         s.timing_expected_seed();
-        let p = s.next_probe().unwrap();
+        let p = take(&mut s).unwrap();
         let before = s.cwnd();
         s.on_reply(p, 5_000, 0, 5_000);
         assert_eq!(s.in_flight(), 0);
@@ -542,7 +779,7 @@ mod tests {
     fn untimed_reply_resolves_without_touching_cwnd() {
         let mut s = sched(50);
         s.timing_expected_seed();
-        let p = s.next_probe().unwrap();
+        let p = take(&mut s).unwrap();
         let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us());
         let expected = s.timing.num_replies_expected;
         s.on_reply_untimed(p, 5_000);
@@ -575,14 +812,14 @@ mod tests {
     fn a_silent_port_gets_two_tries() {
         let mut s = HostScheduler::new(&[80], TimingTemplate::Normal);
         assert!(s.max_tries > 2, "-T3 allows ten retransmissions");
-        let first = s.next_probe().unwrap();
+        let first = take(&mut s).unwrap();
         s.on_timeout(first);
         assert!(s.take_given_up().is_empty());
-        let retry = s.next_probe().expect("a second try");
+        let retry = take(&mut s).expect("a second try");
         assert_eq!(retry.tryno, 1);
         s.on_timeout(retry);
         assert_eq!(s.take_given_up(), vec![80], "given up after two tries");
-        assert!(s.next_probe().is_none());
+        assert!(take(&mut s).is_none());
         assert_eq!(s.resolved(), 1);
         assert!(s.is_done());
     }
@@ -593,17 +830,17 @@ mod tests {
     #[test]
     fn an_answered_retry_raises_the_limit_and_frees_the_bench() {
         let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         assert_eq!((a1.tryno, b1.tryno), (1, 1));
         s.on_timeout(a1);
         assert!(s.take_given_up().is_empty(), "b1 in flight could raise it");
         assert!(!s.is_done());
         s.on_reply(b1, 1_000, 10, 1_010);
         assert!(s.take_given_up().is_empty());
-        let a2 = s.next_probe().expect("port 1 tried a third time");
+        let a2 = take(&mut s).expect("port 1 tried a third time");
         assert_eq!((a2.port, a2.tryno), (1, 2));
         s.on_timeout(a2);
         assert_eq!(s.take_given_up(), vec![1]);
@@ -620,10 +857,10 @@ mod tests {
             ..TimingParams::for_template(TimingTemplate::Normal)
         };
         let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_reply(b1, 1_000, 10, 1_010);
         s.on_timeout(a1);
         assert_eq!(s.take_given_up(), vec![1], "capped at try 1");
@@ -634,9 +871,241 @@ mod tests {
             ..TimingParams::for_template(TimingTemplate::Normal)
         };
         let mut s = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
-        let p = s.next_probe().unwrap();
+        let p = take(&mut s).unwrap();
         s.on_timeout(p);
         assert_eq!(s.take_given_up(), vec![1], "--max-retries 0: one try");
+    }
+
+    /// `--scan-delay` spaces a host's probes (`sendOK`,
+    /// `scan_engine.cc:574-579`), and says when the host may send again.
+    #[test]
+    fn a_send_delay_spaces_a_hosts_probes() {
+        let params = TimingParams {
+            scan_delay_ms: 20,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
+        assert_eq!(
+            s.send_wait_until(),
+            Some(20_000),
+            "the first probe waits too"
+        );
+        assert!(s.next_probe(19_999).is_none());
+        assert!(s.next_probe(20_000).is_some());
+        assert!(s.next_probe(39_999).is_none(), "too soon");
+        assert_eq!(s.send_wait_until(), Some(40_000));
+        assert!(s.next_probe(40_000).is_some());
+    }
+
+    /// The first time a host would retransmit at a try number above any it
+    /// has sent, it waits a second instead, in case the silence was a rate
+    /// limit; then that retransmission goes when the wait ends, and a second
+    /// one at the same try number does not wait
+    /// (`doAnyOutstandingRetransmits`, `scan_engine.cc:2466-2478`; `sendOK`,
+    /// `:562-572`). A one-port host never waits.
+    #[test]
+    fn a_new_try_number_waits_a_second() {
+        let params = TimingParams {
+            scan_delay_ms: 2_000,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
+        let a = s.next_probe(2_000_000).unwrap();
+        let b = s.next_probe(4_000_000).unwrap();
+        s.on_timeout(a);
+        s.on_timeout(b);
+        assert!(s.next_probe(6_000_000).is_none(), "waits instead");
+        assert_eq!(s.send_wait_until(), Some(7_000_000));
+        assert!(s.next_probe(6_999_999).is_none());
+        let a1 = s.next_probe(7_000_000).expect("the wait is over");
+        assert_eq!(a1.tryno, 1);
+        assert!(s.next_probe(7_000_000).is_none(), "the delay holds again");
+        let b1 = s.next_probe(9_000_000).expect("no second wait for try 1");
+        assert_eq!(b1.tryno, 1);
+
+        let mut one = HostScheduler::new(&[1], TimingTemplate::Normal);
+        let p = one.next_probe(0).unwrap();
+        one.on_timeout(p);
+        assert_eq!(
+            one.next_probe(1).map(|p| p.tryno),
+            Some(1),
+            "one port: no wait"
+        );
+    }
+
+    /// When the wait ends the retransmission goes even if the window has
+    /// shrunk meanwhile (`sendOK` returns before its window test,
+    /// `scan_engine.cc:562-572`).
+    #[test]
+    fn the_end_of_a_wait_passes_the_window() {
+        let mut s = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal);
+        let a = s.next_probe(0).unwrap();
+        let _b = s.next_probe(0).unwrap();
+        s.on_timeout(a);
+        assert!(s.next_probe(10).is_none(), "waits");
+        // As a drop during the wait might leave it: full with b in flight.
+        s.timing.cwnd = 1.0;
+        let a1 = s.next_probe(1_000_010).expect("sent past the window");
+        assert_eq!((a1.port, a1.tryno), (a.port, 1));
+        assert!(s.next_probe(1_000_010).is_none(), "the window holds again");
+    }
+
+    /// A send `--min-rate` forces passes the send delay, the window and the
+    /// rate-limit wait (`sendOK`, `scan_engine.cc:552-560`). A new try
+    /// number still marks the wait, but the forced send goes to a fresh port
+    /// instead, as 7.94's new probes do; the next forced send ends the wait,
+    /// and with nothing else to send the retransmission goes at once.
+    #[test]
+    fn a_forced_send_passes_every_gate() {
+        let params = TimingParams {
+            scan_delay_ms: 1_000,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2, 3], TimingTemplate::Normal, params, 0, 0);
+        assert!(s.next_probe(0).is_none(), "the delay holds");
+        let a = s.next_probe_forced(0).expect("past the delay");
+        s.timing.cwnd = 0.0;
+        let _b = s.next_probe_forced(1).expect("past the window");
+        s.on_timeout(a);
+        let c = s.next_probe_forced(2).expect("a fresh port instead");
+        assert_eq!((c.port, c.tryno), (3, 0));
+        assert_eq!(s.rld_until_us, Some(1_000_002), "the wait is marked");
+        let a1 = s.next_probe_forced(3).expect("past the wait");
+        assert_eq!((a1.port, a1.tryno), (a.port, 1));
+        assert_eq!(s.rld_until_us, None);
+
+        // With nothing else to send, the retransmission goes at once.
+        let mut t = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (p, _q) = (t.next_probe(0).unwrap(), t.next_probe(0).unwrap());
+        t.on_timeout(p);
+        assert!(t.retry_stack.is_empty() && t.fresh.is_empty());
+        let p1 = t
+            .next_probe_forced(1)
+            .expect("no wait, nothing else to send");
+        assert_eq!((p1.port, p1.tryno), (p.port, 1));
+        assert_eq!((t.rld_until_us, t.max_tryno_sent), (None, 1));
+
+        // A benched probe goes before a fresh port, and the wait the forced
+        // send marked holds an unforced call (no send delay here).
+        let mut u = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal);
+        let (p, _q) = (u.next_probe(0).unwrap(), u.next_probe(0).unwrap());
+        u.on_timeout(p);
+        u.retry_stack.push(Probe { port: 9, tryno: 2 });
+        let r = u.next_probe_forced(1).expect("the benched probe instead");
+        assert_eq!((r.port, r.tryno), (9, 2));
+        assert_eq!(u.rld_until_us, Some(1_000_001));
+        assert!(u.next_probe(2).is_none(), "held by the wait");
+        let f = u.next_probe_forced(2).expect("forced past it");
+        assert_eq!((f.port, f.tryno), (p.port, 1));
+    }
+
+    /// A probe sent back from the bench at a new try number does not wait:
+    /// 7.94's retry stack skips rate-limit detection
+    /// (`sendNextRetryStackProbe`, `scan_engine.cc:2212-2230`).
+    #[test]
+    fn a_benched_probe_skips_the_wait() {
+        let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
+        s.on_timeout(a);
+        s.on_timeout(b);
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
+        s.on_timeout(a1);
+        s.on_reply(b1, 1_000, 10, 1_010);
+        let now = s.last_sent_us.unwrap();
+        let a2 = s.next_probe(now).expect("no wait for try 2");
+        assert_eq!((a2.port, a2.tryno), (1, 2));
+        assert_eq!(s.rld_until_us, None);
+    }
+
+    /// Answer `n` retransmissions sent at `sent_us`, each a drop for the send
+    /// delay (`scan_engine.cc:1648-1649`).
+    fn answer_retries(s: &mut HostScheduler, n: u32, sent_us: i64) {
+        for _ in 0..n {
+            let p = take(s).unwrap();
+            s.on_reply(
+                Probe { tryno: 1, ..p },
+                100,
+                sent_us,
+                sent_us.saturating_add(100),
+            );
+        }
+    }
+
+    /// Past ten drops making over 30% of the answers since the delay last
+    /// rose, it rises: from none to 5 ms, then doubled, never past
+    /// `--max-scan-delay` (`scan_engine.cc:1655-1667`, `:1904-1915`). A drop
+    /// sent before the last rise counts as good.
+    #[test]
+    fn drops_raise_the_send_delay() {
+        let mut s = sched(200);
+        answer_retries(&mut s, 10, 10);
+        assert_eq!(s.send_delay_ms(), 0, "ten drops are not enough");
+        answer_retries(&mut s, 1, 10);
+        assert_eq!(s.send_delay_ms(), 5, "eleven are");
+        // Sent before that rise: good answers, not drops.
+        answer_retries(&mut s, 11, 5);
+        assert_eq!(s.send_delay_ms(), 5);
+        answer_retries(&mut s, 10, 1_000_000);
+        assert_eq!(s.send_delay_ms(), 5, "ten drops of 21 are not enough");
+        answer_retries(&mut s, 1, 1_000_000);
+        assert_eq!(s.send_delay_ms(), 10, "eleven of 22 are: doubled");
+
+        // -T4: 40%, not 30%; and a 10 ms ceiling.
+        let ports: Vec<u16> = (1..=200).collect();
+        let mut t = HostScheduler::new(&ports, TimingTemplate::Aggressive);
+        for _ in 0..17 {
+            let p = take(&mut t).unwrap();
+            t.on_reply(p, 100, 10, 110);
+        }
+        answer_retries(&mut t, 11, 10);
+        assert_eq!(t.send_delay_ms(), 0, "11 of 28 is under 40%");
+        answer_retries(&mut t, 1, 10);
+        assert_eq!(t.send_delay_ms(), 5, "12 of 29 is over");
+        for _ in 0..2 {
+            answer_retries(&mut t, 11, 1_000_000);
+            t.last_boost_us = Some(0);
+        }
+        assert_eq!(t.send_delay_ms(), 10, "capped by --max-scan-delay");
+    }
+
+    /// UDP starts at 50 ms, and has its own ceiling (`scan_engine.cc:466-470`).
+    #[test]
+    fn udp_send_delay_starts_at_fifty() {
+        let mut s = HostScheduler::new(&(1..=50).collect::<Vec<_>>(), TimingTemplate::Normal)
+            .with_protocol(Protocol::Udp);
+        answer_retries(&mut s, 11, 10);
+        assert_eq!(s.send_delay_ms(), 50);
+
+        let params = TimingParams {
+            max_udp_scan_delay_ms: 60,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let ports: Vec<u16> = (1..=50).collect();
+        for (proto, want) in [(Protocol::Udp, 60), (Protocol::Tcp, 10)] {
+            let mut s = HostScheduler::with_params(&ports, TimingTemplate::Normal, params, 0, 0)
+                .with_protocol(proto);
+            answer_retries(&mut s, 11, 10);
+            answer_retries(&mut s, 11, 1_000_000_000);
+            assert_eq!(s.send_delay_ms(), want, "{proto:?}");
+        }
+    }
+
+    /// An answer to a try above 3 (4 at `-T4` and up), the highest yet,
+    /// raises the send delay (`scan_engine.cc:2157-2170`).
+    #[test]
+    fn a_high_answered_try_raises_the_send_delay() {
+        for (template, low, high) in [
+            (TimingTemplate::Normal, 3, 4),
+            (TimingTemplate::Aggressive, 4, 5),
+        ] {
+            let mut s = HostScheduler::new(&[1, 2, 3], template);
+            let p = take(&mut s).unwrap();
+            s.on_reply(Probe { tryno: low, ..p }, 100, 0, 100);
+            assert_eq!(s.send_delay_ms(), 0, "{template:?}: try {low}");
+            let p = take(&mut s).unwrap();
+            s.on_reply(Probe { tryno: high, ..p }, 100, 0, 100);
+            assert_eq!(s.send_delay_ms(), 5, "{template:?}: try {high}");
+        }
     }
 
     /// 7.94's `adjust_timing` rule (`scan_engine.cc:2107-2133`): a first
@@ -668,14 +1137,14 @@ mod tests {
     #[test]
     fn an_untimed_answer_leaves_the_try_limit() {
         let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a1);
         s.on_reply_untimed(b1, 1_000);
         assert_eq!(s.take_given_up(), vec![1], "no third try for port 1");
-        assert!(s.next_probe().is_none());
+        assert!(take(&mut s).is_none());
         assert!(s.is_done());
     }
 
@@ -685,7 +1154,7 @@ mod tests {
     fn a_timeout_leaves_the_window() {
         let mut s = sched(50);
         let mut probes = Vec::new();
-        while let Some(p) = s.next_probe() {
+        while let Some(p) = take(&mut s) {
             probes.push(p);
         }
         let expected = s.timing.num_replies_expected;
@@ -704,7 +1173,7 @@ mod tests {
         let mut s = sched(50);
         s.timing_expected_seed();
         let mut probes = Vec::new();
-        while let Some(p) = s.next_probe() {
+        while let Some(p) = take(&mut s) {
             probes.push(p);
         }
         // Retries sent at 100 and 200; the first answer drops at 300.
@@ -735,7 +1204,7 @@ mod tests {
         // A first try never drops.
         let mut t = sched(50);
         t.timing_expected_seed();
-        let p = t.next_probe().unwrap();
+        let p = take(&mut t).unwrap();
         let c = t.cwnd();
         t.on_reply(p, 100, 0, 100);
         assert!(t.cwnd() > c);
@@ -748,7 +1217,7 @@ mod tests {
         while !s.is_done() {
             guard += 1;
             assert!(guard < 10_000, "scheduler failed to converge");
-            if let Some(p) = s.next_probe() {
+            if let Some(p) = take(&mut s) {
                 s.on_reply(p, 4_000, 0, 4_000);
             }
         }
@@ -766,7 +1235,7 @@ mod tests {
         while !s.is_done() {
             guard += 1;
             assert!(guard < 1_000_000, "did not converge");
-            if let Some(p) = s.next_probe() {
+            if let Some(p) = take(&mut s) {
                 if i.is_multiple_of(2) {
                     s.on_timeout(p);
                 } else {

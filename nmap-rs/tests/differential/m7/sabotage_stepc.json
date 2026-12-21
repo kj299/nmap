@@ -485,8 +485,8 @@
   {
     "name": "the connect engine's waits are not bounded by a host's deadline",
     "file": "crates/sys/src/scan.rs",
-    "old": "        let deadline = earliest_deadline(ctxs);",
-    "new": "        let deadline: Option<i64> = None;",
+    "old": "            earliest_deadline(ctxs),\n            pacing_wait(ctxs, now),\n",
+    "new": "            None::<i64>,\n            pacing_wait(ctxs, now),\n",
     "cmd": [
       "cargo",
       "test",
@@ -1368,8 +1368,8 @@
   {
     "name": "a timeout drops the host window",
     "file": "crates/core/src/engine.rs",
-    "old": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.bench.push(probe);\n",
-    "new": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.timing.drop(self.active.saturating_add(1), &self.perf);\n        self.bench.push(probe);\n",
+    "old": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.bench.push((probe, false));\n",
+    "new": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.timing.drop(self.active.saturating_add(1), &self.perf);\n        self.bench.push((probe, false));\n",
     "cmd": [
       "cargo",
       "test",
@@ -1501,8 +1501,8 @@
   {
     "name": "the bench is never given up",
     "file": "crates/core/src/engine.rs",
-    "old": "        let may_increase =\n",
-    "new": "        let may_increase = true ||\n",
+    "old": "        let may_increase = !capped && (self.active > 0 || self.has_work());\n",
+    "new": "        let may_increase = true || !capped;\n",
     "cmd": [
       "cargo",
       "test",
@@ -1539,7 +1539,7 @@
   {
     "name": "an answered try never raises the limit",
     "file": "crates/core/src/engine.rs",
-    "old": "        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);\n",
+    "old": "            self.max_successful_tryno = probe.tryno;\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -1746,6 +1746,389 @@
     ],
     "expect": [
       "options::timing_group_tests::open_defeats_the_rst_rate_limit"
+    ]
+  },
+  {
+    "name": "no rate-limit wait before a new try number",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if p.tryno > self.max_tryno_sent && self.total > 1 {\n",
+    "new": "            if p.tryno > u32::MAX && self.total > 1 {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_new_try_number_waits_a_second"
+    ]
+  },
+  {
+    "name": "a one-port host waits for rate limits",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if p.tryno > self.max_tryno_sent && self.total > 1 {\n",
+    "new": "            if p.tryno > self.max_tryno_sent && self.total > 0 {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_new_try_number_waits_a_second"
+    ]
+  },
+  {
+    "name": "the send delay does not hold a host",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if self.delay_ms > 0\n                && self\n",
+    "new": "            if self.delay_ms < 0\n                && self\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_send_delay_spaces_a_hosts_probes"
+    ]
+  },
+  {
+    "name": "UDP send delay starts at 5 ms",
+    "file": "crates/core/src/engine.rs",
+    "old": "                if self.udp {\n                    50\n",
+    "new": "                if self.udp {\n                    5\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::udp_send_delay_starts_at_fifty"
+    ]
+  },
+  {
+    "name": "--max-scan-delay does not cap a raised delay",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.delay_ms = self.delay_ms.min(self.max_delay_ms);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::drops_raise_the_send_delay"
+    ]
+  },
+  {
+    "name": "-T4 drop threshold is 30%",
+    "file": "crates/core/src/engine.rs",
+    "old": "let threshold = if self.level >= 4 { 0.40 } else { 0.30 };",
+    "new": "let threshold = if self.level >= 4 { 0.30 } else { 0.30 };",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::drops_raise_the_send_delay"
+    ]
+  },
+  {
+    "name": "a drop sent before the last raise still counts",
+    "file": "crates/core/src/engine.rs",
+    "old": "if is_drop && self.last_boost_us.is_none_or(|b| sent_us > b) {",
+    "new": "if is_drop {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::drops_raise_the_send_delay"
+    ]
+  },
+  {
+    "name": "answers are not counted for the send delay",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.count_for_delay(probe.tryno > 0, sent_us, now_us);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::drops_raise_the_send_delay"
+    ]
+  },
+  {
+    "name": "-T3 high-try raise waits for try 5",
+    "file": "crates/core/src/engine.rs",
+    "old": "if self.max_successful_tryno > if self.level >= 4 { 4 } else { 3 } {",
+    "new": "if self.max_successful_tryno > if self.level >= 4 { 4 } else { 4 } {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_high_answered_try_raises_the_send_delay"
+    ]
+  },
+  {
+    "name": "the driver wakes for hosts free to send",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        .filter(|w| *w > 0)\n        .min()\n",
+    "new": "        .min()\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--all-features",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::pacing"
+    ],
+    "expect": [
+      "scan::tests::pacing_waits_for_the_soonest_host"
+    ]
+  },
+  {
+    "name": "the first probe skips the send delay",
+    "file": "crates/core/src/engine.rs",
+    "old": "            last_sent_us: Some(0),\n",
+    "new": "            last_sent_us: None,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_send_delay_spaces_a_hosts_probes"
+    ]
+  },
+  {
+    "name": "the end of a rate-limit wait obeys the window",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if let Some(p) = self.retransmit.pop_front() {\n                return Some(self.launch(p, now_us));\n            }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::the_end_of_a_wait_passes_the_window"
+    ]
+  },
+  {
+    "name": "UDP takes the TCP delay ceiling",
+    "file": "crates/core/src/engine.rs",
+    "old": "            Protocol::Udp => self.params.max_udp_scan_delay_ms,\n",
+    "new": "            Protocol::Udp => self.params.max_tcp_scan_delay_ms,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::udp_send_delay_starts_at_fifty"
+    ]
+  },
+  {
+    "name": "benched probes go back by the rate-limited queue",
+    "file": "crates/core/src/engine.rs",
+    "old": "                if held {\n                    self.retry_stack.push(Probe {\n",
+    "new": "                if held {\n                    self.retransmit.push_back(Probe {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_benched_probe_skips_the_wait"
+    ]
+  },
+  {
+    "name": "a forced send waits out the rate-limit wait",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if now_us < until && !forced {\n",
+    "new": "            if now_us < until {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_forced_send_passes_every_gate"
+    ]
+  },
+  {
+    "name": "--min-rate does not pass a host's pacing",
+    "file": "crates/sys/src/scan.rs",
+    "old": "                ctx.sched.next_probe_forced(now)\n",
+    "new": "                ctx.sched.next_probe(now)\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--all-features",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::min_rate"
+    ],
+    "expect": [
+      "scan::tests::min_rate_passes_the_send_delay"
+    ]
+  },
+  {
+    "name": "the connect driver does not wake for --min-rate",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            pacing_wait(ctxs, now),\n            min_rate_wait,\n",
+    "new": "            pacing_wait(ctxs, now),\n            None::<i64>,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--all-features",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::min_rate"
+    ],
+    "expect": [
+      "scan::tests::min_rate_passes_the_send_delay"
+    ]
+  },
+  {
+    "name": "a forced send that marks the wait sends nothing",
+    "file": "crates/core/src/engine.rs",
+    "old": "                if !forced {\n                    return None;\n                }\n",
+    "new": "                if true {\n                    return None;\n                }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_forced_send_passes_every_gate"
+    ]
+  },
+  {
+    "name": "a forced send with only the retransmission waits",
+    "file": "crates/core/src/engine.rs",
+    "old": "                    self.rld_until_us = None;\n                    self.retransmit.pop_front()?\n",
+    "new": "                    return None;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_forced_send_passes_every_gate"
+    ]
+  },
+  {
+    "name": "a forced send that marks the wait skips the bench",
+    "file": "crates/core/src/engine.rs",
+    "old": "                if let Some(p) = self.retry_stack.pop() {\n                    p\n",
+    "new": "                if let Some(p) = None::<Probe> {\n                    p\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_forced_send_passes_every_gate"
     ]
   }
 ]

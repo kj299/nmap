@@ -1345,5 +1345,24 @@
     "expect": [
       "engine::tests::untimed_reply_resolves_without_touching_cwnd"
     ]
+  },
+  {
+    "name": "an untimed host reply grows the window",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.ack(&self.perf, 1.0);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
   }
 ]

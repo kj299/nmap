@@ -433,6 +433,22 @@ narrower *rendering* of the same result.
       Windows otherwise ignores ICMP errors on connect; the port does not, so
       `connect-scan-filtered-reasons` holds on Linux and the BSDs only. Not
       run (no Windows host). Open.
+- [ ] `scan-engine-drop-accounting` (`core::engine::HostScheduler`,
+      `GroupScheduler`, `sys::scan::run_group`; ports
+      `ultrascan_adjust_timing`, `scan_engine.cc:1618-1640`, and
+      `HostScanStats::allowedTryno`, `:675-690`, `:2157-2170`) — **the port
+      scans' congestion control counts losses where 7.94 does not, and keeps
+      retrying where 7.94 stops.** 7.94 takes a timed-out non-ping probe as
+      no drop (`markProbeTimedout`, `:1672-1681`, reaches the `is_drop` test
+      with no reply) and counts a drop only when a retransmission is
+      answered, once per batch (`last_drop`); the port halves the window on
+      every timeout and never on an answered retry. 7.94 also lets a host
+      retry only one past its highest answered try (`max_successful_tryno`,
+      two tries in all for a silent host), raising the send delay as that
+      climbs; the port retries up to `max_tries` (ten at `-T3`) without it.
+      There is no group timeout estimate or `lastrcvd` either. Older than the
+      connect-reasons fix, found in its reviews; it bears on speed against
+      silent ports (see the UDP timing gap), not on port states. Open.
 - [ ] `connect-scan-other-errors` (`sys::net::ConnectFailure`, `sys::scan`;
       ports `scan_engine_connect.cc:263-318`, `:515`) — **connect errors 7.94
       treats apart are a retried `no-response` here.** 7.94 ends the scan on

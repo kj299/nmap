@@ -386,9 +386,26 @@ narrower *rendering* of the same result.
       counts), the ports as `output_rangelist_given_ports` joins them, and
       the state's whole count choosing "port" or "ports". `-sT` and `-sS`
       over loopback ports, all closed or one open, now match 7.94's
-      `<extrareasons>` and "Not shown" lines. Pinned by
-      `ignored_states_are_broken_down_by_reason` and `port_ranges_join_runs`
-      in `output::tests`.
+      `<extrareasons>` and "Not shown" lines, and so do `-sS` and `-sU` over
+      loopback ports rejected with three reasons in a three-way tie (checked
+      in review with loopback-only firewall rules). Pinned by
+      `ignored_states_are_broken_down_by_reason`, `port_ranges_join_runs` and
+      `a_one_port_reason_in_a_larger_state_says_ports` in `output::tests`.
+- [ ] `connect-scan-filtered-reasons` (`sys::scan`, `sys::net`) — **the connect
+      scan calls every filtered port `no-response`.** 7.94's `-sT` names a
+      port by the error its connect failed with (`handleConnectResult`,
+      `scan_engine_connect.cc:243-319`): `EHOSTUNREACH` is `host-unreach`,
+      `ENETUNREACH` `net-unreach`, `EACCES` `admin-prohibited`, `ENOPROTOOPT`
+      `proto-unreach`, `ENONET` `dest-unreach`, and only `ETIMEDOUT` and
+      `EHOSTDOWN` `no-response`. On Linux an ICMP admin-prohibited reject
+      (codes 10 and 13) arrives as `EHOSTUNREACH`, so as `host-unreach`. The
+      port's `tcp_connect` (`sys::net::verdict`) maps only a refused connect
+      to closed and every other error to `no-response`, so `--reason` and the
+      "Not shown" breakdown
+      differ: 7.94 "56 filtered tcp ports (host-unreach), 30 … (net-unreach),
+      30 … (no-response)", the port "116 filtered tcp ports (no-response)".
+      *Measured in the review of `extrareasons-unported`,* with loopback-only
+      firewall rules. Open.
 - [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
       `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
       `:1948-1951`) — **when too many fingerprints matched, the port still

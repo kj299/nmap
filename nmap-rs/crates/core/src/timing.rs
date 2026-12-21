@@ -171,6 +171,11 @@ pub struct TimingParams {
     /// batch. No template changes these; only the explicit options do.
     pub min_hostgroup: u32,
     pub max_hostgroup: u32,
+    /// `defeat_rst_ratelimit`: a closed answer to a retransmission adjusts
+    /// no timing (`scan_engine.cc:2127-2133`). Set by `--open`
+    /// (`nmap.cc:717-719`), which has no use for telling closed from
+    /// filtered; no template sets it.
+    pub defeat_rst_ratelimit: bool,
 }
 
 impl Default for TimingParams {
@@ -187,10 +192,11 @@ impl Default for TimingParams {
             max_udp_scan_delay_ms: 1000, // MAX_UDP_SCAN_DELAY
             max_sctp_scan_delay_ms: 1000,
             max_retransmissions: 10,
-            host_timeout_ms: 0,     // NmapOps.cc:264 — 0 is "no timeout"
-            min_parallelism: 0,     // NmapOps.cc:250 — 0 is "unset"
-            min_hostgroup: 1,       // NmapOps.cc:256
-            max_hostgroup: 100_000, // NmapOps.cc:257
+            host_timeout_ms: 0,          // NmapOps.cc:264 — 0 is "no timeout"
+            min_parallelism: 0,          // NmapOps.cc:250 — 0 is "unset"
+            min_hostgroup: 1,            // NmapOps.cc:256
+            max_hostgroup: 100_000,      // NmapOps.cc:257
+            defeat_rst_ratelimit: false, // NmapOps.cc:268
         }
     }
 }

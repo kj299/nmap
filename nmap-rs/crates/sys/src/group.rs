@@ -380,12 +380,7 @@ where
                     // A build error, or a kind that produced nothing to send: this
                     // attempt cannot be made, so retire it as a timeout would.
                     Ok(_) | Err(_) => {
-                        let before = ctx.sched.resolved();
                         ctx.sched.on_timeout(probe);
-                        if ctx.sched.resolved() > before {
-                            let (st, rs) = kind.default_final();
-                            ctx.finals.push((probe.port, st, rs));
-                        }
                     }
                 }
                 launched = true;
@@ -393,6 +388,16 @@ where
             }
             if !launched {
                 break;
+            }
+        }
+
+        // The ports given up on since the last pass, by a timeout, a probe
+        // that could not be built, or an answer that ended the bench's wait,
+        // take the scan's no-response default.
+        let (st, rs) = kind.default_final();
+        for ctx in ctxs.iter_mut() {
+            for port in ctx.sched.take_given_up() {
+                ctx.finals.push((port, st, rs));
             }
         }
 
@@ -443,12 +448,27 @@ where
                             if let Some((send_us, _)) =
                                 outstanding.remove(&(idx, reply.port, reply.tryno))
                             {
-                                let rtt = now_us(start).saturating_sub(send_us).max(1);
-                                ctxs[idx].sched.on_reply(
-                                    Probe { port: reply.port, tryno: reply.tryno },
-                                    rtt,
-                                );
-                                group.on_reply();
+                                let now = now_us(start);
+                                let rtt = now.saturating_sub(send_us).max(1);
+                                let probe = Probe { port: reply.port, tryno: reply.tryno };
+                                // 7.94's `adjust_timing` (`scan_engine.cc:2107-2133`):
+                                // a filtered answer to a retry, or a closed one
+                                // under `--open`, leaves the windows and the try
+                                // limit, unless silence means open here
+                                // (`noresp_open_scan`, `:859-884`), as it does
+                                // exactly where no answer is not `filtered` for
+                                // the kinds here. (An SCTP COOKIE-ECHO kind would
+                                // break that: its default is open|filtered, but
+                                // 7.94 does not count it, `:880-882`.)
+                                let noresp_open = kind.default_final().0 != PortState::Filtered;
+                                let sched = &mut ctxs[idx].sched;
+                                if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {
+                                    sched.on_reply(probe, rtt, send_us, now);
+                                    group.on_reply(reply.tryno, send_us, now);
+                                } else {
+                                    sched.on_reply_untimed(probe, rtt);
+                                    group.on_reply_untimed();
+                                }
                                 ctxs[idx].finals.push((reply.port, reply.state, reply.reason));
                             }
                         }
@@ -465,13 +485,8 @@ where
                 for key in expired {
                     outstanding.remove(&key);
                     let (idx, port, tryno) = key;
-                    let before = ctxs[idx].sched.resolved();
                     ctxs[idx].sched.on_timeout(Probe { port, tryno });
                     group.on_timeout();
-                    if ctxs[idx].sched.resolved() > before {
-                        let (st, rs) = kind.default_final();
-                        ctxs[idx].finals.push((port, st, rs));
-                    }
                 }
             }
         }
@@ -1746,6 +1761,50 @@ mod tests {
         }
     }
 
+    /// A raw-scan port that never answers is sent twice, as 7.94's
+    /// `allowedTryno` allows one retransmission while none has been
+    /// answered (`scan_engine.cc:683`); `-T5`'s two retransmissions are a
+    /// cap, not a quota. Each ends in the scan's no-response default.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_silent_raw_port_is_sent_twice() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sender = MockSender {
+            sent: Arc::clone(&sent),
+        };
+        let params = TimingParams::for_template(TimingTemplate::Insane);
+        assert!(params.max_retransmissions >= 2, "-T5 allows two");
+        let hosts = group_scan(
+            Ipv4Addr::from(US),
+            &[Ipv4Addr::new(127, 0, 0, 2)],
+            &[9, 10, 11],
+            sender,
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &SynKind { seqmask: 1 },
+            TimingTemplate::Insane,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 6, "two SYNs a port");
+        assert_eq!(hosts[0].ports.len(), 3);
+        for p in &hosts[0].ports {
+            assert_eq!(
+                (p.state, p.reason),
+                (PortState::Filtered, Reason::NoResponse)
+            );
+        }
+    }
+
     /// A capture that fails on its first read.
     struct FailingSource;
     impl PacketSource for FailingSource {
@@ -2062,18 +2121,33 @@ mod tests {
     fn icmp_quoting_tcp(
         sender: [u8; 4],
         probed: [u8; 4],
-        (icmp_type, icmp_code): (u8, u8),
+        icmp: (u8, u8),
         dport: u16,
         base: u16,
         seqmask: u32,
         flags: u8,
     ) -> Vec<u8> {
+        icmp_quoting_tcp_try(sender, probed, icmp, dport, base, seqmask, flags, 0)
+    }
+
+    /// [`icmp_quoting_tcp`] for the probe's try `tryno`.
+    #[allow(clippy::too_many_arguments)]
+    fn icmp_quoting_tcp_try(
+        sender: [u8; 4],
+        probed: [u8; 4],
+        (icmp_type, icmp_code): (u8, u8),
+        dport: u16,
+        base: u16,
+        seqmask: u32,
+        flags: u8,
+        tryno: u32,
+    ) -> Vec<u8> {
         let spec = Ipv4Spec::new(US, probed, 64, 0x2);
         let probe = build_tcp_raw(
             &spec,
-            sport_encode(base, 0),
+            sport_encode(base, tryno),
             dport,
-            seq32_encode(seqmask, 0),
+            seq32_encode(seqmask, tryno),
             0,
             0,
             flags,
@@ -2093,6 +2167,90 @@ mod tests {
         ip[2..4].copy_from_slice(&total.to_be_bytes());
         ip.extend_from_slice(&icmp);
         framed(&ip)
+    }
+
+    /// A sender that answers one probe: when the TCP probe from source port
+    /// `sport` to `dport` goes out, `answer` joins the capture.
+    struct AnsweringSender {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        sport: u16,
+        dport: u16,
+        answer: Vec<u8>,
+    }
+    impl RawSender for AnsweringSender {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().push(packet.to_vec());
+            let ihl = usize::from(packet[0] & 0x0f).saturating_mul(4);
+            let tcp = &packet[ihl..];
+            let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+            let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+            if (sport, dport) == (self.sport, self.dport) {
+                self.frames.lock().unwrap().push(self.answer.clone());
+            }
+            Ok(packet.len())
+        }
+    }
+
+    /// An ICMP error answering a SYN scan's retry leaves the try limit, as
+    /// 7.94 skips `adjust_timing` for a filtered answer past try 0 in a
+    /// scan where silence is not open (`scan_engine.cc:2107-2118`): port
+    /// 443, answered only on try 1, does not earn the silent port 9 a third
+    /// try.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn an_icmp_answer_to_a_raw_retry_leaves_the_try_limit() {
+        let base = 40000u16;
+        let seqmask = 0x0BAD_F00D;
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender = AnsweringSender {
+            sent: Arc::clone(&sent),
+            frames: Arc::clone(&frames),
+            sport: sport_encode(base, 1),
+            dport: 443,
+            answer: icmp_quoting_tcp_try(
+                target.octets(),
+                target.octets(),
+                (3, 13),
+                443,
+                base,
+                seqmask,
+                TH_SYN,
+                1,
+            ),
+        };
+        let hosts = group_scan(
+            Ipv4Addr::from(US),
+            &[target],
+            &[443, 9],
+            sender,
+            MockSource { frames },
+            &SynKind { seqmask },
+            TimingTemplate::Insane,
+            TimingParams::for_template(TimingTemplate::Insane),
+            0,
+            base,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let p = port_of(&hosts, 0, 443);
+        assert_eq!(
+            (p.state, p.reason),
+            (PortState::Filtered, Reason::AdminProhibited)
+        );
+        let p = port_of(&hosts, 0, 9);
+        assert_eq!(
+            (p.state, p.reason),
+            (PortState::Filtered, Reason::NoResponse)
+        );
+        assert_eq!(sent.lock().unwrap().len(), 4, "two SYNs a port");
     }
 
     #[cfg_attr(

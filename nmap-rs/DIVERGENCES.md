@@ -433,22 +433,69 @@ narrower *rendering* of the same result.
       Windows otherwise ignores ICMP errors on connect; the port does not, so
       `connect-scan-filtered-reasons` holds on Linux and the BSDs only. Not
       run (no Windows host). Open.
-- [ ] `scan-engine-drop-accounting` (`core::engine::HostScheduler`,
-      `GroupScheduler`, `sys::scan::run_group`; ports
-      `ultrascan_adjust_timing`, `scan_engine.cc:1618-1640`, and
-      `HostScanStats::allowedTryno`, `:675-690`, `:2157-2170`) — **the port
-      scans' congestion control counts losses where 7.94 does not, and keeps
-      retrying where 7.94 stops.** 7.94 takes a timed-out non-ping probe as
-      no drop (`markProbeTimedout`, `:1672-1681`, reaches the `is_drop` test
-      with no reply) and counts a drop only when a retransmission is
-      answered, once per batch (`last_drop`); the port halves the window on
-      every timeout and never on an answered retry. 7.94 also lets a host
-      retry only one past its highest answered try (`max_successful_tryno`,
-      two tries in all for a silent host), raising the send delay as that
-      climbs; the port retries up to `max_tries` (ten at `-T3`) without it.
-      There is no group timeout estimate or `lastrcvd` either. Older than the
-      connect-reasons fix, found in its reviews; it bears on speed against
-      silent ports (see the UDP timing gap), not on port states. Open.
+- [x] `scan-engine-drop-accounting` (`core::engine::HostScheduler`,
+      `GroupScheduler`, `sys::scan::run_group`, `sys::group`; ports
+      `ultrascan_adjust_timing`, `scan_engine.cc:1607-1640`,
+      `HostScanStats::allowedTryno`, `:675-690`, and the bench in
+      `processData`, `:2607-2680`) — **the port scans counted losses where
+      7.94 does not, and kept retrying where 7.94 stops.** *Fixed:* a
+      timed-out probe now only counts toward the window's growth scale, as
+      in 7.94 (`markProbeTimedout`, `:1672-1681`, reaches the `is_drop` test
+      with no reply); a drop is an answered retransmission, once per batch
+      (`last_drop`, host and group, `:1627-1631`). A port may be tried one
+      past the highest answered try (so twice for a silent host), at most
+      `--max-retries` + 1 times (`max_successful_tryno`, `:2157-2160`). Only
+      an answer that adjusts timing raises the limit or drops a window: not
+      a filtered answer to a retry where silence is not open, nor a closed
+      one under `--open` (`defeat_rst_ratelimit`, `:2107-2133`), in either
+      driver (`HostScheduler::adjusts_timing`). A
+      timed-out try at that limit waits on a bench, sent again if the limit
+      rises (`retransmitBench`) and given up once nothing in flight or left
+      to send could raise it (`dismissBench`). The bench takes a probe at
+      once, where 7.94 waits out `probeExpireTime` first; with late replies
+      already unmatched (`synscan-late-reply-no-grace-window`) nothing turns
+      on the wait. *Measured* on loopback, 40 ports silenced by an
+      `-o lo -d 127.0.0.2` DROP rule (removed after): `-sU` sent 80 probes
+      in 8.1 s, as 7.94 sent 80 in 7.3 s, where the old build sent 440 in
+      432 s; `-sT` sent 80 SYNs in 8.0 s, as 7.94 sent 80 in 9.0 s, where
+      the old build sent 455 in 432 s. Same output each time. Tests:
+      `engine::tests::a_silent_port_gets_two_tries`,
+      `an_answered_retry_raises_the_limit_and_frees_the_bench`,
+      `the_limit_never_passes_max_retries`, `a_timeout_leaves_the_window`,
+      `an_answered_retry_drops_once_per_batch`,
+      `group_drop_is_gentle_not_a_reset`, `which_answers_adjust_timing`,
+      `an_untimed_answer_leaves_the_try_limit`;
+      `scan::tests::a_silent_port_is_tried_twice`,
+      `under_open_a_refused_retry_leaves_the_try_limit`;
+      `group::tests::a_silent_raw_port_is_sent_twice`,
+      `an_icmp_answer_to_a_raw_retry_leaves_the_try_limit`;
+      `options::timing_group_tests::open_defeats_the_rst_rate_limit`.
+- [ ] `scan-engine-send-delay-and-pings` (`core::engine`, `sys::scan`,
+      `sys::group`; ports `HostScanStats::boostScanDelay`,
+      `scan_engine.cc:1904-1915`, the send-delay update in
+      `ultrascan_adjust_timing`, `:1642-1667`, rate-limit detection,
+      `:2462-2475`, and timing pings, `:2285-2350`) — **the rest of 7.94's
+      loss response is not ported.** 7.94 raises a host's send delay when
+      answers come only to high tries (`max_successful_tryno` past 3, or 4
+      at `-T4` and up) or drops outrun good answers, waits a second
+      (`RLD_TIME_MS`) before first sending a new try number to detect rate
+      limiting, and probes a host that has answered with timing pings whose
+      loss drops the window; it also keeps a group timeout estimate and
+      `lastrcvd`. The port has only the fixed `--scan-delay`, sends a retry
+      as soon as the window allows, and has no timing pings. Against a
+      rate-limiting or lossy target it may send faster than 7.94; against
+      silent or answering loopback ports it matched 7.94's probe counts
+      (`scan-engine-drop-accounting`). Found while fixing that entry. Open.
+- [ ] `open-rst-ratelimit-note` (`core::output`; ports `output.cc:822-824`)
+      — **`--open` on a TCP scan with filtered ports does not print 7.94's
+      "Some closed ports may be reported as filtered due to
+      --defeat-rst-ratelimit".** 7.94 prints it in normal output whenever
+      `defeat_rst_ratelimit` is set, the scan is TCP and a port is
+      filtered; `--open` sets that flag (`nmap.cc:717-719`), which the port
+      now carries to the engine (`TimingParams::defeat_rst_ratelimit`) but
+      not to output. Older than `scan-engine-drop-accounting`, found in
+      its review. Not run (a filtered loopback port needs a firewall rule).
+      Open.
 - [ ] `connect-scan-other-errors` (`sys::net::ConnectFailure`, `sys::scan`;
       ports `scan_engine_connect.cc:263-318`, `:515`) — **connect errors 7.94
       treats apart are a retried `no-response` here.** 7.94 ends the scan on

@@ -331,8 +331,8 @@
   {
     "name": "the connect engine starts every clock with the group",
     "file": "crates/sys/src/scan.rs",
-    "old": "    let start = Instant::now();\n    let mut set: JoinSet<(usize, Probe, ConnectResult)> = JoinSet::new();",
-    "new": "    let start = Instant::now();\n    for c in ctxs.iter_mut() {\n        c.host.clock.start(hostclock::now());\n    }\n    let mut set: JoinSet<(usize, Probe, ConnectResult)> = JoinSet::new();",
+    "old": "    let start = Instant::now();\n    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();",
+    "new": "    let start = Instant::now();\n    for c in ctxs.iter_mut() {\n        c.host.clock.start(hostclock::now());\n    }\n    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();",
     "cmd": [
       "cargo",
       "test",
@@ -1216,8 +1216,8 @@
   {
     "name": "an ICMP-rejected connect is retried like a timeout",
     "file": "crates/sys/src/scan.rs",
-    "old": "            PortState::Filtered if res.reason != Reason::NoResponse => {",
-    "new": "            PortState::Filtered if false => {",
+    "old": "            || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);\n",
+    "new": "            || false;\n",
     "cmd": [
       "cargo",
       "test",
@@ -1273,8 +1273,8 @@
   {
     "name": "an ICMP answer to a retry adjusts the windows",
     "file": "crates/sys/src/scan.rs",
-    "old": "                if probe.tryno > 0 {\n                    ctx.sched.on_reply_untimed",
-    "new": "                if false {\n                    ctx.sched.on_reply_untimed",
+    "old": "                ctx.sched.on_reply_untimed(probe, rtt_micros(&res));\n                group.on_reply_untimed();\n",
+    "new": "                let now = now_us(start);\n                ctx.sched.on_reply(probe, rtt_micros(&res), sent_us, now);\n                group.on_reply(probe.tryno, sent_us, now);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1363,6 +1363,389 @@
     ],
     "expect": [
       "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
+  },
+  {
+    "name": "a timeout drops the host window",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.bench.push(probe);\n",
+    "new": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.timing.drop(self.active.saturating_add(1), &self.perf);\n        self.bench.push(probe);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_timeout_leaves_the_window"
+    ]
+  },
+  {
+    "name": "the try limit ignores answers",
+    "file": "crates/core/src/engine.rs",
+    "old": "        let maxval = self.max_successful_tryno.saturating_add(1).max(1);\n",
+    "new": "        let maxval = cap;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_silent_port_gets_two_tries"
+    ]
+  },
+  {
+    "name": "every answered retry drops the host window",
+    "file": "crates/core/src/engine.rs",
+    "old": "if probe.tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {",
+    "new": "if probe.tryno > 0 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_answered_retry_drops_once_per_batch"
+    ]
+  },
+  {
+    "name": "an answered retry is no host drop",
+    "file": "crates/core/src/engine.rs",
+    "old": "if probe.tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {",
+    "new": "if false && self.last_drop_us.is_none_or(|d| sent_us > d) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_answered_retry_drops_once_per_batch"
+    ]
+  },
+  {
+    "name": "an answered retry is no group drop",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {\n            self.timing.drop_group",
+    "new": "        if false && self.last_drop_us.is_none_or(|d| sent_us > d) {\n            self.timing.drop_group",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::group_drop_is_gentle_not_a_reset"
+    ]
+  },
+  {
+    "name": "every answered retry drops the group window",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {\n            self.timing.drop_group",
+    "new": "        if tryno > 0 {\n            self.timing.drop_group",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::group_drop_is_gentle_not_a_reset"
+    ]
+  },
+  {
+    "name": "a timeout drops the group window",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_timeout(&mut self) {\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_timeout(&mut self) {\n        self.timing.drop_group(self.active, &self.perf);\n        self.active = self.active.saturating_sub(1);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::group_drop_is_gentle_not_a_reset"
+    ]
+  },
+  {
+    "name": "the bench is never given up",
+    "file": "crates/core/src/engine.rs",
+    "old": "        let may_increase =\n",
+    "new": "        let may_increase = true ||\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_silent_port_gets_two_tries"
+    ]
+  },
+  {
+    "name": "the bench is never retried",
+    "file": "crates/core/src/engine.rs",
+    "old": "            if p.tryno < maxval {\n",
+    "new": "            if false {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_answered_retry_raises_the_limit_and_frees_the_bench"
+    ]
+  },
+  {
+    "name": "an answered try never raises the limit",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_answered_retry_raises_the_limit_and_frees_the_bench"
+    ]
+  },
+  {
+    "name": "the limit has no cap",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if maxval > cap {\n",
+    "new": "        if false {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_limit_never_passes_max_retries"
+    ]
+  },
+  {
+    "name": "connect scan drops given-up ports",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        for port in ctx.sched.take_given_up() {\n",
+    "new": "        for port in Vec::<u16>::new() {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_silent_port_is_tried_twice"
+    ]
+  },
+  {
+    "name": "the raw engine drops given-up ports",
+    "file": "crates/sys/src/group.rs",
+    "old": "            for port in ctx.sched.take_given_up() {\n                ctx.finals.push((port, st, rs));\n",
+    "new": "            for port in ctx.sched.take_given_up().into_iter().take(0) {\n                ctx.finals.push((port, st, rs));\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_silent_raw_port_is_sent_twice",
+      "group::tests::a_host_within_its_budget_is_kept_whole",
+      "group::tests::flag_scan_demuxes_two_hosts"
+    ]
+  },
+  {
+    "name": "a filtered retry answer adjusts timing",
+    "file": "crates/core/src/engine.rs",
+    "old": "            PortState::Filtered => false,\n",
+    "new": "            PortState::Filtered => true,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::which_answers_adjust_timing"
+    ]
+  },
+  {
+    "name": "--open is ignored by the timing rule",
+    "file": "crates/core/src/engine.rs",
+    "old": "            PortState::Closed => !self.params.defeat_rst_ratelimit,\n",
+    "new": "            PortState::Closed => true,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::which_answers_adjust_timing"
+    ]
+  },
+  {
+    "name": "silence-means-open scans skip the timing rule too",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if tryno == 0 || noresp_open_scan {\n",
+    "new": "        if tryno == 0 {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::which_answers_adjust_timing"
+    ]
+  },
+  {
+    "name": "an untimed answer raises the try limit",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.active = self.active.saturating_sub(1);\n        self.to.adjust(rtt_us, &self.params);\n",
+    "new": "        self.active = self.active.saturating_sub(1);\n        self.max_successful_tryno = self.max_successful_tryno.max(_probe.tryno);\n        self.to.adjust(rtt_us, &self.params);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_untimed_answer_leaves_the_try_limit"
+    ]
+  },
+  {
+    "name": "the raw engine times every answer",
+    "file": "crates/sys/src/group.rs",
+    "old": "                                if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
+    "new": "                                if true || sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::an_icmp_answer_to_a_raw_retry_leaves_the_try_limit"
+    ]
+  },
+  {
+    "name": "the connect scan times every answer",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {\n",
+    "new": "            if true || ctx.sched.adjusts_timing(probe.tryno, res.state, false) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::under_open_a_refused_retry_leaves_the_try_limit",
+      "scan::tests::an_icmp_answer_to_a_retry_adjusts_no_window"
+    ]
+  },
+  {
+    "name": "--open does not reach the engine",
+    "file": "crates/core/src/options.rs",
+    "old": "        p.defeat_rst_ratelimit = self.open_only;\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::timing_group_tests::open_defeats_the_rst_rate_limit"
     ]
   }
 ]

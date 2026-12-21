@@ -190,7 +190,7 @@ async fn run_group<C, F>(
     F: Future<Output = ConnectResult> + Send + 'static,
 {
     let start = Instant::now();
-    let mut set: JoinSet<(usize, Probe, ConnectResult)> = JoinSet::new();
+    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();
     let mut in_flight: InFlight = HashMap::new();
 
     loop {
@@ -266,7 +266,7 @@ async fn run_group<C, F>(
             }
             None => set.join_next_with_id().await,
         };
-        let Some(Ok((id, (idx, probe, res)))) = joined else {
+        let Some(Ok((id, (idx, probe, sent_us, res)))) = joined else {
             // A cancelled probe: its slot was freed when its host timed out.
             continue;
         };
@@ -276,38 +276,38 @@ async fn run_group<C, F>(
             continue;
         }
         let ctx = &mut ctxs[idx];
-        match res.state {
-            PortState::Open | PortState::Closed => {
-                ctx.sched.on_reply(probe, rtt_micros(&res));
-                group.on_reply();
-                ctx.finals.push((probe.port, res.state, res.reason));
+        // An answer, open, closed, or an ICMP-reported failure: the port takes
+        // its state and is not probed again, as 7.94 updates it at once and
+        // marks only `no-response` timed out (`scan_engine_connect.cc:321-322`).
+        // An ICMP failure does not make the host up: 7.94 sets `HOST_DOWN`.
+        // Whether it adjusts timing is `adjust_timing`'s rule: not for a
+        // filtered answer to a retry, nor a closed one under `--open`
+        // (`scan_engine.cc:2107-2133`); the connect scan is no
+        // `noresp_open_scan`.
+        let answered = matches!(res.state, PortState::Open | PortState::Closed)
+            || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);
+        if answered {
+            if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {
+                let now = now_us(start);
+                ctx.sched.on_reply(probe, rtt_micros(&res), sent_us, now);
+                group.on_reply(probe.tryno, sent_us, now);
+            } else {
+                ctx.sched.on_reply_untimed(probe, rtt_micros(&res));
+                group.on_reply_untimed();
+            }
+            ctx.finals.push((probe.port, res.state, res.reason));
+            if res.state != PortState::Filtered {
                 ctx.host.state = HostState::Up;
             }
-            // An ICMP-reported failure is an answer: the port is filtered for
-            // that reason and not probed again, as 7.94 updates it at once and
-            // marks only `no-response` timed out (`scan_engine_connect.cc:321-322`).
-            // It does not make the host up: 7.94 sets `HOST_DOWN` for these.
-            // Answering a retransmission, it adjusts no congestion window, as
-            // ICMP errors are often rate limited (`scan_engine.cc:2107-2118`).
-            PortState::Filtered if res.reason != Reason::NoResponse => {
-                if probe.tryno > 0 {
-                    ctx.sched.on_reply_untimed(probe, rtt_micros(&res));
-                    group.on_reply_untimed();
-                } else {
-                    ctx.sched.on_reply(probe, rtt_micros(&res));
-                    group.on_reply();
-                }
-                ctx.finals.push((probe.port, res.state, res.reason));
-            }
-            _ => {
-                let before = ctx.sched.resolved();
-                ctx.sched.on_timeout(probe);
-                group.on_timeout();
-                if ctx.sched.resolved() > before {
-                    ctx.finals
-                        .push((probe.port, PortState::Filtered, res.reason));
-                }
-            }
+        } else {
+            ctx.sched.on_timeout(probe);
+            group.on_timeout();
+        }
+        // Any port given up on, this one or one waiting on the bench, is
+        // filtered for want of an answer.
+        for port in ctx.sched.take_given_up() {
+            ctx.finals
+                .push((port, PortState::Filtered, Reason::NoResponse));
         }
         // A host whose last port resolved stops its clock (`scan_engine.cc:1202`).
         if ctx.sched.is_done() {
@@ -359,7 +359,7 @@ fn launch_ready<C, F>(
     group: &mut GroupScheduler,
     rate: &mut RateLimiter,
     start: Instant,
-    set: &mut JoinSet<(usize, Probe, ConnectResult)>,
+    set: &mut JoinSet<(usize, Probe, i64, ConnectResult)>,
     in_flight: &mut InFlight,
     scan_delay_us: i64,
     connect: C,
@@ -407,7 +407,9 @@ fn launch_ready<C, F>(
                 ctx.next_send_us = now.saturating_add(scan_delay_us);
                 let timeout = micros_to_duration(ctx.sched.probe_timeout_us());
                 let addr = SocketAddr::new(ctx.host.address, probe.port);
-                let handle = set.spawn(async move { (idx, probe, connect(addr, timeout).await) });
+                let sent_us = now_us(start);
+                let handle =
+                    set.spawn(async move { (idx, probe, sent_us, connect(addr, timeout).await) });
                 in_flight.insert(handle.id(), (idx, handle));
                 launched = true;
                 break;
@@ -913,6 +915,99 @@ mod tests {
             "one probe a port"
         );
         assert_eq!(h.state, HostState::Down);
+    }
+
+    /// Probes made by `unanswered`, the connect below.
+    static SILENT_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A connect nothing ever answers.
+    async fn unanswered(_: SocketAddr, _: Duration) -> ConnectResult {
+        SILENT_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ConnectResult {
+            state: PortState::Filtered,
+            reason: Reason::NoResponse,
+            rtt: None,
+        }
+    }
+
+    /// A port that never answers is tried twice, as 7.94's `allowedTryno`
+    /// allows one retransmission while none has been answered
+    /// (`scan_engine.cc:683`), not `--max-retries` + 1 times; each ends
+    /// filtered for want of an answer.
+    #[tokio::test]
+    async fn a_silent_port_is_tried_twice() {
+        let c = cfg(vec![80, 81, 82]);
+        let results =
+            connect_scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, unanswered).await;
+        let h = &results.hosts[0];
+        assert_eq!(h.ports.len(), 3, "{h:?}");
+        for p in &h.ports {
+            assert_eq!(
+                (p.state, p.reason),
+                (PortState::Filtered, Reason::NoResponse)
+            );
+        }
+        assert_eq!(
+            SILENT_PROBES.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "two probes a port"
+        );
+    }
+
+    /// Probes made by `closed_on_retry`, per port: index 0 for port 80,
+    /// 1 for port 81.
+    static CLOSED_RETRY_PROBES: [std::sync::atomic::AtomicUsize; 2] = [
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+    ];
+
+    /// Port 80 is silent on its first try and refused on its second; port
+    /// 81 is never answered.
+    async fn closed_on_retry(addr: SocketAddr, _: Duration) -> ConnectResult {
+        let i = usize::from(addr.port() == 81);
+        let n = CLOSED_RETRY_PROBES[i].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if addr.port() == 80 && n > 0 {
+            ConnectResult {
+                state: PortState::Closed,
+                reason: Reason::ConnRefused,
+                rtt: Some(Duration::from_millis(1)),
+            }
+        } else {
+            ConnectResult {
+                state: PortState::Filtered,
+                reason: Reason::NoResponse,
+                rtt: None,
+            }
+        }
+    }
+
+    /// Under `--open` (`defeat_rst_ratelimit`), a refusal answering a retry
+    /// leaves the try limit, as 7.94 skips `adjust_timing` for a closed
+    /// answer past try 0 (`scan_engine.cc:2127-2133`): the silent port gets
+    /// two tries, not three.
+    #[tokio::test]
+    async fn under_open_a_refused_retry_leaves_the_try_limit() {
+        let mut c = cfg(vec![80, 81]);
+        c.params.defeat_rst_ratelimit = true;
+        let results = connect_scan_with(
+            &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
+            &c,
+            closed_on_retry,
+        )
+        .await;
+        let h = &results.hosts[0];
+        let p80 = h.ports.iter().find(|p| p.number == 80).unwrap();
+        assert_eq!(p80.state, PortState::Closed);
+        let p81 = h.ports.iter().find(|p| p.number == 81).unwrap();
+        assert_eq!(
+            (p81.state, p81.reason),
+            (PortState::Filtered, Reason::NoResponse)
+        );
+        assert_eq!(
+            CLOSED_RETRY_PROBES[1].load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "two tries for the silent port"
+        );
     }
 
     /// Probes made by `rejected_on_retry`, the connect below.

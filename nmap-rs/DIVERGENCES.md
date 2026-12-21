@@ -407,8 +407,10 @@ narrower *rendering* of the same result.
       has no kind), and its scan loop takes an ICMP-reported failure as a
       filtered answer with that reason, one probe and no retry, the host not
       made up by it; answering a retransmission it adjusts no congestion
-      window, as 7.94 refuses for a filtered answer past the first try, ICMP
-      errors being often rate limited (`scan_engine.cc:2107-2118`). `EPERM`,
+      window and counts nothing toward the window's growth scale, as 7.94
+      skips `ultrascan_adjust_timing` for a filtered answer past the first
+      try, ICMP errors being often rate limited (`scan_engine.cc:2107-2118`,
+      `:1612-1616`); only the timeout estimate takes its RTT. `EPERM`,
       which `std` folds into `EACCES`'s kind, stays unnamed, as in 7.94. On
       Linux and the BSDs only: on Windows the fix cannot show, as a connect
       there ignores ICMP errors unless told otherwise

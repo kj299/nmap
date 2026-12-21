@@ -147,11 +147,13 @@ impl HostScheduler {
     /// timeout estimate (`ultrascan_adjust_timeouts`) but leaves the
     /// congestion window alone: an ICMP error answering a retransmission,
     /// which 7.94 does not let adjust timing, as such errors are often rate
-    /// limited (RFC 1812; `scan_engine.cc:2107-2118`).
+    /// limited (RFC 1812; `scan_engine.cc:2107-2118`). Nor does it count
+    /// toward the window's growth scale: 7.94 raises `num_replies_expected`
+    /// only in the `ultrascan_adjust_timing` it skips here
+    /// (`scan_engine.cc:1612-1616`).
     pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {
         debug_assert!(self.active > 0, "reply with no probe in flight");
         self.active = self.active.saturating_sub(1);
-        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.to.adjust(rtt_us, &self.params);
         self.resolved = self.resolved.saturating_add(1);
     }
@@ -260,7 +262,6 @@ impl GroupScheduler {
     /// error answering a retransmission (`HostScheduler::on_reply_untimed`).
     pub fn on_reply_untimed(&mut self) {
         self.active = self.active.saturating_sub(1);
-        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
     }
 
     /// A probe in the group timed out: free the slot and drop the group window —
@@ -440,7 +441,12 @@ mod tests {
         s.timing_expected_seed();
         let p = s.next_probe().unwrap();
         let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us());
+        let expected = s.timing.num_replies_expected;
         s.on_reply_untimed(p, 5_000);
+        assert_eq!(
+            s.timing.num_replies_expected, expected,
+            "no growth-scale count, as ultrascan_adjust_timing is skipped"
+        );
         assert_eq!(s.in_flight(), 0);
         assert_eq!(s.resolved(), 1);
         assert!((s.cwnd() - cwnd).abs() < f64::EPSILON, "cwnd unchanged");
@@ -448,9 +454,10 @@ mod tests {
 
         let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         g.on_send();
-        let gcwnd = g.cwnd();
+        let (gcwnd, gexpected) = (g.cwnd(), g.timing.num_replies_expected);
         g.on_reply_untimed();
         assert_eq!(g.in_flight(), 0);
+        assert_eq!(g.timing.num_replies_expected, gexpected);
         assert!(
             (g.cwnd() - gcwnd).abs() < f64::EPSILON,
             "group cwnd unchanged"

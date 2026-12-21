@@ -1116,5 +1116,82 @@
     "expect": [
       "osscan::tests::debugging_names_more_than_eight_perfect_matches"
     ]
+  },
+  {
+    "name": "a tie keeps the earlier reason first",
+    "file": "crates/core/src/output.rs",
+    "old": "    entries.reverse();\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::ignored_states_are_broken_down_by_reason"
+    ]
+  },
+  {
+    "name": "reasons are not sorted by count",
+    "file": "crates/core/src/output.rs",
+    "old": "    entries.sort_by_key(|(_, _, list)| std::cmp::Reverse(list.len()));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::ignored_states_are_broken_down_by_reason"
+    ]
+  },
+  {
+    "name": "each part counts the state, not its reason",
+    "file": "crates/core/src/output.rs",
+    "old": "                            ports.len(),\n                            st.as_str(),",
+    "new": "                            n,\n                            st.as_str(),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::ignored_states_are_broken_down_by_reason"
+    ]
+  },
+  {
+    "name": "ranges are not joined",
+    "file": "crates/core/src/output.rs",
+    "old": "            Some((first, last)) if last.checked_add(1) == Some(p) => Some((first, p)),",
+    "new": "            Some((first, last)) if false => Some((first, p)),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::port_ranges_join_runs",
+      "output::tests::ignored_states_are_broken_down_by_reason"
+    ]
   }
 ]

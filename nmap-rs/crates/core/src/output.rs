@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{Host, PortState, Protocol, ScanResults};
+use crate::model::{Host, PortState, Protocol, Reason, ScanResults};
 use crate::nse::results::ScriptOutput;
 use crate::ports::ServiceTable;
 
@@ -287,17 +287,60 @@ fn ignored_states(host: &Host, meta: &ScanMeta) -> Vec<(PortState, usize)> {
     out
 }
 
-/// The reason token nmap prints for an ignored-state summary. Taken from a real port
-/// of that state so it is correct across scan types (a connect scan's closed ports
-/// carry `conn-refused`, a SYN scan's carry `reset`) rather than a hardcoded guess.
-fn ignored_reason(host: &Host, state: PortState) -> &'static str {
-    host.ports.iter().find(|p| p.state == state).map_or_else(
-        || match state {
-            PortState::Closed => "conn-refused",
-            _ => "no-response",
-        },
-        |p| p.reason.as_str(),
-    )
+/// An ignored state's ports by why they are in it: one entry per (reason,
+/// protocol), each with its ports in order, as `get_state_reason_summary`
+/// builds them (`portreasons.cc:320-382`). Entries are made in port order,
+/// TCP before UDP, then sorted most ports first; on a tie the later entry
+/// comes first, as `reason_sort`'s merge takes the right-hand one when the
+/// counts are equal (`portreasons.cc:296-300`).
+fn reason_summary(host: &Host, state: PortState) -> Vec<(Reason, Protocol, Vec<u16>)> {
+    let mut ports: Vec<&crate::model::Port> =
+        host.ports.iter().filter(|p| p.state == state).collect();
+    ports.sort_by_key(|p| (p.protocol, p.number));
+    let mut entries: Vec<(Reason, Protocol, Vec<u16>)> = Vec::new();
+    for p in ports {
+        match entries
+            .iter_mut()
+            .find(|(r, proto, _)| *r == p.reason && *proto == p.protocol)
+        {
+            Some((_, _, list)) => list.push(p.number),
+            None => entries.push((p.reason, p.protocol, vec![p.number])),
+        }
+    }
+    entries.reverse();
+    entries.sort_by_key(|(_, _, list)| std::cmp::Reverse(list.len()));
+    entries
+}
+
+/// Ports as `output_rangelist_given_ports` writes them: runs of consecutive
+/// numbers as `a-b`, separated by commas (`output.cc`).
+fn port_ranges(ports: &[u16]) -> String {
+    fn push(out: &mut String, (first, last): (u16, u16)) {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if first == last {
+            let _ = write!(out, "{first}");
+        } else {
+            let _ = write!(out, "{first}-{last}");
+        }
+    }
+    let mut out = String::new();
+    let mut run: Option<(u16, u16)> = None;
+    for &p in ports {
+        run = match run {
+            Some((first, last)) if last.checked_add(1) == Some(p) => Some((first, p)),
+            Some(done) => {
+                push(&mut out, done);
+                Some((p, p))
+            }
+            None => Some((p, p)),
+        };
+    }
+    if let Some(done) = run {
+        push(&mut out, done);
+    }
+    out
 }
 
 /// One script result as normal output prints it: `formatScriptOutput`'s
@@ -638,24 +681,25 @@ fn render_host_normal(
                 "All {hidden} scanned ports on {name} are in ignored states."
             );
         }
-        let proto = host
-            .ports
-            .first()
-            .map_or(Protocol::Tcp, |p| p.protocol)
-            .as_str();
+        // One part per (reason, protocol) in each ignored state
+        // (`output.cc:582-602`). "port" for a state of one port, as C counts
+        // the whole state, not the part (`output.cc:576`, `:598`); only
+        // `--open` ignores so few.
         let parts: Vec<String> = ignored
             .iter()
-            .map(|(st, n)| {
-                // "port" for a state of one port, as C counts the whole state
-                // (`output.cc:576`, `:598`); only `--open` ignores so few.
-                format!(
-                    "{} {} {} port{} ({})",
-                    n,
-                    st.as_str(),
-                    proto,
-                    if *n == 1 { "" } else { "s" },
-                    ignored_reason(host, *st)
-                )
+            .flat_map(|(st, n)| {
+                reason_summary(host, *st)
+                    .into_iter()
+                    .map(move |(reason, proto, ports)| {
+                        format!(
+                            "{} {} {} port{} ({})",
+                            ports.len(),
+                            st.as_str(),
+                            proto.as_str(),
+                            if *n == 1 { "" } else { "s" },
+                            reason.as_str()
+                        )
+                    })
             })
             .collect();
         let _ = writeln!(out, "Not shown: {}", parts.join(", "));
@@ -1249,14 +1293,26 @@ pub fn xml_group(
         // returns before writing it (`output.cc:510`).
         if !host.ports.is_empty() {
             let _ = writeln!(out, "<ports>");
-            // <extraports> for each ignored state.
+            // <extraports> for each ignored state, an <extrareasons> in it
+            // for each (reason, protocol) (`output.cc:546-608`).
             for (st, count) in ignored_states(host, meta) {
                 let _ = writeln!(
                     out,
-                    "<extraports state=\"{}\" count=\"{}\"/>",
+                    "<extraports state=\"{}\" count=\"{}\">",
                     st.as_str(),
                     count
                 );
+                for (reason, proto, ports) in reason_summary(host, st) {
+                    let _ = writeln!(
+                        out,
+                        "<extrareasons reason=\"{}\" count=\"{}\" proto=\"{}\" ports=\"{}\"/>",
+                        reason.as_str(),
+                        ports.len(),
+                        proto.as_str(),
+                        port_ranges(&ports)
+                    );
+                }
+                let _ = writeln!(out, "</extraports>");
             }
             for p in shown_ports(host, meta) {
                 let svc = service_name(p.number, p.protocol, p.service.name.as_deref(), services);
@@ -2762,6 +2818,57 @@ mod tests {
         ), "{xml}");
         assert!(!xml.contains("<ports"), "{xml}");
         assert!(!xml.contains("<os>"), "{xml}");
+    }
+
+    /// An ignored state is summarised per (reason, protocol), as
+    /// `get_state_reason_summary` builds it (`portreasons.cc:320-382`): one
+    /// "Not shown" part and one `<extrareasons>` each, most ports first, a tie
+    /// to the entry made later (`reason_sort`), with the state's whole count
+    /// choosing "port" or "ports" and `<extraports>` holding them all.
+    #[test]
+    fn ignored_states_are_broken_down_by_reason() {
+        let h = with_ports(
+            1,
+            Protocol::Tcp,
+            &[
+                (PortState::Filtered, Reason::NoResponse, 30),
+                (PortState::Filtered, Reason::HostUnreach, 30),
+                (PortState::Filtered, Reason::NetUnreach, 2),
+                (PortState::Open, Reason::ConnAccept, 1),
+            ],
+        );
+        let results = ScanResults {
+            hosts: vec![h],
+            ..Default::default()
+        };
+        let normal = normal_group(&results, &meta(), None);
+        assert!(
+            normal.contains(
+                "Not shown: 30 filtered tcp ports (host-unreach), 30 filtered tcp ports \
+                 (no-response), 2 filtered tcp ports (net-unreach)\n"
+            ),
+            "{normal}"
+        );
+        let xml = xml_group(&results, &meta(), None);
+        assert!(
+            xml.contains(
+                "<extraports state=\"filtered\" count=\"62\">\n\
+                 <extrareasons reason=\"host-unreach\" count=\"30\" proto=\"tcp\" ports=\"31-60\"/>\n\
+                 <extrareasons reason=\"no-response\" count=\"30\" proto=\"tcp\" ports=\"1-30\"/>\n\
+                 <extrareasons reason=\"net-unreach\" count=\"2\" proto=\"tcp\" ports=\"61-62\"/>\n\
+                 </extraports>\n"
+            ),
+            "{xml}"
+        );
+    }
+
+    /// `output_rangelist_given_ports`: runs of consecutive ports as `a-b`.
+    #[test]
+    fn port_ranges_join_runs() {
+        assert_eq!(port_ranges(&[1, 2, 3, 5, 7, 8]), "1-3,5,7-8");
+        assert_eq!(port_ranges(&[80]), "80");
+        assert_eq!(port_ranges(&[]), "");
+        assert_eq!(port_ranges(&[65534, 65535]), "65534-65535");
     }
 
     /// A UDP scan's silent ports are `open|filtered`, which the ignore rule

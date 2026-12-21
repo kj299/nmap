@@ -373,13 +373,22 @@ narrower *rendering* of the same result.
       longer perfect. The review that found it saw the UDP probe's test (`U1`)
       come back `R=N`, as if the probe went unanswered. Cause not yet traced.
       *(Measured in the reviews of `os-too-many-matches-listed`.)* Open.
-- [ ] `extrareasons-unported` (`core::output`; ports `output.cc:582-603`,
-      `get_state_reason_summary`) — **an ignored state's reasons are not
-      broken down.** 7.94 writes one "Not shown" part per (reason, protocol)
-      in a state, and an `<extrareasons>` element for each inside
-      `<extraports>`; the port writes one part per state, with its first
-      port's reason, and no `<extrareasons>`. *Measured in review round 8.*
-      Open.
+- [x] `extrareasons-unported` (`core::output::reason_summary`; ports
+      `portreasons.cc:320-382`, `output.cc:546-608`) — **an ignored state's
+      reasons were not broken down.** 7.94 writes one "Not shown" part per
+      (reason, protocol) in a state, and an `<extrareasons reason count proto
+      ports>` element for each inside `<extraports>`; the port wrote one part
+      per state, with its first port's reason, and no `<extrareasons>`.
+      *Measured in review round 8* of the ignored-state output. The port now
+      builds the summary as `get_state_reason_summary` does: entries in port
+      order, TCP before UDP, sorted most ports first, a tie to the entry made
+      later (`reason_sort`'s merge takes the right-hand entry on equal
+      counts), the ports as `output_rangelist_given_ports` joins them, and
+      the state's whole count choosing "port" or "ports". `-sT` and `-sS`
+      over loopback ports, all closed or one open, now match 7.94's
+      `<extrareasons>` and "Not shown" lines. Pinned by
+      `ignored_states_are_broken_down_by_reason` and `port_ranges_join_runs`
+      in `output::tests`.
 - [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
       `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
       `:1948-1951`) — **when too many fingerprints matched, the port still

@@ -296,6 +296,8 @@ impl RunConfig {
         if let Some(v) = self.max_hostgroup {
             p.max_hostgroup = v;
         }
+        // `--open` sets `defeat_rst_ratelimit` (`nmap.cc:717-719`).
+        p.defeat_rst_ratelimit = self.open_only;
         p
     }
 
@@ -876,10 +878,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ if long_flag(s, "allports", &mut keybuf).is_some() => cfg.allports = true,
             // `--open` also sets C's `defeat_rst_ratelimit`, with the comment
             // "If they only want open, don't spend extra time (potentially)
-            // distinguishing closed from filtered" — a pacing choice this
-            // engine has no equivalent knob for, so only the reporting effect
-            // is reproduced. Reporting is the whole observable point of the
-            // flag; the pacing tweak only makes C slightly faster.
+            // distinguishing closed from filtered": a closed answer to a
+            // retransmission then adjusts no timing. `timing_params` carries
+            // it to the scan engine (`TimingParams::defeat_rst_ratelimit`).
             _ if long_flag(s, "open", &mut keybuf).is_some() => cfg.open_only = true,
             _ if long_flag(s, "reason", &mut keybuf).is_some() => cfg.reason = true,
             // ---- port selection (M7.8) ----------------------------------
@@ -1552,6 +1553,14 @@ mod timing_group_tests {
             parse(&["-T0", "-T4"]).timing_template,
             Some(TimingTemplate::Aggressive)
         );
+    }
+
+    /// `--open` sets `defeat_rst_ratelimit` for the scan engine, as 7.94
+    /// does (`nmap.cc:717-719`); without it the flag is off.
+    #[test]
+    fn open_defeats_the_rst_rate_limit() {
+        assert!(parse(&["--open"]).timing_params().defeat_rst_ratelimit);
+        assert!(!parse(&[]).timing_params().defeat_rst_ratelimit);
     }
 
     /// A scan delay longer than the ceiling would be clamped away, so C raises

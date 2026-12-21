@@ -8,8 +8,8 @@
 //! Three pieces, all pure:
 //!   - [`HostScheduler`] — the per-host scheduler: the congestion gate
 //!     `cwnd >= num_probes_active + 0.5` (nmap's `HostScanStats::sendOK`), the
-//!     retransmission queue with a per-port try cap (`allowedTryno`), and the
-//!     completion test.
+//!     retransmission queue with 7.94's adaptive try limit (`allowedTryno`)
+//!     and its bench, and the completion test.
 //!   - [`GroupScheduler`] — the cross-host congestion window (`GroupScanStats`),
 //!     bounding *total* probes in flight across a multi-host group.
 //!   - [`RateLimiter`] — `--min-rate` / `--max-rate` pacing (`probeSent` +
@@ -23,6 +23,7 @@
 use std::collections::VecDeque;
 
 use crate::congestion::{PerfVars, TimingVals};
+use crate::model::PortState;
 use crate::timing::{TimeoutInfo, TimingParams, TimingTemplate};
 
 /// One outstanding probe: a port and which attempt this is (`0` = first try).
@@ -44,12 +45,25 @@ pub struct HostScheduler {
     timing: TimingVals,
     /// Host RTT / probe-timeout estimator.
     to: TimeoutInfo,
-    /// Total attempts allowed per port (`1 + max_retransmissions`).
+    /// Total attempts allowed per port (`1 + max_retransmissions`); the
+    /// highest try number is one less (`perf.tryno_cap`).
     max_tries: u32,
+    /// The highest try number that has been answered, raising the try
+    /// limit (`HostScanStats::max_successful_tryno`).
+    max_successful_tryno: u32,
+    /// When the window last dropped, in the driver's µs (`last_drop`); only
+    /// a probe sent after it can drop it again, one decrease per batch.
+    last_drop_us: Option<i64>,
     /// Ports not yet tried (each enters at `tryno 0`).
     fresh: VecDeque<u16>,
     /// Probes that timed out and need another attempt.
     retransmit: VecDeque<Probe>,
+    /// Timed-out probes at the try limit, waiting to learn whether it rises
+    /// (`probe_bench`).
+    bench: Vec<Probe>,
+    /// Ports given up on since the driver last asked: resolved with no
+    /// answer, their scan's default state theirs.
+    given_up: Vec<u16>,
     /// Probes currently in flight (`num_probes_active`).
     active: u32,
     /// Ports that reached a definitive outcome (a reply, or exhausted retries).
@@ -88,8 +102,12 @@ impl HostScheduler {
             timing,
             to,
             max_tries,
+            max_successful_tryno: 0,
+            last_drop_us: None,
             fresh: ports.iter().copied().collect(),
             retransmit: VecDeque::new(),
+            bench: Vec::new(),
+            given_up: Vec::new(),
             active: 0,
             resolved: 0,
             total,
@@ -129,18 +147,48 @@ impl HostScheduler {
         Some(probe)
     }
 
-    /// Record a reply to an in-flight probe: the port is resolved, the RTT
-    /// (`rtt_us`, microseconds) folds into the timeout estimate, and the
-    /// congestion window grows (`ultra_timing_vals::ack`).
-    pub fn on_reply(&mut self, _probe: Probe, rtt_us: i64) {
+    /// Record a reply to an in-flight probe, sent at `sent_us` and seen at
+    /// `now_us` (the driver's µs): the port is resolved and the RTT (`rtt_us`)
+    /// folds into the timeout estimate (`ultrascan_adjust_timeouts`). Then
+    /// `ultrascan_adjust_timing` (`scan_engine.cc:1607-1640`): an answer to a
+    /// retransmission means an earlier try was lost, so the window drops,
+    /// once per batch (only a probe sent after the last drop drops it); every
+    /// answer then grows it. An answered try above any before raises the try
+    /// limit (`max_successful_tryno`, `:2157-2160`).
+    pub fn on_reply(&mut self, probe: Probe, rtt_us: i64, sent_us: i64, now_us: i64) {
         debug_assert!(self.active > 0, "reply with no probe in flight");
+        // The drop sees this probe still active: 7.94 destroys it after
+        // (`:2200`).
+        let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
-        // A resolution: expected grows whether or not it was a reply (drop path
-        // grows it too), matching nmap's cc-scale accounting.
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        if probe.tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
+            self.timing.drop(in_flight, &self.perf);
+            self.last_drop_us = Some(now_us);
+        }
         self.timing.ack(&self.perf, 1.0);
         self.to.adjust(rtt_us, &self.params);
+        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);
         self.resolved = self.resolved.saturating_add(1);
+        self.settle();
+    }
+
+    /// Whether an answer in `state` to try `tryno` adjusts timing, or is
+    /// taken with [`on_reply_untimed`](Self::on_reply_untimed): 7.94's
+    /// `adjust_timing` (`scan_engine.cc:2102-2150`). A first try always
+    /// does. A retry's does not when it says filtered, an ICMP error that
+    /// may be rate limited or from another host, in a scan where silence is
+    /// not open (`noresp_open_scan`, `:859-884`); nor when it says closed
+    /// under `defeat_rst_ratelimit` (`--open`) in such a scan.
+    pub fn adjusts_timing(&self, tryno: u32, state: PortState, noresp_open_scan: bool) -> bool {
+        if tryno == 0 || noresp_open_scan {
+            return true;
+        }
+        match state {
+            PortState::Filtered => false,
+            PortState::Closed => !self.params.defeat_rst_ratelimit,
+            _ => true,
+        }
     }
 
     /// Record an answer that resolves the port and folds its RTT into the
@@ -148,36 +196,83 @@ impl HostScheduler {
     /// congestion window alone: an ICMP error answering a retransmission,
     /// which 7.94 does not let adjust timing, as such errors are often rate
     /// limited (RFC 1812; `scan_engine.cc:2107-2118`). Nor does it count
-    /// toward the window's growth scale: 7.94 raises `num_replies_expected`
-    /// only in the `ultrascan_adjust_timing` it skips here
-    /// (`scan_engine.cc:1612-1616`).
+    /// toward the window's growth scale or raise the try limit: 7.94 does
+    /// both only in the branch it skips here (`scan_engine.cc:1612-1616`,
+    /// `:2154-2160`).
     pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {
         debug_assert!(self.active > 0, "reply with no probe in flight");
         self.active = self.active.saturating_sub(1);
         self.to.adjust(rtt_us, &self.params);
         self.resolved = self.resolved.saturating_add(1);
+        self.settle();
     }
 
-    /// Record that an in-flight probe timed out: the congestion window drops
-    /// (`ultra_timing_vals::drop`), and the port is re-queued for another attempt
-    /// unless it has exhausted `max_tries`, in which case it resolves (no answer).
+    /// Record that an in-flight probe timed out (`markProbeTimedout`,
+    /// `scan_engine.cc:1672-1681`). The window stays: 7.94 counts the
+    /// expected reply toward the growth scale and takes no drop for a
+    /// silent probe, only for an answered retransmission (`:1618-1633`).
+    /// The port is tried again if its try number is under the limit
+    /// ([`allowed_tryno`](Self::allowed_tryno)); otherwise it waits on the
+    /// bench until the limit rises or is known never to.
     pub fn on_timeout(&mut self, probe: Probe) {
         debug_assert!(self.active > 0, "timeout with no probe in flight");
-        // `in_flight` for the drop is the count at detection (includes this one).
-        let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
-        self.timing.drop(in_flight, &self.perf);
+        self.bench.push(probe);
+        self.settle();
+    }
 
-        if probe.tryno.saturating_add(1) < self.max_tries {
-            self.retransmit.push_back(Probe {
-                port: probe.port,
-                tryno: probe.tryno.saturating_add(1),
-            });
+    /// The highest try number a probe may be sent with
+    /// (`HostScanStats::allowedTryno`, `scan_engine.cc:675-690`): one past
+    /// the highest answered, at least 1, at most `--max-retries`. Also
+    /// whether it sits at that cap.
+    fn allowed_tryno(&self) -> (u32, bool) {
+        let cap = self.max_tries.saturating_sub(1);
+        let maxval = self.max_successful_tryno.saturating_add(1).max(1);
+        if maxval > cap {
+            (cap, true)
         } else {
-            // Out of retries: the port is resolved with no response.
-            self.resolved = self.resolved.saturating_add(1);
+            (maxval, false)
         }
+    }
+
+    /// The bench's fate, as `processData` decides it each pass
+    /// (`scan_engine.cc:2607-2680`): a probe under the try limit goes back
+    /// for another try (`retransmitBench`); one at it is given up once the
+    /// limit can rise no further (`dismissBench`) — at the cap, or with
+    /// nothing in flight or left to send that could raise it.
+    fn settle(&mut self) {
+        if self.bench.is_empty() {
+            return;
+        }
+        let (maxval, capped) = self.allowed_tryno();
+        let mut waiting = Vec::new();
+        for p in std::mem::take(&mut self.bench) {
+            if p.tryno < maxval {
+                self.retransmit.push_back(Probe {
+                    port: p.port,
+                    tryno: p.tryno.saturating_add(1),
+                });
+            } else {
+                waiting.push(p);
+            }
+        }
+        let may_increase =
+            !capped && (self.active > 0 || !self.fresh.is_empty() || !self.retransmit.is_empty());
+        if may_increase {
+            self.bench = waiting;
+        } else {
+            for p in waiting {
+                self.resolved = self.resolved.saturating_add(1);
+                self.given_up.push(p.port);
+            }
+        }
+    }
+
+    /// The ports given up on since the last call, each resolved with no
+    /// answer: the driver gives them its scan's default state.
+    pub fn take_given_up(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.given_up)
     }
 
     /// The current per-probe timeout in microseconds (the estimator's `timeout`).
@@ -203,7 +298,7 @@ impl HostScheduler {
     /// Is the host scan finished? Every port resolved and nothing left in flight
     /// or queued.
     pub fn is_done(&self) -> bool {
-        self.active == 0 && !self.has_work() && self.resolved >= self.total
+        self.active == 0 && !self.has_work() && self.bench.is_empty() && self.resolved >= self.total
     }
 }
 
@@ -218,6 +313,8 @@ pub struct GroupScheduler {
     timing: TimingVals,
     /// Total probes in flight across all hosts in the group.
     active: u32,
+    /// When the group window last dropped (`gstats->timing.last_drop`).
+    last_drop_us: Option<i64>,
 }
 
 impl GroupScheduler {
@@ -229,6 +326,7 @@ impl GroupScheduler {
             perf,
             timing,
             active: 0,
+            last_drop_us: None,
         }
     }
 
@@ -250,11 +348,18 @@ impl GroupScheduler {
         self.active = self.active.saturating_add(1);
     }
 
-    /// A reply resolved a probe somewhere in the group: free a slot and grow the
-    /// group window.
-    pub fn on_reply(&mut self) {
+    /// A reply resolved a probe of try `tryno`, sent at `sent_us` and seen at
+    /// `now_us`, somewhere in the group: free a slot; drop the window
+    /// **gently** (`drop_group`, `cwnd /= 2`) if it answered a retransmission
+    /// sent since the last drop; and grow it (`scan_engine.cc:1612-1640`).
+    pub fn on_reply(&mut self, tryno: u32, sent_us: i64, now_us: i64) {
+        let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        if tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
+            self.timing.drop_group(in_flight, &self.perf);
+            self.last_drop_us = Some(now_us);
+        }
         self.timing.ack(&self.perf, 1.0);
     }
 
@@ -264,14 +369,12 @@ impl GroupScheduler {
         self.active = self.active.saturating_sub(1);
     }
 
-    /// A probe in the group timed out: free the slot and drop the group window —
-    /// **gently** (`drop_group`, `cwnd /= 2`), so one host's loss doesn't stall
-    /// the whole group.
+    /// A probe in the group timed out: free the slot and count the reply
+    /// expected; the window stays, as a silent probe is no drop in 7.94
+    /// (`markProbeTimedout`, `scan_engine.cc:1618-1633`).
     pub fn on_timeout(&mut self) {
-        let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
-        self.timing.drop_group(in_flight, &self.perf);
     }
 
     /// `n` probes in the group were cancelled, as `destroyOutstandingProbe`
@@ -426,7 +529,7 @@ mod tests {
         s.timing_expected_seed();
         let p = s.next_probe().unwrap();
         let before = s.cwnd();
-        s.on_reply(p, 5_000);
+        s.on_reply(p, 5_000, 0, 5_000);
         assert_eq!(s.in_flight(), 0);
         assert!(s.cwnd() > before, "ack grows cwnd in slow start");
         assert_eq!(s.resolved(), 1);
@@ -464,39 +567,178 @@ mod tests {
         );
     }
 
+    /// A port that never answers gets two tries, not `--max-retries` + 1:
+    /// with nothing answered past try 0, 7.94 allows try 1 and no more
+    /// (`allowedTryno`, `scan_engine.cc:683`), and gives the port up once
+    /// nothing could raise that (`dismissBench`).
     #[test]
-    fn timeout_requeues_until_tries_exhausted_then_resolves() {
-        // One port, exercise the whole retransmit ladder.
+    fn a_silent_port_gets_two_tries() {
         let mut s = HostScheduler::new(&[80], TimingTemplate::Normal);
-        let max = s.max_tries;
-        assert!(max >= 1);
-        let mut seen_trynos = Vec::new();
-        for _ in 0..max {
-            let p = s.next_probe().expect("a probe should be available");
-            seen_trynos.push(p.tryno);
-            s.on_timeout(p);
-        }
-        // Attempts were tryno 0,1,2,... up to max-1.
-        assert_eq!(seen_trynos, (0..max).collect::<Vec<_>>());
-        // After the last try times out, the port resolves and the host is done.
+        assert!(s.max_tries > 2, "-T3 allows ten retransmissions");
+        let first = s.next_probe().unwrap();
+        s.on_timeout(first);
+        assert!(s.take_given_up().is_empty());
+        let retry = s.next_probe().expect("a second try");
+        assert_eq!(retry.tryno, 1);
+        s.on_timeout(retry);
+        assert_eq!(s.take_given_up(), vec![80], "given up after two tries");
         assert!(s.next_probe().is_none());
         assert_eq!(s.resolved(), 1);
         assert!(s.is_done());
     }
 
+    /// A try at the limit waits on the bench while anything could still
+    /// raise the limit, and goes out again once an answered retry does
+    /// (`retransmitBench`, `scan_engine.cc:2616-2618`).
     #[test]
-    fn a_drop_collapses_the_window() {
+    fn an_answered_retry_raises_the_limit_and_frees_the_bench() {
+        let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        s.on_timeout(a);
+        s.on_timeout(b);
+        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        assert_eq!((a1.tryno, b1.tryno), (1, 1));
+        s.on_timeout(a1);
+        assert!(s.take_given_up().is_empty(), "b1 in flight could raise it");
+        assert!(!s.is_done());
+        s.on_reply(b1, 1_000, 10, 1_010);
+        assert!(s.take_given_up().is_empty());
+        let a2 = s.next_probe().expect("port 1 tried a third time");
+        assert_eq!((a2.port, a2.tryno), (1, 2));
+        s.on_timeout(a2);
+        assert_eq!(s.take_given_up(), vec![1]);
+        assert!(s.is_done());
+        assert_eq!(s.resolved(), 2);
+    }
+
+    /// However many tries are answered, a port gets no more than
+    /// `--max-retries` + 1 (`perf.tryno_cap`, `scan_engine.cc:684-688`).
+    #[test]
+    fn the_limit_never_passes_max_retries() {
+        let params = TimingParams {
+            max_retransmissions: 1,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
+        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        s.on_timeout(a);
+        s.on_timeout(b);
+        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        s.on_reply(b1, 1_000, 10, 1_010);
+        s.on_timeout(a1);
+        assert_eq!(s.take_given_up(), vec![1], "capped at try 1");
+        assert!(s.is_done());
+
+        let params = TimingParams {
+            max_retransmissions: 0,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
+        let p = s.next_probe().unwrap();
+        s.on_timeout(p);
+        assert_eq!(s.take_given_up(), vec![1], "--max-retries 0: one try");
+    }
+
+    /// 7.94's `adjust_timing` rule (`scan_engine.cc:2107-2133`): a first
+    /// try always adjusts; a retry's filtered answer does not, nor its
+    /// closed one under `--open`, unless silence means open in the scan.
+    #[test]
+    fn which_answers_adjust_timing() {
+        let s = sched(1);
+        for state in [PortState::Open, PortState::Closed, PortState::Filtered] {
+            assert!(s.adjusts_timing(0, state, false), "{state:?} on try 0");
+            assert!(s.adjusts_timing(2, state, true), "{state:?}, noresp_open");
+        }
+        assert!(s.adjusts_timing(1, PortState::Open, false));
+        assert!(s.adjusts_timing(1, PortState::Closed, false));
+        assert!(!s.adjusts_timing(1, PortState::Filtered, false));
+        let params = TimingParams {
+            defeat_rst_ratelimit: true,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let s = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
+        assert!(!s.adjusts_timing(1, PortState::Closed, false), "--open");
+        assert!(s.adjusts_timing(1, PortState::Closed, true));
+        assert!(s.adjusts_timing(1, PortState::Open, false));
+    }
+
+    /// An untimed answer to a retry does not raise the try limit, as 7.94
+    /// raises `max_successful_tryno` only where it adjusts timing
+    /// (`scan_engine.cc:2154-2160`): the silent port still gets two tries.
+    #[test]
+    fn an_untimed_answer_leaves_the_try_limit() {
+        let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        s.on_timeout(a);
+        s.on_timeout(b);
+        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        s.on_timeout(a1);
+        s.on_reply_untimed(b1, 1_000);
+        assert_eq!(s.take_given_up(), vec![1], "no third try for port 1");
+        assert!(s.next_probe().is_none());
+        assert!(s.is_done());
+    }
+
+    /// A silent probe is no drop: the window stays as it was
+    /// (`scan_engine.cc:1618-1633`), and only the growth scale counts it.
+    #[test]
+    fn a_timeout_leaves_the_window() {
         let mut s = sched(50);
-        // Fill the window, then time one out — cwnd must collapse to low_cwnd.
         let mut probes = Vec::new();
         while let Some(p) = s.next_probe() {
             probes.push(p);
         }
-        assert_eq!(s.in_flight(), 10);
+        let expected = s.timing.num_replies_expected;
         s.on_timeout(probes[0]);
-        assert_eq!(s.cwnd(), 1.0, "host drop resets cwnd to low_cwnd");
-        // Window is now 1 while 9 are still active → gate stays shut.
-        assert!(!s.may_send());
+        assert_eq!(s.cwnd(), 10.0, "no drop for a timeout");
+        assert_eq!(s.timing.num_replies_expected, expected.saturating_add(1));
+        assert!(s.may_send(), "the slot is free again");
+    }
+
+    /// An answered retransmission is a drop: the window collapses to
+    /// `low_cwnd` and ssthresh follows what was in flight, then the answer
+    /// acks. Only a probe sent after that drop can drop it again
+    /// (`last_drop`, `scan_engine.cc:1627-1631`).
+    #[test]
+    fn an_answered_retry_drops_once_per_batch() {
+        let mut s = sched(50);
+        s.timing_expected_seed();
+        let mut probes = Vec::new();
+        while let Some(p) = s.next_probe() {
+            probes.push(p);
+        }
+        // Retries sent at 100 and 200; the first answer drops at 300.
+        let r1 = Probe {
+            tryno: 1,
+            ..probes[0]
+        };
+        let r2 = Probe {
+            tryno: 1,
+            ..probes[1]
+        };
+        s.on_reply(r1, 200, 100, 300);
+        // 10 in flight: ssthresh max(10 / 1.5, 2) = 6; cwnd 1, then one ack
+        // in slow start (scale expected/received = 2/1).
+        assert_eq!(s.timing.ssthresh, 6);
+        assert_eq!(s.cwnd(), 3.0);
+        let before = s.cwnd();
+        s.on_reply(r2, 200, 200, 400);
+        assert!(s.cwnd() > before, "sent before the drop: no second drop");
+        assert_eq!(s.timing.ssthresh, 6);
+        // A retry sent after the drop drops again.
+        let r3 = Probe {
+            tryno: 1,
+            ..probes[2]
+        };
+        s.on_reply(r3, 100, 350, 450);
+        assert!(s.cwnd() < before, "sent after the drop: drops");
+        // A first try never drops.
+        let mut t = sched(50);
+        t.timing_expected_seed();
+        let p = t.next_probe().unwrap();
+        let c = t.cwnd();
+        t.on_reply(p, 100, 0, 100);
+        assert!(t.cwnd() > c);
     }
 
     #[test]
@@ -507,7 +749,7 @@ mod tests {
             guard += 1;
             assert!(guard < 10_000, "scheduler failed to converge");
             if let Some(p) = s.next_probe() {
-                s.on_reply(p, 4_000);
+                s.on_reply(p, 4_000, 0, 4_000);
             }
         }
         assert_eq!(s.resolved(), 25);
@@ -528,7 +770,7 @@ mod tests {
                 if i.is_multiple_of(2) {
                     s.on_timeout(p);
                 } else {
-                    s.on_reply(p, 3_000);
+                    s.on_reply(p, 3_000, 0, 3_000);
                 }
                 i = i.wrapping_add(1);
             }
@@ -595,9 +837,23 @@ mod tests {
         for _ in 0..10 {
             g.on_send();
         }
-        g.on_timeout(); // drop_group: cwnd 10 -> max(1, 10/2) = 5
-        assert_eq!(g.cwnd(), 5.0);
+        g.timing.num_replies_expected = 1;
+        // An answered retransmission: drop_group, cwnd 10 -> max(1, 10/2) = 5
+        // and ssthresh max(10 / 1.5, 2) = 6, then one ack (scale 2/1) up to
+        // ssthresh.
+        g.on_reply(1, 100, 300);
+        assert_eq!(g.cwnd(), 6.0);
+        assert_eq!(g.timing.ssthresh, 6);
         assert_eq!(g.in_flight(), 9);
+        // Sent before that drop: no second one, so the window grows on.
+        g.on_reply(1, 200, 400);
+        assert!(g.cwnd() > 6.0);
+        assert_eq!(g.timing.ssthresh, 6);
+        // A timeout frees its slot and leaves the window.
+        let c = g.cwnd();
+        g.on_timeout();
+        assert!((g.cwnd() - c).abs() < f64::EPSILON);
+        assert_eq!(g.in_flight(), 7);
     }
 
     /// A timed-out host's cancelled probes free their group slots and leave the

@@ -283,6 +283,15 @@ async fn run_group<C, F>(
                 ctx.finals.push((probe.port, res.state, res.reason));
                 ctx.host.state = HostState::Up;
             }
+            // An ICMP-reported failure is an answer: the port is filtered for
+            // that reason and not probed again, as 7.94 updates it at once and
+            // marks only `no-response` timed out (`scan_engine_connect.cc:319`).
+            // It does not make the host up: 7.94 sets `HOST_DOWN` for these.
+            PortState::Filtered if res.reason != Reason::NoResponse => {
+                ctx.sched.on_reply(probe, rtt_micros(&res));
+                group.on_reply();
+                ctx.finals.push((probe.port, res.state, res.reason));
+            }
             _ => {
                 let before = ctx.sched.resolved();
                 ctx.sched.on_timeout(probe);
@@ -860,6 +869,43 @@ mod tests {
             reason: Reason::NoResponse,
             rtt: None,
         }
+    }
+
+    /// Probes made by `rejected`, the connect below.
+    static REJECTED_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A connect an ICMP host unreachable turns away at once.
+    async fn rejected(_: SocketAddr, _: Duration) -> ConnectResult {
+        REJECTED_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ConnectResult {
+            state: PortState::Filtered,
+            reason: Reason::HostUnreach,
+            rtt: Some(Duration::from_millis(1)),
+        }
+    }
+
+    /// An ICMP-reported failure is an answer: the port is filtered for that
+    /// reason after one probe, not retried as a timeout would be, and the host
+    /// is not made up by it (`scan_engine_connect.cc:282-286`, `:319`).
+    #[tokio::test]
+    async fn an_icmp_rejected_connect_is_an_answer_not_a_timeout() {
+        let c = cfg(vec![80, 81]);
+        let results =
+            connect_scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, rejected).await;
+        let h = &results.hosts[0];
+        assert_eq!(h.ports.len(), 2, "{h:?}");
+        for p in &h.ports {
+            assert_eq!(
+                (p.state, p.reason),
+                (PortState::Filtered, Reason::HostUnreach)
+            );
+        }
+        assert_eq!(
+            REJECTED_PROBES.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one probe a port"
+        );
+        assert_eq!(h.state, HostState::Down);
     }
 
     /// D4 in flight: a probe still out at its host's deadline is cancelled

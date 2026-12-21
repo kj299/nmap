@@ -391,21 +391,29 @@ narrower *rendering* of the same result.
       in review with loopback-only firewall rules). Pinned by
       `ignored_states_are_broken_down_by_reason`, `port_ranges_join_runs` and
       `a_one_port_reason_in_a_larger_state_says_ports` in `output::tests`.
-- [ ] `connect-scan-filtered-reasons` (`sys::scan`, `sys::net`) — **the connect
-      scan calls every filtered port `no-response`.** 7.94's `-sT` names a
-      port by the error its connect failed with (`handleConnectResult`,
-      `scan_engine_connect.cc:243-319`): `EHOSTUNREACH` is `host-unreach`,
-      `ENETUNREACH` `net-unreach`, `EACCES` `admin-prohibited`, `ENOPROTOOPT`
-      `proto-unreach`, `ENONET` `dest-unreach`, and only `ETIMEDOUT` and
-      `EHOSTDOWN` `no-response`. On Linux an ICMP admin-prohibited reject
-      (codes 10 and 13) arrives as `EHOSTUNREACH`, so as `host-unreach`. The
-      port's `tcp_connect` (`sys::net::verdict`) maps only a refused connect
-      to closed and every other error to `no-response`, so `--reason` and the
-      "Not shown" breakdown
-      differ: 7.94 "56 filtered tcp ports (host-unreach), 30 … (net-unreach),
-      30 … (no-response)", the port "116 filtered tcp ports (no-response)".
-      *Measured in the review of `extrareasons-unported`,* with loopback-only
-      firewall rules. Open.
+- [x] `connect-scan-filtered-reasons` (`sys::net::verdict`, `sys::scan`;
+      ports `handleConnectResult`, `scan_engine_connect.cc:243-319`) — **the
+      connect scan called every filtered port `no-response`.** 7.94's `-sT`
+      names a port by the error its connect failed with: `EHOSTUNREACH` is
+      `host-unreach`, `ENETUNREACH` `net-unreach`, `EACCES`
+      `admin-prohibited`, `ENOPROTOOPT` `proto-unreach`, `ENONET`
+      `dest-unreach`, and only `ETIMEDOUT` and `EHOSTDOWN` `no-response`; on
+      Linux an ICMP admin-prohibited reject (codes 10 and 13) arrives as
+      `EHOSTUNREACH`. Only a `no-response` probe is marked timed out and
+      retried (`:319`); the others are answers. The port's `tcp_connect`
+      mapped only a refused connect to closed and every other error to
+      `no-response`, retried like a timeout. It now classifies the error as
+      7.94 does (`ConnectFailure::of`, by `errno` where the standard library
+      has no kind), and its scan loop takes an ICMP-reported failure as a
+      filtered answer with that reason, one probe and no retry, the host not
+      made up by it. *Measured:* with loopback-only rules rejecting TCP to
+      127.0.0.2 with host-, net- and admin-prohibited unreachables,
+      `-sT -Pn -n --reason` now matches 7.94's "Not shown" line and
+      `<extrareasons>` exactly. Pinned by
+      `net::tests::connect_errors_are_told_apart_as_7_94_does`,
+      `verdict_covers_every_branch` and
+      `scan::tests::an_icmp_rejected_connect_is_an_answer_not_a_timeout`.
+      *(Found in the review of `extrareasons-unported`.)*
 - [x] `os-too-many-matches-listed` (`core::osscan::too_many_matches`,
       `listed_guesses`, `render`; ports `output.cc:1866-1869`, `:1875-1885`,
       `:1948-1951`) — **when too many fingerprints matched, the port still

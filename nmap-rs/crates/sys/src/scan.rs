@@ -63,6 +63,9 @@ struct HostCtx {
     host: Host,
     /// Finalized port outcomes, recorded as each port resolves.
     finals: Vec<(u16, PortState, Reason)>,
+    /// Whether the group has been told it finished, once, as 7.94 retires a
+    /// host once (`removeCompletedHosts`).
+    noted: bool,
 }
 
 impl HostCtx {
@@ -72,9 +75,30 @@ impl HostCtx {
     }
 }
 
-/// The probes in flight, by task, with the host each is for and the handle
-/// that cancels it. Bounded by the probes in flight, so by the windows.
-type InFlight = HashMap<Id, (usize, AbortHandle)>;
+/// The probes in flight, by task: the host each is for, the handle that
+/// cancels it, what it is and when it was sent. Bounded by the probes in
+/// flight, so by the windows.
+type InFlight = HashMap<Id, (usize, AbortHandle, Sent, i64)>;
+
+/// What a connect in flight is: a scan probe, or a timing ping, to a host's
+/// ping probe port, for the host itself or, as a global ping to the
+/// finished ping host, for the group (`sendPingProbe`,
+/// `scan_engine.cc:2285-2331`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Probe(Probe),
+    Ping,
+    GlobalPing,
+}
+
+/// A finished connect: the host's index, what it was, when it was sent, and
+/// its result.
+type Done = (usize, Sent, i64, ConnectResult);
+
+/// A connect scan's ping probe score: every answer is a `PS_CONNECTTCP`
+/// probe, 10 (`pingprobe_score`, `scan_engine.cc:1802-1803`), so the first
+/// port to answer is the ping probe.
+const CONNECT_PING_SCORE: u32 = 10;
 
 /// Run an unprivileged TCP connect scan over `targets` (already-resolved IPs) as a
 /// single congestion-controlled host group, returning the populated
@@ -116,10 +140,11 @@ where
                 h
             },
             finals: Vec::new(),
+            noted: false,
         })
         .collect();
 
-    let mut group = GroupScheduler::new(config.template, min_par, max_par);
+    let mut group = GroupScheduler::with_params(config.template, config.params, min_par, max_par);
     let mut rate = RateLimiter::new(config.min_rate, config.max_rate);
 
     run_group(&mut ctxs, &mut group, &mut rate, connect).await;
@@ -177,13 +202,23 @@ async fn run_group<C, F>(
     F: Future<Output = ConnectResult> + Send + 'static,
 {
     let start = Instant::now();
-    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();
+    let mut set: JoinSet<Done> = JoinSet::new();
     let mut in_flight: InFlight = HashMap::new();
 
     loop {
         // Each pass over the incomplete hosts retires those out of time
         // (`removeCompletedHosts`, `scan_engine.cc:1151`).
         retire_timed_out(ctxs, group, &mut in_flight);
+        expire_in_flight(ctxs, group, &mut in_flight, now_us(start));
+        // Every host finished: done, as 7.94 ends with no host incomplete
+        // (`ultra_scan`, `scan_engine.cc:2784`). A finished host has nothing
+        // in flight; a global ping still out is left unanswered.
+        if all_done(ctxs) {
+            for (_, (_, handle, _, _)) in in_flight.drain() {
+                handle.abort();
+            }
+            break;
+        }
         launch_ready(ctxs, group, rate, start, &mut set, &mut in_flight, connect);
 
         // The earliest host deadline: no wait below runs past it, so a host's
@@ -205,6 +240,7 @@ async fn run_group<C, F>(
         };
         let deadline = [
             earliest_deadline(ctxs),
+            earliest_expiry(ctxs, group, &in_flight, now),
             pacing_wait(ctxs, now),
             min_rate_wait,
             max_rate_wait,
@@ -258,8 +294,9 @@ async fn run_group<C, F>(
             }
             None => set.join_next_with_id().await,
         };
-        let Some(Ok((id, (idx, probe, sent_us, res)))) = joined else {
-            // A cancelled probe: its slot was freed when its host timed out.
+        let Some(Ok((id, (idx, sent, sent_us, res)))) = joined else {
+            // A cancelled probe: its slot was freed when its host timed out,
+            // or it timed out first.
             continue;
         };
         // A probe whose host has timed out was cancelled and its slot freed;
@@ -267,44 +304,157 @@ async fn run_group<C, F>(
         if in_flight.remove(&id).is_none() {
             continue;
         }
-        let ctx = &mut ctxs[idx];
-        // An answer, open, closed, or an ICMP-reported failure: the port takes
-        // its state and is not probed again, as 7.94 updates it at once and
-        // marks only `no-response` timed out (`scan_engine_connect.cc:321-322`).
-        // An ICMP failure does not make the host up: 7.94 sets `HOST_DOWN`.
-        // Whether it adjusts timing is `adjust_timing`'s rule: not for a
-        // filtered answer to a retry, nor a closed one under `--open`
-        // (`scan_engine.cc:2107-2133`); the connect scan is no
-        // `noresp_open_scan`.
-        let answered = matches!(res.state, PortState::Open | PortState::Closed)
-            || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);
-        if answered {
-            if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {
-                let now = now_us(start);
-                ctx.sched.on_reply(probe, rtt_micros(&res), sent_us, now);
-                group.on_reply(probe.tryno, sent_us, now);
+        take_result(ctxs, group, idx, sent, sent_us, &res, now_us(start));
+    }
+}
+
+/// Take what became of one connect, of what `sent` says, sent to host `idx`
+/// at `sent_us`, at `now`.
+fn take_result(
+    ctxs: &mut [HostCtx],
+    group: &mut GroupScheduler,
+    idx: usize,
+    sent: Sent,
+    sent_us: i64,
+    res: &ConnectResult,
+    now: i64,
+) {
+    let ctx = &mut ctxs[idx];
+    // An answer, open, closed, or an ICMP-reported failure.
+    let answered = matches!(res.state, PortState::Open | PortState::Closed)
+        || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);
+    let probe = match sent {
+        Sent::Probe(probe) => probe,
+        // A timing ping's answer, whatever it says, is timing only
+        // (`scan_engine_connect.cc:324-325`); its silence a drop. Either
+        // may end the host: with the ping the last thing in flight, the
+        // ports benched at the try limit are given up. A global ping goes to
+        // the group and to its host's timeout estimate, its host finished.
+        Sent::Ping => {
+            if answered {
+                ctx.sched.on_ping_reply(rtt_micros(res), sent_us, now);
+                group.on_ping_reply(rtt_micros(res), now);
             } else {
-                ctx.sched.on_reply_untimed(probe, rtt_micros(&res));
-                group.on_reply_untimed();
+                ctx.sched.on_ping_timeout(sent_us, now);
+                group.on_ping_timeout(sent_us, now);
             }
-            ctx.finals.push((probe.port, res.state, res.reason));
-            if res.state != PortState::Filtered {
-                ctx.host.state = HostState::Up;
+            take_given_up(ctx);
+            note_finished(ctx, idx, group);
+            return;
+        }
+        Sent::GlobalPing => {
+            if answered {
+                ctx.sched.on_global_ping_reply(rtt_micros(res), now);
+                group.on_global_ping_reply(rtt_micros(res), now);
+            } else {
+                group.on_global_ping_timeout(sent_us, now);
             }
+            return;
+        }
+    };
+    // An answer: the port takes its state and is not probed again, as 7.94
+    // updates it at once and marks only `no-response` timed out
+    // (`scan_engine_connect.cc:321-322`). An ICMP failure does not make the
+    // host up: 7.94 sets `HOST_DOWN`. Whether it adjusts timing is
+    // `adjust_timing`'s rule: not for a filtered answer to a retry, nor a
+    // closed one under `--open` (`scan_engine.cc:2107-2133`); the connect
+    // scan is no `noresp_open_scan`. Whether it may become the host's ping
+    // probe is `adjust_ping`'s (`:2105-2151`, `:2174-2184`).
+    if answered {
+        if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {
+            ctx.sched.on_reply(probe, rtt_micros(res), sent_us, now);
+            group.on_reply(probe.tryno, rtt_micros(res), sent_us, now);
         } else {
-            ctx.sched.on_timeout(probe);
-            group.on_timeout();
+            ctx.sched.on_reply_untimed(probe, rtt_micros(res), now);
+            group.on_reply_untimed(rtt_micros(res), now);
         }
-        // Any port given up on, this one or one waiting on the bench, is
-        // filtered for want of an answer.
-        for port in ctx.sched.take_given_up() {
-            ctx.finals
-                .push((port, PortState::Filtered, Reason::NoResponse));
+        if ctx.sched.adjusts_ping(res.state, false) {
+            ctx.sched.offer_ping(probe.port, CONNECT_PING_SCORE);
         }
-        // A host whose last port resolved stops its clock (`scan_engine.cc:1202`).
-        if ctx.sched.is_done() {
-            ctx.host.clock.stop(hostclock::now());
+        ctx.finals.push((probe.port, res.state, res.reason));
+        if res.state != PortState::Filtered {
+            ctx.host.state = HostState::Up;
         }
+    } else {
+        ctx.sched.on_timeout(probe);
+        group.on_timeout();
+    }
+    take_given_up(ctx);
+    note_finished(ctx, idx, group);
+}
+
+/// Any port given up on, a timed-out one or one waiting on the bench, is
+/// filtered for want of an answer.
+fn take_given_up(ctx: &mut HostCtx) {
+    for port in ctx.sched.take_given_up() {
+        ctx.finals
+            .push((port, PortState::Filtered, Reason::NoResponse));
+    }
+}
+
+/// When a connect host `idx` sent at `sent_us` times out: its host's probe
+/// timeout now (`probeTimeout`, `scan_engine.cc:507-518`), not when it was
+/// sent, as 7.94 judges each pass (`processData`, `:2620-2650`); so one
+/// sent before the group learned its RTT times out by what it learned. A
+/// global ping's is its ping host's (`:2694-2700`).
+fn expiry(ctxs: &[HostCtx], group: &GroupScheduler, idx: usize, sent_us: i64) -> i64 {
+    let timeout = ctxs.get(idx).map_or(0, |c| c.sched.probe_timeout_us(group));
+    sent_us.saturating_add(timeout)
+}
+
+/// Time out every connect past its expiry at `now`: cancel it, and take it
+/// as unanswered (`markProbeTimedout`, which closes its socket,
+/// `scan_engine.cc:1683-1688`).
+fn expire_in_flight(
+    ctxs: &mut [HostCtx],
+    group: &mut GroupScheduler,
+    in_flight: &mut InFlight,
+    now: i64,
+) {
+    let expired: Vec<Id> = in_flight
+        .iter()
+        .filter(|(_, (idx, _, _, sent_us))| expiry(ctxs, group, *idx, *sent_us) <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    let silent = ConnectResult {
+        state: PortState::Filtered,
+        reason: Reason::NoResponse,
+        rtt: None,
+    };
+    for id in expired {
+        if let Some((idx, handle, sent, sent_us)) = in_flight.remove(&id) {
+            handle.abort();
+            take_result(ctxs, group, idx, sent, sent_us, &silent, now);
+        }
+    }
+}
+
+/// The time to the first connect's expiry, in microseconds, if any is in
+/// flight.
+fn earliest_expiry(
+    ctxs: &[HostCtx],
+    group: &GroupScheduler,
+    in_flight: &InFlight,
+    now: i64,
+) -> Option<i64> {
+    in_flight
+        .values()
+        .map(|(idx, _, _, sent_us)| {
+            expiry(ctxs, group, *idx, *sent_us)
+                .saturating_sub(now)
+                .max(0)
+        })
+        .min()
+}
+
+/// A host whose last port resolved, or whose last ping did, stops its clock
+/// (`scan_engine.cc:1202`) and is offered to the group as its ping host
+/// (`:1187-1196`).
+fn note_finished(ctx: &mut HostCtx, idx: usize, group: &mut GroupScheduler) {
+    if ctx.sched.is_done() && !ctx.noted {
+        ctx.noted = true;
+        ctx.host.clock.stop(hostclock::now());
+        group.host_finished(idx, ctx.sched.ping_score());
     }
 }
 
@@ -319,13 +469,17 @@ fn retire_timed_out(ctxs: &mut [HostCtx], group: &mut GroupScheduler, in_flight:
         }
         ctx.host.timed_out = true;
         ctx.host.clock.stop(now);
+        // Retired with the finished (`removeCompletedHosts`,
+        // `scan_engine.cc:1187-1196`).
+        ctx.noted = true;
+        group.host_finished(idx, ctx.sched.ping_score());
         let mine: Vec<Id> = in_flight
             .iter()
-            .filter(|(_, (i, _))| *i == idx)
+            .filter(|(_, (i, _, _, _))| *i == idx)
             .map(|(id, _)| *id)
             .collect();
         for id in &mine {
-            if let Some((_, handle)) = in_flight.remove(id) {
+            if let Some((_, handle, _, _)) = in_flight.remove(id) {
                 handle.abort();
             }
         }
@@ -351,13 +505,14 @@ fn launch_ready<C, F>(
     group: &mut GroupScheduler,
     rate: &mut RateLimiter,
     start: Instant,
-    set: &mut JoinSet<(usize, Probe, i64, ConnectResult)>,
+    set: &mut JoinSet<Done>,
     in_flight: &mut InFlight,
     connect: C,
 ) where
     C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
     F: Future<Output = ConnectResult> + Send + 'static,
 {
+    send_pings(ctxs, group, rate, start, set, in_flight, connect);
     loop {
         let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
         let verdict = rate.verdict(now_us(start));
@@ -389,9 +544,9 @@ fn launch_ready<C, F>(
             // A send `--min-rate` forces passes those too (`sendOK`,
             // `scan_engine.cc:552-560`).
             let taken = if must_send {
-                ctx.sched.next_probe_forced(now)
+                ctx.sched.next_probe_forced(now, group)
             } else {
-                ctx.sched.next_probe(now)
+                ctx.sched.next_probe(now, group)
             };
             if let Some(probe) = taken {
                 // The host's clock starts with its first probe
@@ -399,18 +554,132 @@ fn launch_ready<C, F>(
                 ctx.host.clock.start(clock_now);
                 group.on_send();
                 rate.record_send(now_us(start));
-                let timeout = micros_to_duration(ctx.sched.probe_timeout_us());
+                let timeout = connect_timeout(&ctx.sched, group);
                 let addr = SocketAddr::new(ctx.host.address, probe.port);
-                let sent_us = now_us(start);
-                let handle =
-                    set.spawn(async move { (idx, probe, sent_us, connect(addr, timeout).await) });
-                in_flight.insert(handle.id(), (idx, handle));
+                spawn_connect(
+                    set,
+                    in_flight,
+                    connect,
+                    idx,
+                    Sent::Probe(probe),
+                    addr,
+                    timeout,
+                    start,
+                );
                 launched = true;
                 break;
             }
         }
         if !launched {
             return;
+        }
+    }
+}
+
+/// How long a connect task may wait for its own answer: the longest the
+/// probe's timeout can grow to, `--max-rtt-timeout`, or its timeout now if
+/// that is longer. The driver times it out sooner, by its host's timeout as
+/// it stands ([`expire_in_flight`]); this only bounds a task left alone.
+fn connect_timeout(sched: &HostScheduler, group: &GroupScheduler) -> i64 {
+    sched
+        .probe_timeout_us(group)
+        .max(group.max_probe_timeout_us())
+}
+
+/// Spawn one connect to `addr`, of what `sent` says, for host `idx`, given
+/// up on after `timeout_us`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_connect<C, F>(
+    set: &mut JoinSet<Done>,
+    in_flight: &mut InFlight,
+    connect: C,
+    idx: usize,
+    sent: Sent,
+    addr: SocketAddr,
+    timeout_us: i64,
+    start: Instant,
+) where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
+    let timeout = micros_to_duration(timeout_us);
+    let sent_us = now_us(start);
+    let handle = set.spawn(async move { (idx, sent, sent_us, connect(addr, timeout).await) });
+    in_flight.insert(handle.id(), (idx, handle, sent, sent_us));
+}
+
+/// Send the timing pings due, before any probe, as 7.94's main loop does
+/// (`doAnyPings`, `scan_engine.cc:2333-2365`, `:2789`): each unfinished
+/// host's own, then the group's global ping to its ping host. Each passes
+/// the group's gate first (`gstats->sendOK`): `--max-rate`, then
+/// `--min-rate` forcing it, else the group window.
+#[allow(clippy::too_many_arguments)]
+fn send_pings<C, F>(
+    ctxs: &mut [HostCtx],
+    group: &mut GroupScheduler,
+    rate: &mut RateLimiter,
+    start: Instant,
+    set: &mut JoinSet<Done>,
+    in_flight: &mut InFlight,
+    connect: C,
+) where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
+    let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+    let group_ok = |group: &GroupScheduler, rate: &RateLimiter| -> Option<bool> {
+        match rate.verdict(now_us(start)) {
+            RateVerdict::TooEarly(_) => None,
+            RateVerdict::MustSend => Some(true),
+            _ => group.may_admit(incomplete).then_some(false),
+        }
+    };
+    let clock_now = hostclock::now();
+    for (idx, ctx) in ctxs.iter_mut().enumerate() {
+        let Some(forced) = group_ok(group, rate) else {
+            return;
+        };
+        if ctx.finished() || ctx.host.clock.timed_out(clock_now) {
+            continue;
+        }
+        let Some(port) = ctx.sched.take_ping(now_us(start), group, forced) else {
+            continue;
+        };
+        group.on_send();
+        rate.record_send(now_us(start));
+        let timeout = connect_timeout(&ctx.sched, group);
+        let addr = SocketAddr::new(ctx.host.address, port);
+        spawn_connect(
+            set,
+            in_flight,
+            connect,
+            idx,
+            Sent::Ping,
+            addr,
+            timeout,
+            start,
+        );
+    }
+    if group_ok(group, rate).is_none() {
+        return;
+    }
+    if let Some(idx) = group.take_global_ping(now_us(start)) {
+        let ctx = &ctxs[idx];
+        // A ping host always has a ping probe.
+        if let Some(port) = ctx.sched.ping_port() {
+            rate.record_send(now_us(start));
+            let timeout = connect_timeout(&ctx.sched, group);
+            let addr = SocketAddr::new(ctx.host.address, port);
+            spawn_connect(
+                set,
+                in_flight,
+                connect,
+                idx,
+                Sent::GlobalPing,
+                addr,
+                timeout,
+                start,
+            );
         }
     }
 }
@@ -734,6 +1003,7 @@ mod tests {
             sched: HostScheduler::with_params(ports, TimingTemplate::Normal, params, 0, max_par),
             host,
             finals: Vec::new(),
+            noted: false,
         }
     }
 
@@ -745,9 +1015,10 @@ mod tests {
         let fast = ctx_with_delay(Ipv4Addr::new(127, 0, 0, 2), &[1, 2], 1_000, 0, 10);
         let free = ctx_with_delay(Ipv4Addr::new(127, 0, 0, 3), &[1, 2], 1_000, 0, 0);
         let mut ctxs = vec![slow, fast, free];
+        let lone = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         assert_eq!(pacing_wait(&ctxs, 0), Some(10_000), "first probes wait too");
-        assert!(ctxs[0].sched.next_probe(30_000).is_some());
-        assert!(ctxs[1].sched.next_probe(10_000).is_some());
+        assert!(ctxs[0].sched.next_probe(30_000, &lone).is_some());
+        assert!(ctxs[1].sched.next_probe(10_000, &lone).is_some());
         assert_eq!(pacing_wait(&ctxs, 14_000), Some(6_000));
         assert_eq!(
             pacing_wait(&ctxs, 20_000),
@@ -833,7 +1104,8 @@ mod tests {
         for idx in [0, 0, 1] {
             group.on_send();
             let h = set.spawn(std::future::pending());
-            in_flight.insert(h.id(), (idx, h));
+            let probe = Probe { port: 1, tryno: 0 };
+            in_flight.insert(h.id(), (idx, h, Sent::Probe(probe), 0));
         }
         ctxs[0].host.clock.start(hostclock::now());
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -846,7 +1118,7 @@ mod tests {
             "the retired host's two slots are freed"
         );
         assert_eq!(in_flight.len(), 1);
-        assert!(in_flight.values().all(|(i, _)| *i == 1));
+        assert!(in_flight.values().all(|(i, _, _, _)| *i == 1));
         let mut cancelled = 0;
         set.abort_all();
         while let Some(r) = set.join_next().await {
@@ -911,6 +1183,144 @@ mod tests {
     /// A connect to a port that never answers: it waits out its timeout and
     /// comes back filtered, as `tcp_connect` does for a dropped SYN. No socket,
     /// so the same on every platform, and under Miri.
+    /// A ping that is the last thing in flight ends its host: the ports
+    /// benched at the try limit while it was out are given up then, and
+    /// reported filtered, not lost.
+    #[test]
+    fn a_ping_that_ends_a_host_gives_up_its_bench() {
+        let ports: Vec<u16> = (1..=10).collect();
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &ports, 0, 0)];
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let closed = ConnectResult {
+            state: PortState::Closed,
+            reason: Reason::ConnRefused,
+            rtt: Some(Duration::from_millis(1)),
+        };
+        let silent = ConnectResult {
+            state: PortState::Filtered,
+            reason: Reason::NoResponse,
+            rtt: None,
+        };
+        let mut sent = Vec::new();
+        while let Some(p) = ctxs[0].sched.next_probe(0, &g) {
+            g.on_send();
+            sent.push(p);
+        }
+        assert_eq!(sent.len(), 10);
+        for (i, p) in sent.into_iter().enumerate() {
+            let res = if i == 0 { &closed } else { &silent };
+            take_result(&mut ctxs, &mut g, 0, Sent::Probe(p), 0, res, 1_000);
+        }
+        // The nine silent ports go again at try 1, the limit, after the
+        // second's wait a new try number marks.
+        assert_eq!(ctxs[0].sched.next_probe(3_000_000, &g), None);
+        let mut retries = Vec::new();
+        while let Some(p) = ctxs[0].sched.next_probe(4_000_000, &g) {
+            g.on_send();
+            retries.push(p);
+        }
+        assert_eq!(retries.len(), 9);
+        assert!(retries.iter().all(|p| p.tryno == 1));
+        let ping = ctxs[0].sched.take_ping(5_500_000, &g, true);
+        assert_eq!(ping, Some(1), "the closed port is the ping probe");
+        g.on_send();
+        for p in retries {
+            take_result(
+                &mut ctxs,
+                &mut g,
+                0,
+                Sent::Probe(p),
+                3_000_000,
+                &silent,
+                6_000_000,
+            );
+        }
+        assert!(!ctxs[0].noted, "benched while the ping is out");
+        take_result(
+            &mut ctxs,
+            &mut g,
+            0,
+            Sent::Ping,
+            5_000_000,
+            &closed,
+            6_500_000,
+        );
+        assert!(ctxs[0].noted, "the ping's answer ends the host");
+        assert_eq!(ctxs[0].finals.len(), 10, "{:?}", ctxs[0].finals);
+    }
+
+    /// Probes sent before the group learned its RTT time out by what it
+    /// learned, as 7.94 judges each pass by the timeout as it stands
+    /// (`processData`, `scan_engine.cc:2620-2650`): 127.0.0.3's five go at
+    /// once beside 127.0.0.2's first five, which are answered at once, so
+    /// they time out at some 0.1 s, not the initial second, and their
+    /// retries, a second's wait later, end the scan by some 1.2 s, not 2.1.
+    #[tokio::test]
+    async fn probes_sent_before_the_group_learned_time_out_by_it() {
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &[1, 2, 3, 4, 5], 0, 0),
+            ctx(
+                Ipv4Addr::new(127, 0, 0, 2),
+                &(1..=40).collect::<Vec<_>>(),
+                0,
+                0,
+            ),
+        ];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut rate = RateLimiter::new(None, None);
+        let began = Instant::now();
+        run_group(&mut ctxs, &mut group, &mut rate, two_refuses_three_silent).await;
+        let took = began.elapsed();
+        assert_eq!(ctxs[0].finals.len(), 5);
+        assert!(ctxs[0].finals.iter().all(|f| f.1 == PortState::Filtered));
+        assert_eq!(ctxs[1].finals.len(), 40);
+        assert!(took < Duration::from_millis(1600), "took {took:?}");
+    }
+
+    /// 127.0.0.2 refuses every connect at once; any other host is silent.
+    /// Counts nothing, so tests running beside one that counts leave its
+    /// count alone.
+    async fn two_refuses_three_silent(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+        if addr.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)) {
+            ConnectResult {
+                state: PortState::Closed,
+                reason: Reason::ConnRefused,
+                rtt: Some(Duration::from_millis(1)),
+            }
+        } else {
+            silent(addr, timeout).await
+        }
+    }
+
+    /// A global ping's answer folds into its finished host's own timeout
+    /// estimate, which times the next global ping (`scan_engine.cc:1597`,
+    /// `:2694-2711`).
+    #[test]
+    fn a_global_pings_answer_teaches_its_host() {
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[1], 0, 0)];
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let p = ctxs[0].sched.next_probe(0, &g).unwrap();
+        g.on_send();
+        let fast = ConnectResult {
+            state: PortState::Closed,
+            reason: Reason::ConnRefused,
+            rtt: Some(Duration::from_millis(1)),
+        };
+        take_result(&mut ctxs, &mut g, 0, Sent::Probe(p), 0, &fast, 1_000);
+        assert!(ctxs[0].noted);
+        let before = ctxs[0].sched.probe_timeout_us(&g);
+        let slow = ConnectResult {
+            rtt: Some(Duration::from_millis(400)),
+            ..fast
+        };
+        for _ in 0..8 {
+            g.on_send();
+            take_result(&mut ctxs, &mut g, 0, Sent::GlobalPing, 0, &slow, 400_000);
+        }
+        let after = ctxs[0].sched.probe_timeout_us(&g);
+        assert!(after > before, "{before} -> {after}");
+    }
+
     async fn silent(_: SocketAddr, timeout: Duration) -> ConnectResult {
         tokio::time::sleep(timeout).await;
         ConnectResult {
@@ -991,6 +1401,99 @@ mod tests {
             SILENT_PROBES.load(std::sync::atomic::Ordering::SeqCst),
             6,
             "two probes a port"
+        );
+    }
+
+    /// Connects made to port 1 by `port_one_answers`.
+    static PORT_ONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Port 1 refuses at once; every other port is silent.
+    async fn port_one_answers(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+        if addr.port() == 1 {
+            PORT_ONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ConnectResult {
+                state: PortState::Closed,
+                reason: Reason::ConnRefused,
+                rtt: Some(Duration::from_millis(1)),
+            }
+        } else {
+            silent(addr, timeout).await
+        }
+    }
+
+    /// A host that answered once and then went quiet is pinged: port 1,
+    /// its ping probe, is connected to again once 1.25 s pass with no
+    /// answer and ten probes sent (`doAnyPings`, `scan_engine.cc:2340-2351`);
+    /// the answer is timing only, the port reported once.
+    #[tokio::test]
+    async fn a_quiet_host_is_pinged() {
+        let c = cfg((1..=40).collect());
+        let results = connect_scan_with(
+            &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
+            &c,
+            port_one_answers,
+        )
+        .await;
+        let h = &results.hosts[0];
+        assert_eq!(h.ports.len(), 40, "{h:?}");
+        let p1 = h.ports.iter().find(|p| p.number == 1).unwrap();
+        assert_eq!(
+            (p1.state, p1.reason),
+            (PortState::Closed, Reason::ConnRefused)
+        );
+        assert!(
+            PORT_ONE.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the probe and a ping"
+        );
+    }
+
+    /// Connects made to 127.0.0.2 by `two_answers_three_silent`.
+    static TWO_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// 127.0.0.2 refuses every port at once; 127.0.0.3 answers none.
+    async fn two_answers_three_silent(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+        if addr.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)) {
+            TWO_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ConnectResult {
+                state: PortState::Closed,
+                reason: Reason::ConnRefused,
+                rtt: Some(Duration::from_millis(1)),
+            }
+        } else {
+            silent(addr, timeout).await
+        }
+    }
+
+    /// A host that has not answered waits on its probes as long as the
+    /// group's answers take, not the initial second (`probeTimeout`,
+    /// `scan_engine.cc:507-518`); and once the group has been quiet for
+    /// 1.25 s, the finished host that answered is sent a global ping
+    /// (`doAnyPings`, `:2354-2365`). 127.0.0.3's 80 silent probes take some
+    /// 2 s at 100 ms (min-rtt) each, ten at a time, and its retries' second's
+    /// wait; at a second each, some 9 s.
+    #[tokio::test]
+    async fn a_silent_host_learns_from_the_group() {
+        let c = cfg((1..=40).collect());
+        let began = Instant::now();
+        let results = connect_scan_with(
+            &[
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)),
+            ],
+            &c,
+            two_answers_three_silent,
+        )
+        .await;
+        assert_eq!(results.hosts[0].ports.len(), 40);
+        assert_eq!(results.hosts[1].ports.len(), 40);
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(4),
+            "the group's timeout: {took:?}"
+        );
+        assert!(
+            TWO_ANSWERS.load(std::sync::atomic::Ordering::SeqCst) > 40,
+            "a global ping"
         );
     }
 
@@ -1090,14 +1593,14 @@ mod tests {
         // The same events by hand: a timeout, then an untimed answer.
         let mut host = ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0).sched;
         let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
-        let first = host.next_probe(0).unwrap();
+        let first = host.next_probe(0, &g).unwrap();
         g.on_send();
         host.on_timeout(first);
         g.on_timeout();
-        let retry = host.next_probe(0).unwrap();
+        let retry = host.next_probe(0, &g).unwrap();
         g.on_send();
-        host.on_reply_untimed(retry, 1000);
-        g.on_reply_untimed();
+        host.on_reply_untimed(retry, 1000, 1000);
+        g.on_reply_untimed(1000, 1000);
         assert!((ctxs[0].sched.cwnd() - host.cwnd()).abs() < f64::EPSILON);
         assert!((group.cwnd() - g.cwnd()).abs() < f64::EPSILON);
     }

@@ -331,8 +331,8 @@
   {
     "name": "the connect engine starts every clock with the group",
     "file": "crates/sys/src/scan.rs",
-    "old": "    let start = Instant::now();\n    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();",
-    "new": "    let start = Instant::now();\n    for c in ctxs.iter_mut() {\n        c.host.clock.start(hostclock::now());\n    }\n    let mut set: JoinSet<(usize, Probe, i64, ConnectResult)> = JoinSet::new();",
+    "old": "    let start = Instant::now();\n    let mut set: JoinSet<Done> = JoinSet::new();",
+    "new": "    let start = Instant::now();\n    for c in ctxs.iter_mut() {\n        c.host.clock.start(hostclock::now());\n    }\n    let mut set: JoinSet<Done> = JoinSet::new();",
     "cmd": [
       "cargo",
       "test",
@@ -350,8 +350,8 @@
   {
     "name": "the connect engine does not stop a finished host's clock",
     "file": "crates/sys/src/scan.rs",
-    "old": "        if ctx.sched.is_done() {\n            ctx.host.clock.stop(hostclock::now());\n        }",
-    "new": "",
+    "old": "    if ctx.sched.is_done() && !ctx.noted {\n        ctx.noted = true;\n        ctx.host.clock.stop(hostclock::now());\n",
+    "new": "    if ctx.sched.is_done() && !ctx.noted {\n        ctx.noted = true;\n",
     "cmd": [
       "cargo",
       "test",
@@ -485,8 +485,8 @@
   {
     "name": "the connect engine's waits are not bounded by a host's deadline",
     "file": "crates/sys/src/scan.rs",
-    "old": "            earliest_deadline(ctxs),\n            pacing_wait(ctxs, now),\n",
-    "new": "            None::<i64>,\n            pacing_wait(ctxs, now),\n",
+    "old": "            earliest_deadline(ctxs),\n            earliest_expiry(",
+    "new": "            None::<i64>,\n            earliest_expiry(",
     "cmd": [
       "cargo",
       "test",
@@ -1216,8 +1216,8 @@
   {
     "name": "an ICMP-rejected connect is retried like a timeout",
     "file": "crates/sys/src/scan.rs",
-    "old": "            || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);\n",
-    "new": "            || false;\n",
+    "old": "        || (res.state == PortState::Filtered && res.reason != Reason::NoResponse);\n",
+    "new": "        || false;\n",
     "cmd": [
       "cargo",
       "test",
@@ -1273,8 +1273,8 @@
   {
     "name": "an ICMP answer to a retry adjusts the windows",
     "file": "crates/sys/src/scan.rs",
-    "old": "                ctx.sched.on_reply_untimed(probe, rtt_micros(&res));\n                group.on_reply_untimed();\n",
-    "new": "                let now = now_us(start);\n                ctx.sched.on_reply(probe, rtt_micros(&res), sent_us, now);\n                group.on_reply(probe.tryno, sent_us, now);\n",
+    "old": "            ctx.sched.on_reply_untimed(probe, rtt_micros(res), now);\n            group.on_reply_untimed(rtt_micros(res), now);\n",
+    "new": "            ctx.sched.on_reply(probe, rtt_micros(res), sent_us, now);\n            group.on_reply(probe.tryno, rtt_micros(res), sent_us, now);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1311,8 +1311,8 @@
   {
     "name": "an untimed host reply counts toward the growth scale",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1330,8 +1330,8 @@
   {
     "name": "an untimed reply counts toward the growth scale",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self) {\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self) {\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "old": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n        self.lastrcvd_us = now_us;\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n        self.lastrcvd_us = now_us;\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1349,8 +1349,8 @@
   {
     "name": "an untimed host reply grows the window",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.ack(&self.perf, 1.0);\n",
+    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.ack(&self.perf, 1.0);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1368,8 +1368,8 @@
   {
     "name": "a timeout drops the host window",
     "file": "crates/core/src/engine.rs",
-    "old": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.bench.push((probe, false));\n",
-    "new": "        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.timing.drop(self.active.saturating_add(1), &self.perf);\n        self.bench.push((probe, false));\n",
+    "old": "        self.timing.num_updates = self.timing.num_updates.saturating_add(1);\n        self.bench.push((probe, false));\n",
+    "new": "        self.timing.num_updates = self.timing.num_updates.saturating_add(1);\n        self.timing.drop(self.active.saturating_add(1), &self.perf);\n        self.bench.push((probe, false));\n",
     "cmd": [
       "cargo",
       "test",
@@ -1577,8 +1577,8 @@
   {
     "name": "connect scan drops given-up ports",
     "file": "crates/sys/src/scan.rs",
-    "old": "        for port in ctx.sched.take_given_up() {\n",
-    "new": "        for port in Vec::<u16>::new() {\n",
+    "old": "    for port in ctx.sched.take_given_up() {",
+    "new": "    for port in Vec::<u16>::new() {",
     "cmd": [
       "cargo",
       "test",
@@ -1617,8 +1617,8 @@
   {
     "name": "a filtered retry answer adjusts timing",
     "file": "crates/core/src/engine.rs",
-    "old": "            PortState::Filtered => false,\n",
-    "new": "            PortState::Filtered => true,\n",
+    "old": "        if tryno == 0 || noresp_open_scan {\n            return true;\n        }\n        match state {\n            PortState::Filtered => false,\n",
+    "new": "        if tryno == 0 || noresp_open_scan {\n            return true;\n        }\n        match state {\n            PortState::Filtered => true,\n",
     "cmd": [
       "cargo",
       "test",
@@ -1636,8 +1636,8 @@
   {
     "name": "--open is ignored by the timing rule",
     "file": "crates/core/src/engine.rs",
-    "old": "            PortState::Closed => !self.params.defeat_rst_ratelimit,\n",
-    "new": "            PortState::Closed => true,\n",
+    "old": "            PortState::Filtered => false,\n            PortState::Closed => !self.params.defeat_rst_ratelimit,\n            _ => true,\n        }\n    }\n\n    /// Record an answer",
+    "new": "            PortState::Filtered => false,\n            PortState::Closed => true,\n            _ => true,\n        }\n    }\n\n    /// Record an answer",
     "cmd": [
       "cargo",
       "test",
@@ -1674,8 +1674,8 @@
   {
     "name": "an untimed answer raises the try limit",
     "file": "crates/core/src/engine.rs",
-    "old": "        self.active = self.active.saturating_sub(1);\n        self.to.adjust(rtt_us, &self.params);\n",
-    "new": "        self.active = self.active.saturating_sub(1);\n        self.max_successful_tryno = self.max_successful_tryno.max(_probe.tryno);\n        self.to.adjust(rtt_us, &self.params);\n",
+    "old": "        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.to.adjust(rtt_us, &self.params);\n",
+    "new": "        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.max_successful_tryno = self.max_successful_tryno.max(_probe.tryno);\n        self.to.adjust(rtt_us, &self.params);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1712,8 +1712,8 @@
   {
     "name": "the connect scan times every answer",
     "file": "crates/sys/src/scan.rs",
-    "old": "            if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {\n",
-    "new": "            if true || ctx.sched.adjusts_timing(probe.tryno, res.state, false) {\n",
+    "old": "        if ctx.sched.adjusts_timing(probe.tryno, res.state, false) {",
+    "new": "        if true || ctx.sched.adjusts_timing(probe.tryno, res.state, false) {",
     "cmd": [
       "cargo",
       "test",
@@ -1789,8 +1789,8 @@
   {
     "name": "the send delay does not hold a host",
     "file": "crates/core/src/engine.rs",
-    "old": "            if self.delay_ms > 0\n                && self\n",
-    "new": "            if self.delay_ms < 0\n                && self\n",
+    "old": "        self.delay_ms > 0\n            && self\n",
+    "new": "        self.delay_ms < 0\n            && self\n",
     "cmd": [
       "cargo",
       "test",
@@ -1884,7 +1884,7 @@
   {
     "name": "answers are not counted for the send delay",
     "file": "crates/core/src/engine.rs",
-    "old": "        self.count_for_delay(probe.tryno > 0, sent_us, now_us);\n",
+    "old": "        self.count_for_delay(probe.tryno > 0, true, sent_us, now_us);\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -2037,8 +2037,8 @@
   {
     "name": "--min-rate does not pass a host's pacing",
     "file": "crates/sys/src/scan.rs",
-    "old": "                ctx.sched.next_probe_forced(now)\n",
-    "new": "                ctx.sched.next_probe(now)\n",
+    "old": "                ctx.sched.next_probe_forced(now, group)\n",
+    "new": "                ctx.sched.next_probe(now, group)\n",
     "cmd": [
       "cargo",
       "test",
@@ -2129,6 +2129,592 @@
     ],
     "expect": [
       "engine::tests::a_forced_send_passes_every_gate"
+    ]
+  },
+  {
+    "name": "an answered ping counts once",
+    "file": "crates/core/src/engine.rs",
+    "old": "const PING_MAGNIFIER: f64 = 3.0;",
+    "new": "const PING_MAGNIFIER: f64 = 1.0;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_answered_ping_counts_three_times"
+    ]
+  },
+  {
+    "name": "a ping needs no ten probes",
+    "file": "crates/core/src/engine.rs",
+    "old": "            || self.numprobes_sent < self.lastping_sent_numprobes.saturating_add(10)\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_quiet_host_is_pinged"
+    ]
+  },
+  {
+    "name": "a ping needs no quiet since the last answer",
+    "file": "crates/core/src/engine.rs",
+    "old": "            || self.numprobes_sent < self.lastping_sent_numprobes.saturating_add(10)\n            || now_us.saturating_sub(self.lastrcvd_us) <= PING_TIME_US\n",
+    "new": "            || self.numprobes_sent < self.lastping_sent_numprobes.saturating_add(10)\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_quiet_host_is_pinged"
+    ]
+  },
+  {
+    "name": "a ping passes the host's gates unforced",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if !forced && (self.delay_holds(now_us) || !self.may_send(group)) {",
+    "new": "        if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_ping_passes_the_hosts_gates"
+    ]
+  },
+  {
+    "name": "an unanswered ping is no drop toward the delay",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.count_for_delay(true, false, sent_us, now_us);",
+    "new": "        self.count_for_delay(false, false, sent_us, now_us);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_unanswered_ping_is_a_drop"
+    ]
+  },
+  {
+    "name": "an unanswered ping keeps the host's window",
+    "file": "crates/core/src/engine.rs",
+    "old": "            self.timing.drop(self.active, &self.perf);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_unanswered_ping_is_a_drop"
+    ]
+  },
+  {
+    "name": "an unanswered probe counts as good",
+    "file": "crates/core/src/engine.rs",
+    "old": "        } else if answered {\n            self.good_since_boost",
+    "new": "        } else {\n            self.good_since_boost",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::an_unanswered_ping_is_a_drop"
+    ]
+  },
+  {
+    "name": "a host never takes the group's window",
+    "file": "crates/core/src/engine.rs",
+    "old": "        } else if group.timing.num_updates > 1 {",
+    "new": "        } else if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_host_with_no_ping_probe_takes_the_groups_window_after_eighty_probes"
+    ]
+  },
+  {
+    "name": "a host takes the group's window from the first probe",
+    "file": "crates/core/src/engine.rs",
+    "old": "const OWN_TIMING_PROBES: u32 = 80;",
+    "new": "const OWN_TIMING_PROBES: u32 = 0;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_host_with_no_ping_probe_takes_the_groups_window_after_eighty_probes"
+    ]
+  },
+  {
+    "name": "a host with no RTT keeps its initial timeout",
+    "file": "crates/core/src/engine.rs",
+    "old": "        } else if group.to.srtt > 0 {",
+    "new": "        } else if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_host_with_no_rtt_takes_the_groups_timeout"
+    ]
+  },
+  {
+    "name": "an untimed answer leaves the group's estimate",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n",
+    "new": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        let _ = rtt_us;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_host_with_no_rtt_takes_the_groups_timeout"
+    ]
+  },
+  {
+    "name": "a tie takes over the ping probe",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if score > self.ping_score() {",
+    "new": "        if score >= self.ping_score() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_best_scored_answer_is_the_ping_probe"
+    ]
+  },
+  {
+    "name": "a filtered answer may be the ping probe",
+    "file": "crates/core/src/engine.rs",
+    "old": "            PortState::Filtered => false,\n            PortState::Closed => !self.params.defeat_rst_ratelimit,\n            _ => true,\n        }\n    }\n\n    /// Offer",
+    "new": "            PortState::Filtered => true,\n            PortState::Closed => !self.params.defeat_rst_ratelimit,\n            _ => true,\n        }\n    }\n\n    /// Offer",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_best_scored_answer_is_the_ping_probe"
+    ]
+  },
+  {
+    "name": "a worse probe takes over the ping host",
+    "file": "crates/core/src/engine.rs",
+    "old": "            Some((_, old)) if !self.global_ping_out && ping_score >= old => {",
+    "new": "            Some(_) if !self.global_ping_out => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_group_pings_its_best_finished_host"
+    ]
+  },
+  {
+    "name": "a global ping needs no twenty probes",
+    "file": "crates/core/src/engine.rs",
+    "old": "            || self.probes_sent < self.lastping_sent_numprobes.saturating_add(20)\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_group_pings_its_best_finished_host"
+    ]
+  },
+  {
+    "name": "global pings go more than one at a time",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if self.global_ping_out\n            ||",
+    "new": "        if false\n            ||",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_group_pings_its_best_finished_host"
+    ]
+  },
+  {
+    "name": "the connect scan sends no pings",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    send_pings(ctxs, group, rate, start, set, in_flight, connect);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_quiet_host_is_pinged",
+      "scan::tests::a_silent_host_learns_from_the_group"
+    ]
+  },
+  {
+    "name": "the connect scan finds no ping probe",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            ctx.sched.offer_ping(probe.port, CONNECT_PING_SCORE);",
+    "new": "            let _ = CONNECT_PING_SCORE;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_quiet_host_is_pinged",
+      "scan::tests::a_silent_host_learns_from_the_group"
+    ]
+  },
+  {
+    "name": "the connect scan ignores the group's timeout",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    let timeout = ctxs.get(idx).map_or(0, |c| c.sched.probe_timeout_us(group));",
+    "new": "    let timeout = ctxs.get(idx).map_or(0, |c| {\n        c.sched\n            .probe_timeout_us(&GroupScheduler::new(TimingTemplate::Normal, 0, 0))\n    });",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_silent_host_learns_from_the_group",
+      "scan::tests::probes_sent_before_the_group_learned_time_out_by_it"
+    ]
+  },
+  {
+    "name": "the raw scan sends no host pings",
+    "file": "crates/sys/src/group.rs",
+    "old": "                if ctx.sched.take_ping(now_ping, &group, false).is_some() {",
+    "new": "                if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_quiet_raw_host_is_pinged"
+    ]
+  },
+  {
+    "name": "the raw scan finds no ping probe",
+    "file": "crates/sys/src/group.rs",
+    "old": "                                if sched.adjusts_ping(reply.state, noresp_open) {",
+    "new": "                                if false && sched.adjusts_ping(reply.state, noresp_open) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_quiet_raw_host_is_pinged"
+    ]
+  },
+  {
+    "name": "a SYN to an open port scores as any",
+    "file": "crates/sys/src/group.rs",
+    "old": "    } else if flags == nmap_core::headers::tcp::TH_SYN && state == PortState::Open {",
+    "new": "    } else if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::ping_scores_follow_the_probe_kind"
+    ]
+  },
+  {
+    "name": "one UDP payload costs a point",
+    "file": "crates/sys/src/group.rs",
+    "old": "            19 => 20,",
+    "new": "            19 => 19,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::ping_scores_follow_the_probe_kind"
+    ]
+  },
+  {
+    "name": "a raw probe keeps the initial timeout",
+    "file": "crates/sys/src/group.rs",
+    "old": "    let timeout = ctxs.get(idx).map_or(0, |c| c.sched.probe_timeout_us(group));",
+    "new": "    let timeout = ctxs.get(idx).map_or(0, |_| 1_000_000);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_silent_raw_host_learns_from_the_group"
+    ]
+  },
+  {
+    "name": "a connect waits out its own cap",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        expire_in_flight(ctxs, group, &mut in_flight, now_us(start));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_silent_host_learns_from_the_group",
+      "scan::tests::probes_sent_before_the_group_learned_time_out_by_it"
+    ]
+  },
+  {
+    "name": "a group timeout is no update",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_timeout(&mut self) {\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n        self.timing.num_updates = self.timing.num_updates.saturating_add(1);\n    }",
+    "new": "    pub fn on_timeout(&mut self) {\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n    }",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::every_answer_and_timeout_updates_the_group"
+    ]
+  },
+  {
+    "name": "a global ping's answer leaves its host's estimate",
+    "file": "crates/core/src/engine.rs",
+    "old": "    pub fn on_global_ping_reply(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n        self.lastrcvd_us = now_us;\n    }",
+    "new": "    pub fn on_global_ping_reply(&mut self, rtt_us: i64, now_us: i64) {\n        let _ = (rtt_us, now_us);\n    }",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_global_pings_answer_times_the_next"
+    ]
+  },
+  {
+    "name": "a ping that ends a host loses its bench",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            take_given_up(ctx);\n            note_finished(ctx, idx, group);\n            return;\n",
+    "new": "            note_finished(ctx, idx, group);\n            return;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_ping_that_ends_a_host_gives_up_its_bench"
+    ]
+  },
+  {
+    "name": "the connect driver leaves the ping host's estimate",
+    "file": "crates/sys/src/scan.rs",
+    "old": "                ctx.sched.on_global_ping_reply(rtt_micros(res), now);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_global_pings_answer_teaches_its_host"
+    ]
+  },
+  {
+    "name": "the raw scan sends no global ping",
+    "file": "crates/sys/src/group.rs",
+    "old": "                        if group.take_global_ping(now_ping).is_some() {",
+    "new": "                        if false && group.take_global_ping(now_ping).is_some() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_silent_raw_host_learns_from_the_group"
     ]
   }
 ]

@@ -121,7 +121,9 @@ pub struct TimingVals {
     pub num_replies_expected: i32,
     /// Replies actually received.
     pub num_replies_received: i32,
-    /// Count of updates (reply receipts) — diagnostic, mirrors C `num_updates`.
+    /// Timing updates taken, answers and timeouts both (`num_updates`):
+    /// the engine counts each, as 7.94's `ultrascan_adjust_timing` does
+    /// (`scan_engine.cc:1612-1616`); `ack` does not.
     pub num_updates: i32,
 }
 
@@ -165,7 +167,6 @@ impl TimingVals {
     /// single ack (used by group updates in the C for multi-probe responses).
     pub fn ack(&mut self, perf: &PerfVars, scale: f64) {
         self.num_replies_received = self.num_replies_received.saturating_add(1);
-        self.num_updates = self.num_updates.saturating_add(1);
 
         if self.cwnd < f64::from(self.ssthresh) {
             // Slow start: grow by up to `slow_incr` per ack, then don't overshoot

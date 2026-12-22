@@ -524,26 +524,105 @@ narrower *rendering* of the same result.
       `min_rate_passes_the_send_delay`,
       `a_long_scan_delay_does_not_outlast_the_budget`;
       `group::tests::a_long_scan_delay_does_not_outlast_the_budget`.
-- [ ] `scan-engine-timing-pings` (`core::engine`, `sys::scan`,
-      `sys::group`; ports `doAnyPings`, `scan_engine.cc:2333-2364`,
+- [x] `scan-engine-timing-pings` (`core::engine`, `sys::scan`,
+      `sys::group`; ports `doAnyPings`, `scan_engine.cc:2333-2365`,
       `pingprobe_score`, `:1755-1818`, `ultrascan_ping_update`,
-      `:1966-1974`, the global ping in `processData`, `:2700-2720`,
-      `getTiming`, `:1715-1737`, and `probeTimeout`, `:507-518`) — **7.94
-      probes a host that has answered with timing pings, and times a host
-      with no RTT of its own by the group's; the port does neither.** 7.94 keeps the best answered
-      probe as a host's ping probe and resends it when the host has been
-      quiet for 1.25 s after ten probes, and to one host of the group
-      after twenty; an answered ping counts three times toward the window's
-      growth (`ping_magnifier`), an unanswered one is a drop that also
-      counts toward the send delay. It also falls back to the group's
-      window for a host with no ping probe past 80 probes, and keeps
-      `lastrcvd`. A host with no RTT sample takes the group's timeout
-      estimate, learned from every host's answers (`:1598`), where the port
-      keeps the host's initial timeout.
-      Against a target that answers rarely the port may send faster or
-      slower than 7.94; in a group, a silent host waits out the initial
-      timeout where 7.94 uses one learned from the others. Split from
-      `scan-engine-send-delay`. Open.
+      `:1966-1974`, the global ping in `processData`, `:2692-2720`,
+      `getTiming`, `:1715-1737`, and `probeTimeout`, `:507-518`) —
+      **resolved: the port pings as 7.94 does, and times a host with no RTT
+      of its own by the group's.** Each host keeps its best-scored answered
+      probe as its ping probe (`pingprobe_score`, strictly better replaces,
+      under `adjust_ping`'s rule, `:2105-2151`: a connect answer scores 10;
+      a raw TCP one 20 if filtered, 30 for an open SYN, 50 for ports 25,
+      113, 135, 139 and 445, else 60; a UDP one 20 less its payloads, 19
+      raised to 20). A host that has sent ten probes since its last ping
+      and been quiet for 1.25 s, since its last answer and its last ping,
+      is sent its ping probe if the group and the host may send. A finished
+      host with a ping probe becomes the group's ping host if there is none,
+      or if it scores at least as well and no global ping is out
+      (`removeCompletedHosts`, `:1187-1196`); the ping host is sent one
+      global ping at a time after twenty group probes and 1.25 s of quiet,
+      timed by its own estimate, which its answers keep learning
+      (`:1597`, `:2694-2711`). A ping counts in
+      the group's probes, not the host's. An answered ping, whatever it
+      says, is timing only, and grows the windows three times
+      (`ping_magnifier`, `:125`); an unanswered one is a drop for the host
+      and group windows and for the send delay (`ultrascan_adjust_timing`,
+      `:1607-1667`), which now counts an unanswered probe as no good. A
+      host with no ping probe takes the group's window past 80 probes
+      (`getTiming`), and one with no RTT sample takes the group's timeout,
+      learned from every answer, timed or not (`:1598`). Both drivers now
+      time a probe out by its host's timeout as it stands, not as it stood
+      when the probe was sent (`processData`, `:2620-2650`), so probes
+      sent before the group learned its RTT time out by what it learned;
+      a connect's own wait is only a cap, `--max-rtt-timeout` or longer.
+      The raw driver marks a ping by its try code, one of eight past the
+      retry limit, so the capture's port range is eight wider; 7.94 uses a
+      ping bit in its try number and 128 sequence numbers, so where 7.94
+      would tell a very late answer to an old ping from a newer one's, the
+      port may not, once eight pings have gone to the port. Like a probe, a ping is dropped at its
+      timeout and a late answer to it ignored
+      (`synscan-late-reply-no-grace-window`), the raw pings keep no rate
+      (`raw-scan-ignores-rate`), the ping probe starts empty
+      (`scan-engine-discovery-ping-probe`), and a host retired by
+      `--host-timeout` may become the ping host
+      (`scan-engine-timed-out-ping-host`).
+      *Measured* on loopback against 127.0.0.2 behind `-o lo -d 127.0.0.2`
+      rules (removed after; 0 left). D, 300 ports passing 20 probes a
+      burst then 1 a minute: 7.94 sent 617, 646 and 618 probes in 49.3 s,
+      49.2 s and 55.7 s (`-sS`, `-sT`, `-sU`); the port sends 617, 617 and
+      618 in 49.8 s, 49.8 s and 56.2 s, where the previous build sent 580
+      in 3.1 s, calling the 280 unanswered ports filtered after the timing
+      stopped learning. E, 100 ports dropped on 127.0.0.2 scanned with
+      127.0.0.3's closed ports: 200 probes to 127.0.0.2 in 2.0 s and 1.9 s
+      by 7.94, 2.9 s and 2.8 s by the port, which took 21.1 s for each
+      before. The second left is `connect-scan-host-order`: the port
+      fills 127.0.0.2's initial window first, so 127.0.0.3 waits on its
+      timeouts. A scan where one port answers and the rest are dropped
+      measures nothing here: 7.94's `-d2` trace chose a ping probe and a
+      ping host but sent no ping. Tests:
+      `engine::tests::the_best_scored_answer_is_the_ping_probe`,
+      `a_quiet_host_is_pinged`, `a_ping_passes_the_hosts_gates`,
+      `an_answered_ping_counts_three_times`, `an_unanswered_ping_is_a_drop`,
+      `a_host_with_no_ping_probe_takes_the_groups_window_after_eighty_probes`,
+      `a_host_with_no_rtt_takes_the_groups_timeout`,
+      `the_group_pings_its_best_finished_host`,
+      `every_answer_and_timeout_updates_the_group`,
+      `a_global_pings_answer_times_the_next`, `a_global_ping_waits_on_the_last`;
+      `scan::tests::a_quiet_host_is_pinged`,
+      `a_silent_host_learns_from_the_group`,
+      `probes_sent_before_the_group_learned_time_out_by_it`,
+      `a_ping_that_ends_a_host_gives_up_its_bench`,
+      `a_global_pings_answer_teaches_its_host`;
+      `group::tests::ping_scores_follow_the_probe_kind`,
+      `a_quiet_raw_host_is_pinged`, `a_silent_raw_host_learns_from_the_group`.
+      Sabotage entries 111-140 of `tests/differential/m7/sabotage_stepc.json`.
+      Split from `scan-engine-send-delay`.
+- [ ] `scan-engine-timed-out-ping-host` (`sys::scan`, `sys::group`; ports
+      `removeCompletedHosts`, `scan_engine.cc:1118-1205`) — **a host retired
+      by `--host-timeout` can become the group's ping host and be pinged;
+      in 7.94 it never is.** 7.94 moves a timed-out host to the completed
+      list with its probes still counted active, and as `processData` walks
+      only incomplete hosts and the ping host is spared the purge of
+      completed hosts' probes (`:1128-1130`), they stay so: if it becomes
+      the ping host, no
+      global ping goes to it (`:2357`), and none replaces it (`:1191`).
+      The port cancels a retired host's probes, so it may be pinged and
+      replaced like any finished host. Only a group with `--host-timeout`
+      and a host that answered before it timed out. Found in review of
+      `scan-engine-timing-pings`. Open.
+- [ ] `scan-engine-discovery-ping-probe` (`core::engine`; ports
+      `pingprobe_is_appropriate`, `scan_engine.cc:408-435`, and its use,
+      `:474-478`) — **7.94 starts the port scan with the probe host
+      discovery last had answered as a host's ping probe; the port starts
+      with none.** The port's discovery keeps no such probe, so a host
+      that answers none of the scan's probes is never pinged, where 7.94
+      can ping it with, say, the SYN or ACK probe of discovery's `-PS` or
+      `-PA` under `-sS`, or its connect probe under `-sT`
+      (`pingprobe_is_appropriate` keeps no ICMP echo for a port scan,
+      `:430-431`). Such a host's
+      window then falls back to the group's past 80 probes (`getTiming`,
+      `:1723`). Found porting `scan-engine-timing-pings`. Open.
 - [ ] `scan-engine-bench-expire-time` (`core::engine::HostScheduler`; ports
       the bench move in `processData`, `scan_engine.cc:2671-2677`, and
       `probeExpireTime`, `:525-533`) — **the port benches a timed-out probe
@@ -582,7 +661,8 @@ narrower *rendering* of the same result.
       it. Not unit-tested: the mocks bypass libpcap. The OS-detection and
       neighbour-discovery captures are unchanged
       (`osscan-capture-snaplen`).
-- [ ] `connect-scan-host-order` (`sys::scan::launch_ready`; ports
+- [ ] `connect-scan-host-order` (`sys::scan::launch_ready`,
+      `sys::group`; ports
       `doAnyNewProbes`, `scan_engine.cc:2244-2256`, and
       `doAnyOutstandingRetransmits`, `:2478`) — **the connect driver offers
       each send to the first host that can take it, starting from the
@@ -593,8 +673,12 @@ narrower *rendering* of the same result.
       use for a retransmission at a new try number goes out at once, where
       7.94 marks that host's wait (`:2466-2476`) and gives the send to
       another host's probe, keeping the first waiting until a later forced
-      send reaches it or its second ends (`sendOK`, `:552-572`). Older
-      than `scan-engine-send-delay`, found in its review. Open.
+      send reaches it or its second ends (`sendOK`, `:552-572`). The raw
+      driver orders its sends the same way: measuring
+      `scan-engine-timing-pings`, 7.94 sent its first ten SYNs five to each
+      of two hosts, the port all ten to the first, so the second, which
+      answered, waited a second on the first's timeouts. Older than
+      `scan-engine-send-delay`, found in its review. Open.
 - [ ] `osscan-capture-snaplen` (`sys::osscan`, `sys::fpengine`; ports
       `osscan2.cc:410`) — **OS detection captures 65535 bytes a frame;
       7.94 captures 8192.** The same small capture ring that lost port-scan

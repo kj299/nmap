@@ -23,7 +23,7 @@
 use std::collections::VecDeque;
 
 use crate::congestion::{PerfVars, TimingVals};
-use crate::model::PortState;
+use crate::model::{PortState, Protocol};
 use crate::timing::{TimeoutInfo, TimingParams, TimingTemplate};
 
 /// One outstanding probe: a port and which attempt this is (`0` = first try).
@@ -58,9 +58,17 @@ pub struct HostScheduler {
     fresh: VecDeque<u16>,
     /// Probes that timed out and need another attempt.
     retransmit: VecDeque<Probe>,
+    /// Benched probes sent back for another try once the limit rose
+    /// (`retry_stack`, `retransmitBench`, `scan_engine.cc:1933-1945`), each
+    /// already at its new try number. Last in, first out, and free of the
+    /// rate-limit wait, as in 7.94 (`sendNextRetryStackProbe`, `:2212-2230`).
+    retry_stack: Vec<Probe>,
     /// Timed-out probes at the try limit, waiting to learn whether it rises
-    /// (`probe_bench`).
-    bench: Vec<Probe>,
+    /// (`probe_bench`). Marked `true` once benched: a probe at the limit
+    /// is benched as it times out, so only one under it when it timed out
+    /// goes to `retransmit`. (7.94 benches a raw probe only once it has
+    /// expired, up to 10 s later: `scan-engine-bench-expire-time`.)
+    bench: Vec<(Probe, bool)>,
     /// Ports given up on since the driver last asked: resolved with no
     /// answer, their scan's default state theirs.
     given_up: Vec<u16>,
@@ -70,7 +78,63 @@ pub struct HostScheduler {
     resolved: u32,
     /// Total ports to scan.
     total: u32,
+    /// The `-T` level, for the send-delay thresholds.
+    level: u8,
+    /// Whether this is a UDP scan, whose first send delay is 50 ms, not 5.
+    udp: bool,
+    /// The send delay between this host's probes, in ms (`sdn.delayms`):
+    /// `--scan-delay` at first, raised by [`boost_delay`](Self::boost_delay).
+    delay_ms: i64,
+    /// Its ceiling, `--max-scan-delay` for the scan's protocol
+    /// (`sdn.maxdelay`).
+    max_delay_ms: i64,
+    /// When this host last sent a probe (`lastprobe_sent`). 7.94 starts it
+    /// when the host's stats are built (`scan_engine.cc:456`), so the first
+    /// probe waits out the send delay too; the drivers' clocks start then,
+    /// at 0.
+    last_sent_us: Option<i64>,
+    /// When the delay last rose (`sdn.last_boost`), and the answers counted
+    /// as dropped or good since (`droppedRespSinceDelayChanged`,
+    /// `goodRespSinceDelayChanged`).
+    last_boost_us: Option<i64>,
+    dropped_since_boost: u32,
+    good_since_boost: u32,
+    /// Rate-limit detection (`rld`): the highest try number sent through it,
+    /// and, while the host waits before sending a new one, until when.
+    max_tryno_sent: u32,
+    rld_until_us: Option<i64>,
+    /// The host's timing ping probe, the port of its best-scored answer, and
+    /// that score (`target->pingprobe`, `pingprobe_score`,
+    /// `scan_engine.cc:1755-1818`): a probe of the scan's own kind, as
+    /// those are all a port scan's answers can be.
+    ping: Option<(u16, u32)>,
+    /// Scan probes sent, retransmissions included, timing pings not
+    /// (`numprobes_sent`, `scan_engine.cc:2196`, `:2216`, `:2396`).
+    numprobes_sent: u32,
+    /// When the host last answered (`lastrcvd`), and last sent a timing
+    /// ping (`lastping_sent`), and its `numprobes_sent` then
+    /// (`lastping_sent_numprobes`). All start with the host's stats, at
+    /// the drivers' 0 (`scan_engine.cc:456-457`).
+    lastrcvd_us: i64,
+    lastping_sent_us: i64,
+    lastping_sent_numprobes: u32,
 }
+
+/// How long a host waits before first sending a new try number, so a rate
+/// limit has time to let up (`RLD_TIME_MS`, `scan_engine.cc:97`).
+const RLD_TIME_US: i64 = 1_000_000;
+
+/// How long a host, or the whole group, goes unanswered before it is sent a
+/// timing ping (`perf.pingtime`, `scan_engine.cc:126`).
+pub const PING_TIME_US: i64 = 1_250_000;
+
+/// An answered timing ping grows a window as this many answers would
+/// (`perf.ping_magnifier`, `scan_engine.cc:125`).
+const PING_MAGNIFIER: f64 = 3.0;
+
+/// A host that has no ping probe takes the group's window once it has sent
+/// this many probes (`getTiming`, `scan_engine.cc:1723`).
+const OWN_TIMING_PROBES: u32 = 80;
 
 impl HostScheduler {
     /// Build a scheduler for `ports` under a `-T` template. Congestion constants
@@ -96,6 +160,8 @@ impl HostScheduler {
         // At least one attempt; `max_retransmissions` additional tries.
         let max_tries = params.max_retransmissions.saturating_add(1);
         let total = u32::try_from(ports.len()).unwrap_or(u32::MAX);
+        let delay_ms = params.scan_delay_ms.max(0);
+        let max_delay_ms = params.max_tcp_scan_delay_ms;
         HostScheduler {
             perf,
             params,
@@ -106,45 +172,347 @@ impl HostScheduler {
             last_drop_us: None,
             fresh: ports.iter().copied().collect(),
             retransmit: VecDeque::new(),
+            retry_stack: Vec::new(),
             bench: Vec::new(),
             given_up: Vec::new(),
             active: 0,
             resolved: 0,
             total,
+            level: template.level(),
+            udp: false,
+            delay_ms,
+            max_delay_ms,
+            last_sent_us: Some(0),
+            last_boost_us: None,
+            dropped_since_boost: 0,
+            good_since_boost: 0,
+            max_tryno_sent: 0,
+            rld_until_us: None,
+            ping: None,
+            numprobes_sent: 0,
+            lastrcvd_us: 0,
+            lastping_sent_us: 0,
+            lastping_sent_numprobes: 0,
         }
+    }
+
+    /// Set the scan's protocol, which picks the send delay's ceiling
+    /// (`--max-scan-delay`, per protocol) and its first step (`sdn.maxdelay`,
+    /// `boostScanDelay`, `scan_engine.cc:468-470`, `:1904-1915`). TCP unless
+    /// set.
+    #[must_use]
+    pub fn with_protocol(mut self, proto: Protocol) -> Self {
+        self.udp = proto == Protocol::Udp;
+        self.max_delay_ms = match proto {
+            Protocol::Tcp => self.params.max_tcp_scan_delay_ms,
+            Protocol::Udp => self.params.max_udp_scan_delay_ms,
+            Protocol::Sctp => self.params.max_sctp_scan_delay_ms,
+        };
+        self
     }
 
     /// Is there any probe waiting to be sent (fresh port or pending retransmit)?
     fn has_work(&self) -> bool {
-        !self.fresh.is_empty() || !self.retransmit.is_empty()
+        !self.fresh.is_empty() || !self.retransmit.is_empty() || !self.retry_stack.is_empty()
     }
 
-    /// May another probe be launched right now? The port of the congestion gate
-    /// in `HostScanStats::sendOK`: the window must have room
-    /// (`cwnd >= num_probes_active + 0.5`) **and** there must be work to do.
-    /// (The wall-clock scan-delay / rate-limit gates are the driver's job.)
-    pub fn may_send(&self) -> bool {
-        self.timing.cwnd >= f64::from(self.active) + 0.5 && self.has_work()
+    /// The congestion gate of `HostScanStats::sendOK`: the window has room
+    /// (`cwnd >= num_probes_active + 0.5`) **and** there is work to do. The
+    /// clock gates, the send delay and the rate-limit wait, are
+    /// [`next_probe`](Self::next_probe)'s. The window is
+    /// [`send_cwnd`](Self::send_cwnd)'s.
+    pub fn may_send(&self, group: &GroupScheduler) -> bool {
+        self.send_cwnd(group) >= f64::from(self.active) + 0.5 && self.has_work()
     }
 
-    /// Take the next probe to send, or `None` if the gate is closed or there is
-    /// no work. Retransmits are preferred over fresh ports (as in nmap, pending
-    /// retries drain before new ports open). Marks the probe in flight.
-    pub fn next_probe(&mut self) -> Option<Probe> {
-        if !self.may_send() {
-            return None;
+    /// The window a send is held to (`getTiming`, `scan_engine.cc:1718-1737`):
+    /// the host's own while it has a ping probe or has sent under 80 probes;
+    /// after that, the group's once it has been updated more than once, and
+    /// otherwise the initial one. A host nothing has answered so learns from
+    /// the others.
+    pub fn send_cwnd(&self, group: &GroupScheduler) -> f64 {
+        if self.ping.is_some() || self.numprobes_sent < OWN_TIMING_PROBES {
+            self.timing.cwnd
+        } else if group.timing.num_updates > 1 {
+            group.timing.cwnd
+        } else {
+            f64::from(self.perf.host_initial_cwnd)
         }
-        let probe = if let Some(p) = self.retransmit.pop_front() {
+    }
+
+    /// Whether the send delay holds the host at `now_us`: under that long
+    /// since its last probe (`sendOK`, `scan_engine.cc:574-579`).
+    fn delay_holds(&self, now_us: i64) -> bool {
+        self.delay_ms > 0
+            && self
+                .last_sent_us
+                .is_some_and(|l| now_us.saturating_sub(l) < self.delay_ms.saturating_mul(1000))
+    }
+
+    /// When this host's pacing next lets it send, if it is holding the host
+    /// back: the end of a rate-limit wait, or of the send delay since its
+    /// last probe (`sendOK`'s `when`, `scan_engine.cc:562-579`). The driver
+    /// sleeps no later than this.
+    pub fn send_wait_until(&self) -> Option<i64> {
+        if let Some(until) = self.rld_until_us {
+            return Some(until);
+        }
+        if self.delay_ms > 0 {
+            return self
+                .last_sent_us
+                .map(|l| l.saturating_add(self.delay_ms.saturating_mul(1000)));
+        }
+        None
+    }
+
+    /// The send delay now in force, in ms (`sdn.delayms`).
+    pub fn send_delay_ms(&self) -> i64 {
+        self.delay_ms
+    }
+
+    /// Take the next probe to send at `now_us`, or `None` if the host may
+    /// not send yet or has nothing to send; the probe is marked in flight.
+    /// `HostScanStats::sendOK` (`scan_engine.cc:540-590`) in its order:
+    /// - a rate-limit wait holds the host until it ends, and then the
+    ///   waiting retransmission goes at once, past the delay and the window;
+    /// - the send delay holds it until that long after its last probe;
+    /// - the window must have room.
+    ///
+    /// Retransmissions go before benched probes sent back, and those before
+    /// fresh ports (`ultra_scan`'s order, `:2788-2794`). The first time a
+    /// retransmission would carry a try number above any sent yet, the host
+    /// waits a second instead, in case the silence was a rate limit, when
+    /// it has more than one port (`doAnyOutstandingRetransmits`,
+    /// `:2466-2478`).
+    pub fn next_probe(&mut self, now_us: i64, group: &GroupScheduler) -> Option<Probe> {
+        self.take_probe(now_us, false, group)
+    }
+
+    /// As [`next_probe`](Self::next_probe), for a send `--min-rate` forces:
+    /// 7.94's `sendOK` lets it past the rate-limit wait, the send delay and
+    /// the window (`scan_engine.cc:552-560`). A retransmission at a new try
+    /// number still marks the wait, and the next forced send ends it, as
+    /// `doAnyOutstandingRetransmits` does (`:2466-2478`).
+    pub fn next_probe_forced(&mut self, now_us: i64, group: &GroupScheduler) -> Option<Probe> {
+        self.take_probe(now_us, true, group)
+    }
+
+    fn take_probe(&mut self, now_us: i64, forced: bool, group: &GroupScheduler) -> Option<Probe> {
+        if let Some(until) = self.rld_until_us {
+            if now_us < until && !forced {
+                return None;
+            }
+            self.rld_until_us = None;
+            if let Some(p) = self.retransmit.pop_front() {
+                return Some(self.launch(p, now_us));
+            }
+        }
+        if forced {
+            if !self.has_work() {
+                return None;
+            }
+        } else {
+            if self.delay_holds(now_us) {
+                return None;
+            }
+            if !self.may_send(group) {
+                return None;
+            }
+        }
+        let probe = if let Some(&p) = self.retransmit.front() {
+            if p.tryno > self.max_tryno_sent && self.total > 1 {
+                self.max_tryno_sent = p.tryno;
+                self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));
+                if !forced {
+                    return None;
+                }
+                // `--min-rate` still sends this pass: 7.94's retry stack and
+                // new probes pass `sendOK` on it (`scan_engine.cc:2245-2271`),
+                // and with neither, its next pass, at once, sends the
+                // retransmission past the wait (`:2466-2475`). (In a group,
+                // 7.94 would first offer the send to the other hosts'
+                // probes: `connect-scan-host-order`.)
+                if let Some(p) = self.retry_stack.pop() {
+                    p
+                } else if let Some(port) = self.fresh.pop_front() {
+                    Probe { port, tryno: 0 }
+                } else {
+                    self.rld_until_us = None;
+                    self.retransmit.pop_front()?
+                }
+            } else {
+                self.retransmit.pop_front()?
+            }
+        } else if let Some(p) = self.retry_stack.pop() {
             p
         } else {
-            // has_work() guaranteed a fresh port if the retransmit queue is empty.
+            // has_work() guaranteed a fresh port if both retry queues are empty.
             Probe {
                 port: self.fresh.pop_front()?,
                 tryno: 0,
             }
         };
+        Some(self.launch(probe, now_us))
+    }
+
+    /// Mark `probe` in flight, sent at `now_us` (`probeSent`), and count it
+    /// (`numprobes_sent`).
+    fn launch(&mut self, probe: Probe, now_us: i64) -> Probe {
         self.active = self.active.saturating_add(1);
-        Some(probe)
+        self.last_sent_us = Some(now_us);
+        self.numprobes_sent = self.numprobes_sent.saturating_add(1);
+        probe
+    }
+
+    /// Take a timing ping to send at `now_us`, if one is due: the port of
+    /// the host's ping probe, marked in flight. `doAnyPings`
+    /// (`scan_engine.cc:2340-2351`): the host has a ping probe, waits out
+    /// no rate limit, has sent ten probes since its last ping, and neither
+    /// answered nor pinged for 1.25 s; and its `sendOK` passes, as for a
+    /// probe ([`next_probe`](Self::next_probe)), or at once when
+    /// `--min-rate` forces a send (`forced`). The group's gate is the
+    /// driver's. A ping is no scan probe: it resolves no port and leaves
+    /// the probe count (`sendPingProbe`, `:2285-2317`).
+    pub fn take_ping(&mut self, now_us: i64, group: &GroupScheduler, forced: bool) -> Option<u16> {
+        let (port, _) = self.ping?;
+        if self.rld_until_us.is_some()
+            || self.numprobes_sent < self.lastping_sent_numprobes.saturating_add(10)
+            || now_us.saturating_sub(self.lastrcvd_us) <= PING_TIME_US
+            || now_us.saturating_sub(self.lastping_sent_us) <= PING_TIME_US
+        {
+            return None;
+        }
+        if !forced && (self.delay_holds(now_us) || !self.may_send(group)) {
+            return None;
+        }
+        self.active = self.active.saturating_add(1);
+        self.last_sent_us = Some(now_us);
+        self.lastping_sent_us = now_us;
+        self.lastping_sent_numprobes = self.numprobes_sent;
+        Some(port)
+    }
+
+    /// Record the answer to a timing ping seen at `now_us`
+    /// (`ultrascan_ping_update`, `scan_engine.cc:1966-1974`): its RTT folds
+    /// into the timeout estimate, and it grows the window as three answers
+    /// would (`ping_magnifier`, `:1610`); it counts as a good answer toward
+    /// the send delay.
+    pub fn on_ping_reply(&mut self, rtt_us: i64, sent_us: i64, now_us: i64) {
+        debug_assert!(self.active > 0, "ping reply with no probe in flight");
+        self.active = self.active.saturating_sub(1);
+        self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        self.timing.ack(&self.perf, PING_MAGNIFIER);
+        self.count_for_delay(false, true, sent_us, now_us);
+        self.settle();
+    }
+
+    /// The group's global ping to this host, finished, was answered at
+    /// `now_us` after `rtt_us`: the RTT folds into the host's own timeout
+    /// estimate (`ultrascan_ping_update` → `ultrascan_adjust_timeouts`,
+    /// `scan_engine.cc:1591-1601`, `:1966-1974`), which times the next
+    /// global ping (`:2694-2711`). The host's windows are not read again.
+    pub fn on_global_ping_reply(&mut self, rtt_us: i64, now_us: i64) {
+        self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
+    }
+
+    /// Record that a timing ping sent at `sent_us` went unanswered: a drop
+    /// (`ultrascan_adjust_timing`, `scan_engine.cc:1622-1631`), which
+    /// collapses the window, once per batch, and counts toward the send
+    /// delay. Taken as 7.94 marks it timed out (`markProbeTimedout`,
+    /// `:1672-1681`), the probe already out of flight.
+    pub fn on_ping_timeout(&mut self, sent_us: i64, now_us: i64) {
+        debug_assert!(self.active > 0, "ping timeout with no probe in flight");
+        self.active = self.active.saturating_sub(1);
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        if self.last_drop_us.is_none_or(|d| sent_us > d) {
+            self.timing.drop(self.active, &self.perf);
+            self.last_drop_us = Some(now_us);
+        }
+        self.count_for_delay(true, false, sent_us, now_us);
+        self.settle();
+    }
+
+    /// Whether an answer in `state` may make its probe the host's ping
+    /// probe: 7.94's `adjust_ping` (`scan_engine.cc:2105-2151`). Not a
+    /// filtered answer, an ICMP error that may be rate limited, nor a closed
+    /// one under `defeat_rst_ratelimit` (`--open`), unless silence means
+    /// open in the scan (`noresp_open_scan`). Whatever the try.
+    pub fn adjusts_ping(&self, state: PortState, noresp_open_scan: bool) -> bool {
+        if noresp_open_scan {
+            return true;
+        }
+        match state {
+            PortState::Filtered => false,
+            PortState::Closed => !self.params.defeat_rst_ratelimit,
+            _ => true,
+        }
+    }
+
+    /// Offer an answered probe of `port`, scored `score` by its kind
+    /// (`pingprobe_score`), as the host's ping probe: it becomes so if it
+    /// scores above the one the host has, or the host has none
+    /// (`pingprobe_is_better`, `scan_engine.cc:2174-2184`).
+    pub fn offer_ping(&mut self, port: u16, score: u32) {
+        if score > self.ping_score() {
+            self.ping = Some((port, score));
+        }
+    }
+
+    /// The port of the host's ping probe, if it has one.
+    pub fn ping_port(&self) -> Option<u16> {
+        self.ping.map(|p| p.0)
+    }
+
+    /// The score of the host's ping probe, 0 if it has none (`PS_NONE`).
+    pub fn ping_score(&self) -> u32 {
+        self.ping.map_or(0, |p| p.1)
+    }
+
+    /// Raise the send delay (`HostScanStats::boostScanDelay`,
+    /// `scan_engine.cc:1904-1915`): from none to 5 ms (50 for UDP), else
+    /// doubled, to at most a second, and never past `--max-scan-delay`; a
+    /// delay already a second or more is left. The counts start over.
+    fn boost_delay(&mut self, now_us: i64) {
+        if self.delay_ms < 1000 {
+            self.delay_ms = if self.delay_ms == 0 {
+                if self.udp {
+                    50
+                } else {
+                    5
+                }
+            } else {
+                self.delay_ms.saturating_mul(2).min(1000)
+            };
+        }
+        self.delay_ms = self.delay_ms.min(self.max_delay_ms);
+        self.last_boost_us = Some(now_us);
+        self.dropped_since_boost = 0;
+        self.good_since_boost = 0;
+    }
+
+    /// Count an answer toward the send delay, and raise it if drops have
+    /// grown too many (`ultrascan_adjust_timing`, `scan_engine.cc:1641-1667`):
+    /// an answered retransmission sent since the last raise is a drop, any
+    /// other answer good; so is an unanswered timing ping, and a drop sent
+    /// before the last raise counts for nothing. Past ten drops making over
+    /// 30% of the count (40% at `-T4` and up), the delay rises.
+    fn count_for_delay(&mut self, is_drop: bool, answered: bool, sent_us: i64, now_us: i64) {
+        if is_drop && self.last_boost_us.is_none_or(|b| sent_us > b) {
+            self.dropped_since_boost = self.dropped_since_boost.saturating_add(1);
+        } else if answered {
+            self.good_since_boost = self.good_since_boost.saturating_add(1);
+        }
+        let bad = f64::from(self.dropped_since_boost);
+        let good = f64::from(self.good_since_boost);
+        let threshold = if self.level >= 4 { 0.40 } else { 0.30 };
+        if self.dropped_since_boost > 10 && bad / (bad + good) > threshold {
+            self.boost_delay(now_us);
+        }
     }
 
     /// Record a reply to an in-flight probe, sent at `sent_us` and seen at
@@ -162,13 +530,23 @@ impl HostScheduler {
         let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         if probe.tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
             self.timing.drop(in_flight, &self.perf);
             self.last_drop_us = Some(now_us);
         }
         self.timing.ack(&self.perf, 1.0);
+        self.count_for_delay(probe.tryno > 0, true, sent_us, now_us);
         self.to.adjust(rtt_us, &self.params);
-        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);
+        self.lastrcvd_us = now_us;
+        // An answered try above any before raises the try limit; past try 3
+        // (4 at `-T4` and up) it raises the send delay too (`:2157-2170`).
+        if probe.tryno > self.max_successful_tryno {
+            self.max_successful_tryno = probe.tryno;
+            if self.max_successful_tryno > if self.level >= 4 { 4 } else { 3 } {
+                self.boost_delay(now_us);
+            }
+        }
         self.resolved = self.resolved.saturating_add(1);
         self.settle();
     }
@@ -191,18 +569,20 @@ impl HostScheduler {
         }
     }
 
-    /// Record an answer that resolves the port and folds its RTT into the
-    /// timeout estimate (`ultrascan_adjust_timeouts`) but leaves the
+    /// Record an answer, seen at `now_us`, that resolves the port and folds
+    /// its RTT into the timeout estimate (`ultrascan_adjust_timeouts`, which
+    /// also marks the host answered, `lastrcvd`) but leaves the
     /// congestion window alone: an ICMP error answering a retransmission,
     /// which 7.94 does not let adjust timing, as such errors are often rate
     /// limited (RFC 1812; `scan_engine.cc:2107-2118`). Nor does it count
     /// toward the window's growth scale or raise the try limit: 7.94 does
     /// both only in the branch it skips here (`scan_engine.cc:1612-1616`,
     /// `:2154-2160`).
-    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64) {
+    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {
         debug_assert!(self.active > 0, "reply with no probe in flight");
         self.active = self.active.saturating_sub(1);
         self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
         self.resolved = self.resolved.saturating_add(1);
         self.settle();
     }
@@ -218,7 +598,8 @@ impl HostScheduler {
         debug_assert!(self.active > 0, "timeout with no probe in flight");
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
-        self.bench.push(probe);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        self.bench.push((probe, false));
         self.settle();
     }
 
@@ -247,22 +628,31 @@ impl HostScheduler {
         }
         let (maxval, capped) = self.allowed_tryno();
         let mut waiting = Vec::new();
-        for p in std::mem::take(&mut self.bench) {
+        for (p, held) in std::mem::take(&mut self.bench) {
             if p.tryno < maxval {
-                self.retransmit.push_back(Probe {
-                    port: p.port,
-                    tryno: p.tryno.saturating_add(1),
-                });
+                // A timeout under the limit is retransmitted
+                // (`doAnyOutstandingRetransmits`); a benched one goes back by
+                // the retry stack (`retransmitBench`).
+                if held {
+                    self.retry_stack.push(Probe {
+                        port: p.port,
+                        tryno: p.tryno.saturating_add(1),
+                    });
+                } else {
+                    self.retransmit.push_back(Probe {
+                        port: p.port,
+                        tryno: p.tryno.saturating_add(1),
+                    });
+                }
             } else {
-                waiting.push(p);
+                waiting.push((p, true));
             }
         }
-        let may_increase =
-            !capped && (self.active > 0 || !self.fresh.is_empty() || !self.retransmit.is_empty());
+        let may_increase = !capped && (self.active > 0 || self.has_work());
         if may_increase {
             self.bench = waiting;
         } else {
-            for p in waiting {
+            for (p, _) in waiting {
                 self.resolved = self.resolved.saturating_add(1);
                 self.given_up.push(p.port);
             }
@@ -275,9 +665,19 @@ impl HostScheduler {
         std::mem::take(&mut self.given_up)
     }
 
-    /// The current per-probe timeout in microseconds (the estimator's `timeout`).
-    pub fn probe_timeout_us(&self) -> i64 {
-        self.to.timeout
+    /// The current per-probe timeout in microseconds (`probeTimeout`,
+    /// `scan_engine.cc:507-518`): the host's estimate once it has an RTT
+    /// sample, else the group's once that has one, else the host's initial
+    /// timeout. A host that has not answered so waits as long as the others
+    /// answer in.
+    pub fn probe_timeout_us(&self, group: &GroupScheduler) -> i64 {
+        if self.to.srtt > 0 {
+            self.to.timeout
+        } else if group.to.srtt > 0 {
+            group.to.timeout
+        } else {
+            self.to.timeout
+        }
     }
 
     /// Probes in flight right now.
@@ -310,23 +710,64 @@ impl HostScheduler {
 #[derive(Clone, Debug)]
 pub struct GroupScheduler {
     perf: PerfVars,
+    params: TimingParams,
     timing: TimingVals,
+    /// The group's RTT / timeout estimate, from every host's answers
+    /// (`gstats->to`, `scan_engine.cc:1598`).
+    to: TimeoutInfo,
     /// Total probes in flight across all hosts in the group.
     active: u32,
     /// When the group window last dropped (`gstats->timing.last_drop`).
     last_drop_us: Option<i64>,
+    /// Probes sent by the group, timing pings included (`probes_sent`).
+    probes_sent: u64,
+    /// When any host last answered (`gstats->lastrcvd`), and the group last
+    /// sent a global ping (`lastping_sent`), and its `probes_sent` then.
+    lastrcvd_us: i64,
+    lastping_sent_us: i64,
+    lastping_sent_numprobes: u64,
+    /// The finished host global pings go to, by the driver's index, and the
+    /// score of its ping probe (`gstats->pinghost`).
+    pinghost: Option<(usize, u32)>,
+    /// Whether a global ping is in flight: the ping host's only probe, as
+    /// it has finished (`pinghost->num_probes_active`).
+    global_ping_out: bool,
 }
 
 impl GroupScheduler {
     /// A fresh group window under a `-T` template (`cwnd = group_initial_cwnd`).
     pub fn new(template: TimingTemplate, min_parallelism: u32, max_parallelism: u32) -> Self {
+        Self::with_params(
+            template,
+            TimingParams::for_template(template),
+            min_parallelism,
+            max_parallelism,
+        )
+    }
+
+    /// Like [`new`](Self::new) with the scan's resolved timing parameters,
+    /// whose RTT-timeout bounds the group's timeout estimate keeps to.
+    pub fn with_params(
+        template: TimingTemplate,
+        params: TimingParams,
+        min_parallelism: u32,
+        max_parallelism: u32,
+    ) -> Self {
         let perf = PerfVars::new(template, min_parallelism, max_parallelism);
         let timing = TimingVals::new_group(&perf);
         GroupScheduler {
             perf,
+            params,
             timing,
+            to: TimeoutInfo::new(&params),
             active: 0,
             last_drop_us: None,
+            probes_sent: 0,
+            lastrcvd_us: 0,
+            lastping_sent_us: 0,
+            lastping_sent_numprobes: 0,
+            pinghost: None,
+            global_ping_out: false,
         }
     }
 
@@ -343,19 +784,26 @@ impl GroupScheduler {
         self.timing.cwnd >= f64::from(self.active) + 0.5
     }
 
-    /// Account a probe launched into the group.
+    /// Account a probe launched into the group, a host's timing ping
+    /// included (`probes_sent`, `scan_engine.cc:2197`, `:2316`).
     pub fn on_send(&mut self) {
         self.active = self.active.saturating_add(1);
+        self.probes_sent = self.probes_sent.saturating_add(1);
     }
 
     /// A reply resolved a probe of try `tryno`, sent at `sent_us` and seen at
-    /// `now_us`, somewhere in the group: free a slot; drop the window
+    /// `now_us` after `rtt_us`, somewhere in the group: its RTT folds into
+    /// the group's timeout estimate (`ultrascan_adjust_timeouts`,
+    /// `scan_engine.cc:1591-1601`); free a slot; drop the window
     /// **gently** (`drop_group`, `cwnd /= 2`) if it answered a retransmission
     /// sent since the last drop; and grow it (`scan_engine.cc:1612-1640`).
-    pub fn on_reply(&mut self, tryno: u32, sent_us: i64, now_us: i64) {
+    pub fn on_reply(&mut self, tryno: u32, rtt_us: i64, sent_us: i64, now_us: i64) {
+        self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
         let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         if tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
             self.timing.drop_group(in_flight, &self.perf);
             self.last_drop_us = Some(now_us);
@@ -363,9 +811,13 @@ impl GroupScheduler {
         self.timing.ack(&self.perf, 1.0);
     }
 
-    /// An answer that frees its slot without growing the group window: an ICMP
-    /// error answering a retransmission (`HostScheduler::on_reply_untimed`).
-    pub fn on_reply_untimed(&mut self) {
+    /// An answer, seen at `now_us` after `rtt_us`, that frees its slot and
+    /// folds into the group's timeout estimate without growing the group
+    /// window: an ICMP error answering a retransmission
+    /// (`HostScheduler::on_reply_untimed`).
+    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {
+        self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
         self.active = self.active.saturating_sub(1);
     }
 
@@ -375,6 +827,115 @@ impl GroupScheduler {
     pub fn on_timeout(&mut self) {
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+    }
+
+    /// A host's timing ping was answered at `now_us` after `rtt_us`
+    /// (`ultrascan_ping_update`, `scan_engine.cc:1966-1974`): the RTT
+    /// folds into the group's estimate, and the window grows as three
+    /// answers would (`ping_magnifier`, `:1610`).
+    pub fn on_ping_reply(&mut self, rtt_us: i64, now_us: i64) {
+        self.to.adjust(rtt_us, &self.params);
+        self.lastrcvd_us = now_us;
+        self.active = self.active.saturating_sub(1);
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        self.timing.ack(&self.perf, PING_MAGNIFIER);
+    }
+
+    /// A host's timing ping sent at `sent_us` went unanswered: a drop, which
+    /// halves the group window once per batch (`ultrascan_adjust_timing`,
+    /// `scan_engine.cc:1622-1631`), the probe already out of flight as
+    /// `markProbeTimedout` leaves it (`:1672-1681`).
+    pub fn on_ping_timeout(&mut self, sent_us: i64, now_us: i64) {
+        self.active = self.active.saturating_sub(1);
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        if self.last_drop_us.is_none_or(|d| sent_us > d) {
+            self.timing.drop_group(self.active, &self.perf);
+            self.last_drop_us = Some(now_us);
+        }
+    }
+
+    /// A host, by the driver's `idx`, has finished, its ping probe scored
+    /// `ping_score` (0 for none): it becomes the ping host if there is none
+    /// and it has a ping probe, or if the ping host has no global ping in
+    /// flight and its probe scores no higher (`removeCompletedHosts`,
+    /// `scan_engine.cc:1187-1196`).
+    pub fn host_finished(&mut self, idx: usize, ping_score: u32) {
+        if ping_score == 0 {
+            return;
+        }
+        match self.pinghost {
+            None => self.pinghost = Some((idx, ping_score)),
+            Some((_, old)) if !self.global_ping_out && ping_score >= old => {
+                self.pinghost = Some((idx, ping_score));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The ping host, by the driver's index.
+    pub fn pinghost(&self) -> Option<usize> {
+        self.pinghost.map(|p| p.0)
+    }
+
+    /// Take a global ping to send at `now_us`, if one is due, returning the
+    /// ping host's index; the driver sends it the host's ping probe, the
+    /// group's gate already passed. `doAnyPings` (`scan_engine.cc:2354-2365`):
+    /// there is a ping host, with no global ping in flight; the group has
+    /// sent twenty probes since the last; and no host has answered, nor has
+    /// the group pinged, for 1.25 s. The ping is counted sent and in flight
+    /// here: the driver does not also call [`on_send`](Self::on_send).
+    pub fn take_global_ping(&mut self, now_us: i64) -> Option<usize> {
+        let (idx, _) = self.pinghost?;
+        if self.global_ping_out
+            || self.probes_sent < self.lastping_sent_numprobes.saturating_add(20)
+            || now_us.saturating_sub(self.lastrcvd_us) <= PING_TIME_US
+            || now_us.saturating_sub(self.lastping_sent_us) <= PING_TIME_US
+        {
+            return None;
+        }
+        self.active = self.active.saturating_add(1);
+        self.probes_sent = self.probes_sent.saturating_add(1);
+        self.global_ping_out = true;
+        self.lastping_sent_us = now_us;
+        self.lastping_sent_numprobes = self.probes_sent;
+        Some(idx)
+    }
+
+    /// The global ping was answered at `now_us` after `rtt_us`: as for a
+    /// host's ping ([`on_ping_reply`](Self::on_ping_reply)). The ping
+    /// host's own estimate takes the RTT too
+    /// ([`HostScheduler::on_global_ping_reply`]).
+    pub fn on_global_ping_reply(&mut self, rtt_us: i64, now_us: i64) {
+        self.global_ping_out = false;
+        self.on_ping_reply(rtt_us, now_us);
+    }
+
+    /// The global ping sent at `sent_us` outlived the ping host's timeout
+    /// (`processData`, `scan_engine.cc:2694-2720`): a drop, taken with the
+    /// ping still in flight, as `ultrascan_ping_update` destroys it after.
+    pub fn on_global_ping_timeout(&mut self, sent_us: i64, now_us: i64) {
+        self.global_ping_out = false;
+        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
+        self.timing.num_updates = self.timing.num_updates.saturating_add(1);
+        if self.last_drop_us.is_none_or(|d| sent_us > d) {
+            self.timing.drop_group(self.active, &self.perf);
+            self.last_drop_us = Some(now_us);
+        }
+        self.active = self.active.saturating_sub(1);
+    }
+
+    /// The group's probe timeout in microseconds, its estimate's.
+    pub fn probe_timeout_us(&self) -> i64 {
+        self.to.timeout
+    }
+
+    /// The longest a probe timeout may grow, `--max-rtt-timeout`, in
+    /// microseconds.
+    pub fn max_probe_timeout_us(&self) -> i64 {
+        self.params.max_rtt_timeout_ms.saturating_mul(1000)
     }
 
     /// `n` probes in the group were cancelled, as `destroyOutstandingProbe`
@@ -461,6 +1022,13 @@ impl RateLimiter {
         }
     }
 
+    /// When `--min-rate` next forces a send (µs since start), if it is set:
+    /// the driver wakes no later than this, as 7.94's `UltraScanInfo::sendOK`
+    /// cuts its wait to `send_no_later_than` (`scan_engine.cc:1065-1070`).
+    pub fn must_send_at(&self) -> Option<i64> {
+        (self.min_rate_add != 0).then_some(self.send_no_later_than)
+    }
+
     /// The pacing verdict at `now_us` — the port of the rate branches of
     /// `sendOK`. `--max-rate` too-early wins over everything; then `--min-rate`
     /// behind-schedule forces a send; otherwise defer to congestion control.
@@ -501,6 +1069,22 @@ fn rate_interval_us(rate: Option<f64>) -> i64 {
 mod tests {
     use super::*;
 
+    /// A group with nothing in it: its window untouched, its estimate
+    /// unsampled.
+    fn lone() -> GroupScheduler {
+        GroupScheduler::new(TimingTemplate::Normal, 0, 0)
+    }
+
+    /// The next probe, the clock stepped past any send delay or rate-limit
+    /// wait: the tests here are about what is sent, not when.
+    fn take(s: &mut HostScheduler) -> Option<Probe> {
+        let now = s
+            .send_wait_until()
+            .unwrap_or_else(|| s.last_sent_us.unwrap_or(0));
+        s.next_probe(now, &lone())
+            .or_else(|| s.rld_until_us.and_then(|u| s.next_probe(u, &lone())))
+    }
+
     fn sched(nports: u16) -> HostScheduler {
         let ports: Vec<u16> = (1..=nports).collect();
         HostScheduler::new(&ports, TimingTemplate::Normal)
@@ -512,7 +1096,7 @@ mod tests {
         // = 10 probes in flight before it closes.
         let mut s = sched(50);
         let mut sent = 0;
-        while let Some(_p) = s.next_probe() {
+        while let Some(_p) = take(&mut s) {
             sent += 1;
             if sent > 100 {
                 break;
@@ -520,14 +1104,14 @@ mod tests {
         }
         assert_eq!(sent, 10, "cwnd=10 gate should allow exactly 10 in flight");
         assert_eq!(s.in_flight(), 10);
-        assert!(!s.may_send(), "gate closed at cwnd");
+        assert!(!s.may_send(&lone()), "gate closed at cwnd");
     }
 
     #[test]
     fn reply_frees_a_slot_and_grows_cwnd() {
         let mut s = sched(50);
         s.timing_expected_seed();
-        let p = s.next_probe().unwrap();
+        let p = take(&mut s).unwrap();
         let before = s.cwnd();
         s.on_reply(p, 5_000, 0, 5_000);
         assert_eq!(s.in_flight(), 0);
@@ -542,10 +1126,10 @@ mod tests {
     fn untimed_reply_resolves_without_touching_cwnd() {
         let mut s = sched(50);
         s.timing_expected_seed();
-        let p = s.next_probe().unwrap();
-        let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us());
+        let p = take(&mut s).unwrap();
+        let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us(&lone()));
         let expected = s.timing.num_replies_expected;
-        s.on_reply_untimed(p, 5_000);
+        s.on_reply_untimed(p, 5_000, 0);
         assert_eq!(
             s.timing.num_replies_expected, expected,
             "no growth-scale count, as ultrascan_adjust_timing is skipped"
@@ -553,12 +1137,12 @@ mod tests {
         assert_eq!(s.in_flight(), 0);
         assert_eq!(s.resolved(), 1);
         assert!((s.cwnd() - cwnd).abs() < f64::EPSILON, "cwnd unchanged");
-        assert_ne!(s.probe_timeout_us(), timeout, "the RTT still counts");
+        assert_ne!(s.probe_timeout_us(&lone()), timeout, "the RTT still counts");
 
         let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         g.on_send();
         let (gcwnd, gexpected) = (g.cwnd(), g.timing.num_replies_expected);
-        g.on_reply_untimed();
+        g.on_reply_untimed(100, 0);
         assert_eq!(g.in_flight(), 0);
         assert_eq!(g.timing.num_replies_expected, gexpected);
         assert!(
@@ -575,14 +1159,14 @@ mod tests {
     fn a_silent_port_gets_two_tries() {
         let mut s = HostScheduler::new(&[80], TimingTemplate::Normal);
         assert!(s.max_tries > 2, "-T3 allows ten retransmissions");
-        let first = s.next_probe().unwrap();
+        let first = take(&mut s).unwrap();
         s.on_timeout(first);
         assert!(s.take_given_up().is_empty());
-        let retry = s.next_probe().expect("a second try");
+        let retry = take(&mut s).expect("a second try");
         assert_eq!(retry.tryno, 1);
         s.on_timeout(retry);
         assert_eq!(s.take_given_up(), vec![80], "given up after two tries");
-        assert!(s.next_probe().is_none());
+        assert!(take(&mut s).is_none());
         assert_eq!(s.resolved(), 1);
         assert!(s.is_done());
     }
@@ -593,17 +1177,17 @@ mod tests {
     #[test]
     fn an_answered_retry_raises_the_limit_and_frees_the_bench() {
         let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         assert_eq!((a1.tryno, b1.tryno), (1, 1));
         s.on_timeout(a1);
         assert!(s.take_given_up().is_empty(), "b1 in flight could raise it");
         assert!(!s.is_done());
         s.on_reply(b1, 1_000, 10, 1_010);
         assert!(s.take_given_up().is_empty());
-        let a2 = s.next_probe().expect("port 1 tried a third time");
+        let a2 = take(&mut s).expect("port 1 tried a third time");
         assert_eq!((a2.port, a2.tryno), (1, 2));
         s.on_timeout(a2);
         assert_eq!(s.take_given_up(), vec![1]);
@@ -620,10 +1204,10 @@ mod tests {
             ..TimingParams::for_template(TimingTemplate::Normal)
         };
         let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_reply(b1, 1_000, 10, 1_010);
         s.on_timeout(a1);
         assert_eq!(s.take_given_up(), vec![1], "capped at try 1");
@@ -634,9 +1218,607 @@ mod tests {
             ..TimingParams::for_template(TimingTemplate::Normal)
         };
         let mut s = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
-        let p = s.next_probe().unwrap();
+        let p = take(&mut s).unwrap();
         s.on_timeout(p);
         assert_eq!(s.take_given_up(), vec![1], "--max-retries 0: one try");
+    }
+
+    /// `--scan-delay` spaces a host's probes (`sendOK`,
+    /// `scan_engine.cc:574-579`), and says when the host may send again.
+    #[test]
+    fn a_send_delay_spaces_a_hosts_probes() {
+        let params = TimingParams {
+            scan_delay_ms: 20,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
+        assert_eq!(
+            s.send_wait_until(),
+            Some(20_000),
+            "the first probe waits too"
+        );
+        assert!(s.next_probe(19_999, &lone()).is_none());
+        assert!(s.next_probe(20_000, &lone()).is_some());
+        assert!(s.next_probe(39_999, &lone()).is_none(), "too soon");
+        assert_eq!(s.send_wait_until(), Some(40_000));
+        assert!(s.next_probe(40_000, &lone()).is_some());
+    }
+
+    /// The first time a host would retransmit at a try number above any it
+    /// has sent, it waits a second instead, in case the silence was a rate
+    /// limit; then that retransmission goes when the wait ends, and a second
+    /// one at the same try number does not wait
+    /// (`doAnyOutstandingRetransmits`, `scan_engine.cc:2466-2478`; `sendOK`,
+    /// `:562-572`). A one-port host never waits.
+    #[test]
+    fn a_new_try_number_waits_a_second() {
+        let params = TimingParams {
+            scan_delay_ms: 2_000,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 0);
+        let a = s.next_probe(2_000_000, &lone()).unwrap();
+        let b = s.next_probe(4_000_000, &lone()).unwrap();
+        s.on_timeout(a);
+        s.on_timeout(b);
+        assert!(s.next_probe(6_000_000, &lone()).is_none(), "waits instead");
+        assert_eq!(s.send_wait_until(), Some(7_000_000));
+        assert!(s.next_probe(6_999_999, &lone()).is_none());
+        let a1 = s.next_probe(7_000_000, &lone()).expect("the wait is over");
+        assert_eq!(a1.tryno, 1);
+        assert!(
+            s.next_probe(7_000_000, &lone()).is_none(),
+            "the delay holds again"
+        );
+        let b1 = s
+            .next_probe(9_000_000, &lone())
+            .expect("no second wait for try 1");
+        assert_eq!(b1.tryno, 1);
+
+        let mut one = HostScheduler::new(&[1], TimingTemplate::Normal);
+        let p = one.next_probe(0, &lone()).unwrap();
+        one.on_timeout(p);
+        assert_eq!(
+            one.next_probe(1, &lone()).map(|p| p.tryno),
+            Some(1),
+            "one port: no wait"
+        );
+    }
+
+    /// When the wait ends the retransmission goes even if the window has
+    /// shrunk meanwhile (`sendOK` returns before its window test,
+    /// `scan_engine.cc:562-572`).
+    #[test]
+    fn the_end_of_a_wait_passes_the_window() {
+        let mut s = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal);
+        let a = s.next_probe(0, &lone()).unwrap();
+        let _b = s.next_probe(0, &lone()).unwrap();
+        s.on_timeout(a);
+        assert!(s.next_probe(10, &lone()).is_none(), "waits");
+        // As a drop during the wait might leave it: full with b in flight.
+        s.timing.cwnd = 1.0;
+        let a1 = s
+            .next_probe(1_000_010, &lone())
+            .expect("sent past the window");
+        assert_eq!((a1.port, a1.tryno), (a.port, 1));
+        assert!(
+            s.next_probe(1_000_010, &lone()).is_none(),
+            "the window holds again"
+        );
+    }
+
+    /// A send `--min-rate` forces passes the send delay, the window and the
+    /// rate-limit wait (`sendOK`, `scan_engine.cc:552-560`). A new try
+    /// number still marks the wait, but the forced send goes to a fresh port
+    /// instead, as 7.94's new probes do; the next forced send ends the wait,
+    /// and with nothing else to send the retransmission goes at once.
+    #[test]
+    fn a_forced_send_passes_every_gate() {
+        let params = TimingParams {
+            scan_delay_ms: 1_000,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2, 3], TimingTemplate::Normal, params, 0, 0);
+        assert!(s.next_probe(0, &lone()).is_none(), "the delay holds");
+        let a = s.next_probe_forced(0, &lone()).expect("past the delay");
+        s.timing.cwnd = 0.0;
+        let _b = s.next_probe_forced(1, &lone()).expect("past the window");
+        s.on_timeout(a);
+        let c = s
+            .next_probe_forced(2, &lone())
+            .expect("a fresh port instead");
+        assert_eq!((c.port, c.tryno), (3, 0));
+        assert_eq!(s.rld_until_us, Some(1_000_002), "the wait is marked");
+        let a1 = s.next_probe_forced(3, &lone()).expect("past the wait");
+        assert_eq!((a1.port, a1.tryno), (a.port, 1));
+        assert_eq!(s.rld_until_us, None);
+
+        // With nothing else to send, the retransmission goes at once.
+        let mut t = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (p, _q) = (
+            t.next_probe(0, &lone()).unwrap(),
+            t.next_probe(0, &lone()).unwrap(),
+        );
+        t.on_timeout(p);
+        assert!(t.retry_stack.is_empty() && t.fresh.is_empty());
+        let p1 = t
+            .next_probe_forced(1, &lone())
+            .expect("no wait, nothing else to send");
+        assert_eq!((p1.port, p1.tryno), (p.port, 1));
+        assert_eq!((t.rld_until_us, t.max_tryno_sent), (None, 1));
+
+        // A benched probe goes before a fresh port, and the wait the forced
+        // send marked holds an unforced call (no send delay here).
+        let mut u = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal);
+        let (p, _q) = (
+            u.next_probe(0, &lone()).unwrap(),
+            u.next_probe(0, &lone()).unwrap(),
+        );
+        u.on_timeout(p);
+        u.retry_stack.push(Probe { port: 9, tryno: 2 });
+        let r = u
+            .next_probe_forced(1, &lone())
+            .expect("the benched probe instead");
+        assert_eq!((r.port, r.tryno), (9, 2));
+        assert_eq!(u.rld_until_us, Some(1_000_001));
+        assert!(u.next_probe(2, &lone()).is_none(), "held by the wait");
+        let f = u.next_probe_forced(2, &lone()).expect("forced past it");
+        assert_eq!((f.port, f.tryno), (p.port, 1));
+    }
+
+    /// A probe sent back from the bench at a new try number does not wait:
+    /// 7.94's retry stack skips rate-limit detection
+    /// (`sendNextRetryStackProbe`, `scan_engine.cc:2212-2230`).
+    #[test]
+    fn a_benched_probe_skips_the_wait() {
+        let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
+        s.on_timeout(a);
+        s.on_timeout(b);
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
+        s.on_timeout(a1);
+        s.on_reply(b1, 1_000, 10, 1_010);
+        let now = s.last_sent_us.unwrap();
+        let a2 = s.next_probe(now, &lone()).expect("no wait for try 2");
+        assert_eq!((a2.port, a2.tryno), (1, 2));
+        assert_eq!(s.rld_until_us, None);
+    }
+
+    /// Answer `n` retransmissions sent at `sent_us`, each a drop for the send
+    /// delay (`scan_engine.cc:1648-1649`).
+    fn answer_retries(s: &mut HostScheduler, n: u32, sent_us: i64) {
+        for _ in 0..n {
+            let p = take(s).unwrap();
+            s.on_reply(
+                Probe { tryno: 1, ..p },
+                100,
+                sent_us,
+                sent_us.saturating_add(100),
+            );
+        }
+    }
+
+    /// Past ten drops making over 30% of the answers since the delay last
+    /// rose, it rises: from none to 5 ms, then doubled, never past
+    /// `--max-scan-delay` (`scan_engine.cc:1655-1667`, `:1904-1915`). A drop
+    /// sent before the last rise counts as good.
+    #[test]
+    fn drops_raise_the_send_delay() {
+        let mut s = sched(200);
+        answer_retries(&mut s, 10, 10);
+        assert_eq!(s.send_delay_ms(), 0, "ten drops are not enough");
+        answer_retries(&mut s, 1, 10);
+        assert_eq!(s.send_delay_ms(), 5, "eleven are");
+        // Sent before that rise: good answers, not drops.
+        answer_retries(&mut s, 11, 5);
+        assert_eq!(s.send_delay_ms(), 5);
+        answer_retries(&mut s, 10, 1_000_000);
+        assert_eq!(s.send_delay_ms(), 5, "ten drops of 21 are not enough");
+        answer_retries(&mut s, 1, 1_000_000);
+        assert_eq!(s.send_delay_ms(), 10, "eleven of 22 are: doubled");
+
+        // -T4: 40%, not 30%; and a 10 ms ceiling.
+        let ports: Vec<u16> = (1..=200).collect();
+        let mut t = HostScheduler::new(&ports, TimingTemplate::Aggressive);
+        for _ in 0..17 {
+            let p = take(&mut t).unwrap();
+            t.on_reply(p, 100, 10, 110);
+        }
+        answer_retries(&mut t, 11, 10);
+        assert_eq!(t.send_delay_ms(), 0, "11 of 28 is under 40%");
+        answer_retries(&mut t, 1, 10);
+        assert_eq!(t.send_delay_ms(), 5, "12 of 29 is over");
+        for _ in 0..2 {
+            answer_retries(&mut t, 11, 1_000_000);
+            t.last_boost_us = Some(0);
+        }
+        assert_eq!(t.send_delay_ms(), 10, "capped by --max-scan-delay");
+    }
+
+    /// UDP starts at 50 ms, and has its own ceiling (`scan_engine.cc:466-470`).
+    #[test]
+    fn udp_send_delay_starts_at_fifty() {
+        let mut s = HostScheduler::new(&(1..=50).collect::<Vec<_>>(), TimingTemplate::Normal)
+            .with_protocol(Protocol::Udp);
+        answer_retries(&mut s, 11, 10);
+        assert_eq!(s.send_delay_ms(), 50);
+
+        let params = TimingParams {
+            max_udp_scan_delay_ms: 60,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let ports: Vec<u16> = (1..=50).collect();
+        for (proto, want) in [(Protocol::Udp, 60), (Protocol::Tcp, 10)] {
+            let mut s = HostScheduler::with_params(&ports, TimingTemplate::Normal, params, 0, 0)
+                .with_protocol(proto);
+            answer_retries(&mut s, 11, 10);
+            answer_retries(&mut s, 11, 1_000_000_000);
+            assert_eq!(s.send_delay_ms(), want, "{proto:?}");
+        }
+    }
+
+    /// The best-scored answer is the ping probe, strictly better replacing
+    /// it (`pingprobe_is_better`, `scan_engine.cc:1813-1818`), under
+    /// `adjust_ping`'s rule (`:2105-2151`).
+    #[test]
+    fn the_best_scored_answer_is_the_ping_probe() {
+        let mut s = sched(3);
+        assert_eq!((s.ping_port(), s.ping_score()), (None, 0));
+        s.offer_ping(80, 30);
+        assert_eq!(s.ping_port(), Some(80));
+        s.offer_ping(81, 30);
+        assert_eq!(s.ping_port(), Some(80), "a tie keeps the first");
+        s.offer_ping(82, 60);
+        assert_eq!((s.ping_port(), s.ping_score()), (Some(82), 60));
+        s.offer_ping(83, 20);
+        assert_eq!(s.ping_port(), Some(82), "a worse one is no change");
+        // `adjust_ping`: no filtered answer, nor a closed one under `--open`,
+        // where silence is not open; any answer where it is.
+        assert!(s.adjusts_ping(PortState::Open, false));
+        assert!(s.adjusts_ping(PortState::Closed, false));
+        assert!(!s.adjusts_ping(PortState::Filtered, false));
+        assert!(s.adjusts_ping(PortState::Filtered, true));
+        let mut params = TimingParams::for_template(TimingTemplate::Normal);
+        params.defeat_rst_ratelimit = true;
+        let o = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
+        assert!(!o.adjusts_ping(PortState::Closed, false));
+        assert!(o.adjusts_ping(PortState::Closed, true));
+        assert!(o.adjusts_ping(PortState::Open, false));
+    }
+
+    #[test]
+    fn a_quiet_host_is_pinged() {
+        let g = lone();
+        let mut s = sched(40);
+        // Answered at 1 ms, which makes port 1 its ping probe.
+        let p = s.next_probe(0, &g).unwrap();
+        s.on_reply(p, 1_000, 0, 1_000);
+        s.offer_ping(p.port, 60);
+        // Eight more probes, nine in all: one too few.
+        for _ in 0..8 {
+            s.next_probe(0, &g).unwrap();
+        }
+        assert_eq!(s.numprobes_sent, 9);
+        assert_eq!(s.take_ping(5_000_000, &g, false), None, "nine are too few");
+        s.next_probe(0, &g).unwrap();
+        assert_eq!(
+            s.take_ping(1_251_000, &g, false),
+            None,
+            "1.25 s, not past it"
+        );
+        let active = s.in_flight();
+        assert_eq!(s.take_ping(1_251_001, &g, false), Some(1));
+        assert_eq!(s.in_flight(), active + 1, "a ping is in flight");
+        assert_eq!(s.numprobes_sent, 10, "and is no scan probe");
+        // The next waits for ten more probes and another 1.25 s.
+        s.numprobes_sent = 19;
+        assert_eq!(s.take_ping(5_000_000, &g, false), None, "nine since");
+        s.numprobes_sent = 20;
+        assert_eq!(s.take_ping(2_501_001, &g, false), None, "pinged 1.25 s ago");
+        assert_eq!(s.take_ping(2_501_002, &g, false), Some(1));
+        // An answer restarts the quiet time. (The window cleared, as by the
+        // answers to what is in flight.)
+        s.numprobes_sent = 30;
+        s.active = 0;
+        let q = s.next_probe(3_000_000, &g).unwrap();
+        s.on_reply(q, 1_000, 3_000_000, 3_001_000);
+        assert_eq!(s.take_ping(4_251_000, &g, false), None);
+        assert_eq!(s.take_ping(4_251_001, &g, false), Some(1));
+        // A host with no ping probe is never pinged.
+        let mut none = sched(40);
+        none.numprobes_sent = 20;
+        assert_eq!(none.take_ping(9_000_000, &g, false), None);
+    }
+
+    #[test]
+    fn a_ping_passes_the_hosts_gates() {
+        let g = lone();
+        let quiet = |params: TimingParams| {
+            let mut s = HostScheduler::with_params(
+                &(1..=40).collect::<Vec<_>>(),
+                TimingTemplate::Normal,
+                params,
+                0,
+                0,
+            );
+            s.ping = Some((1, 60));
+            s.numprobes_sent = 10;
+            s
+        };
+        let normal = TimingParams::for_template(TimingTemplate::Normal);
+        // The send delay holds a ping as a probe, and `--min-rate` forces it.
+        let mut delayed = quiet(TimingParams {
+            scan_delay_ms: 2_000,
+            ..normal
+        });
+        delayed.last_sent_us = Some(1_000_000);
+        assert_eq!(delayed.take_ping(2_000_000, &g, false), None);
+        assert_eq!(delayed.take_ping(2_000_000, &g, true), Some(1));
+        // A rate-limit wait holds it, forced or not.
+        let mut waiting = quiet(normal);
+        waiting.rld_until_us = Some(9_000_000);
+        assert_eq!(waiting.take_ping(2_000_000, &g, true), None);
+        // A full window, or no work left, holds it.
+        let mut full = quiet(normal);
+        full.active = 10;
+        assert_eq!(full.take_ping(2_000_000, &g, false), None);
+        let mut idle = quiet(normal);
+        idle.fresh.clear();
+        idle.active = 1;
+        assert_eq!(idle.take_ping(2_000_000, &g, false), None);
+        assert_eq!(quiet(normal).take_ping(2_000_000, &g, false), Some(1));
+    }
+
+    #[test]
+    fn an_answered_ping_counts_three_times() {
+        let mut g = lone();
+        let mut s = sched(20);
+        s.ping = Some((1, 60));
+        s.numprobes_sent = 10;
+        let before = s.cwnd();
+        assert_eq!(s.take_ping(2_000_000, &g, false), Some(1));
+        g.on_send();
+        let gbefore = g.cwnd();
+        s.on_ping_reply(4_000, 2_000_000, 2_004_000);
+        g.on_ping_reply(4_000, 2_004_000);
+        // Slow start, one answer of one expected: `slow_incr` (1), three times.
+        assert!((s.cwnd() - (before + 3.0)).abs() < 1e-9, "{}", s.cwnd());
+        assert!((g.cwnd() - (gbefore + 3.0)).abs() < 1e-9, "{}", g.cwnd());
+        assert_eq!((s.in_flight(), g.in_flight()), (0, 0));
+        assert_eq!(s.lastrcvd_us, 2_004_000);
+        assert_eq!(g.lastrcvd_us, 2_004_000);
+        assert_eq!(s.good_since_boost, 1);
+        assert_eq!(s.resolved(), 0, "a ping resolves no port");
+        assert!(s.to.srtt > 0 && g.to.srtt > 0, "its RTT counts");
+    }
+
+    #[test]
+    fn an_unanswered_ping_is_a_drop() {
+        let mut g = lone();
+        let mut s = sched(20);
+        for _ in 0..4 {
+            let p = s.next_probe(0, &g).unwrap();
+            g.on_send();
+            s.on_reply(p, 100, 0, 100);
+            g.on_reply(0, 100, 0, 100);
+        }
+        assert!(s.cwnd() > 10.0 && g.cwnd() > 10.0);
+        let gcwnd = g.cwnd();
+        s.ping = Some((1, 60));
+        s.numprobes_sent = 10;
+        assert_eq!(s.take_ping(2_000_000, &g, false), Some(1));
+        g.on_send();
+        s.on_ping_timeout(2_000_000, 3_000_000);
+        g.on_ping_timeout(2_000_000, 3_000_000);
+        assert!((s.cwnd() - 1.0).abs() < 1e-9, "the host's window collapses");
+        assert!((g.cwnd() - gcwnd / 2.0).abs() < 1e-9, "the group's halves");
+        assert_eq!(s.dropped_since_boost, 1, "a drop toward the send delay");
+        assert_eq!(s.good_since_boost, 4);
+        assert_eq!((s.in_flight(), g.in_flight()), (0, 0));
+        // A ping sent before the last drop is no second drop: the windows
+        // stay (`scan_engine.cc:1622-1631`).
+        s.timing.cwnd = 5.0;
+        let gcwnd = g.cwnd();
+        s.active = 1;
+        g.on_send();
+        s.on_ping_timeout(2_500_000, 3_200_000);
+        g.on_ping_timeout(2_500_000, 3_200_000);
+        assert!((s.cwnd() - 5.0).abs() < 1e-9, "the host's window stays");
+        assert!((g.cwnd() - gcwnd).abs() < 1e-9, "the group's stays");
+        assert_eq!(s.dropped_since_boost, 2, "still a drop toward the delay");
+        // A ping sent before the last raise counts for nothing.
+        s.boost_delay(4_000_000);
+        s.active = 1;
+        s.on_ping_timeout(3_500_000, 5_000_000);
+        assert_eq!((s.dropped_since_boost, s.good_since_boost), (0, 0));
+    }
+
+    #[test]
+    fn a_host_with_no_ping_probe_takes_the_groups_window_after_eighty_probes() {
+        let mut g = lone();
+        let mut s = sched(200);
+        // The group has not been updated twice: past 80 probes, the
+        // initial window.
+        s.timing.cwnd = 30.0;
+        s.numprobes_sent = 79;
+        assert!((s.send_cwnd(&g) - 30.0).abs() < 1e-9, "its own under 80");
+        s.numprobes_sent = 80;
+        assert!((s.send_cwnd(&g) - 10.0).abs() < 1e-9, "the initial window");
+        g.on_send();
+        g.on_timeout();
+        assert!(
+            (s.send_cwnd(&g) - 10.0).abs() < 1e-9,
+            "one update is too few"
+        );
+        for _ in 0..3 {
+            g.on_send();
+            g.on_reply(0, 100, 0, 100);
+        }
+        assert!((s.send_cwnd(&g) - g.cwnd()).abs() < 1e-9, "the group's");
+        assert!(g.cwnd() > 10.0);
+        s.ping = Some((1, 60));
+        assert!(
+            (s.send_cwnd(&g) - 30.0).abs() < 1e-9,
+            "with a ping, its own"
+        );
+        // And it gates the send.
+        let mut t = sched(200);
+        t.numprobes_sent = 80;
+        t.active = 10;
+        assert!(t.may_send(&g), "the group's window has room");
+        assert!(!t.may_send(&lone()), "the initial one has not");
+    }
+
+    #[test]
+    fn a_host_with_no_rtt_takes_the_groups_timeout() {
+        let mut g = lone();
+        let s = sched(5);
+        assert_eq!(s.probe_timeout_us(&g), 1_000_000, "neither has a sample");
+        g.on_send();
+        g.on_reply(0, 50_000, 0, 50_000);
+        let gto = g.probe_timeout_us();
+        assert!(gto < 1_000_000);
+        assert_eq!(s.probe_timeout_us(&g), gto, "the group's");
+        g.on_send();
+        g.on_reply_untimed(60_000, 60_000);
+        assert_ne!(g.probe_timeout_us(), gto, "an untimed answer still counts");
+        let mut t = sched(5);
+        let p = t.next_probe(0, &g).unwrap();
+        t.on_reply(p, 200_000, 0, 200_000);
+        assert_eq!(
+            t.probe_timeout_us(&g),
+            t.to.timeout,
+            "its own once it has one"
+        );
+        assert_ne!(t.probe_timeout_us(&g), g.probe_timeout_us());
+    }
+
+    /// Every answer and every timeout, a ping's included, is an update of
+    /// the group's window (`ultrascan_adjust_timing`,
+    /// `scan_engine.cc:1612-1616`), which `getTiming` reads (`:1731`).
+    #[test]
+    fn every_answer_and_timeout_updates_the_group() {
+        let mut g = lone();
+        let mut n = 0;
+        let mut step = |g: &mut GroupScheduler, f: &dyn Fn(&mut GroupScheduler), what: &str| {
+            g.on_send();
+            f(g);
+            n += 1;
+            assert_eq!(g.timing.num_updates, n, "{what}");
+        };
+        step(&mut g, &|g| g.on_reply(0, 100, 0, 100), "an answer");
+        step(&mut g, &|g| g.on_timeout(), "a timeout");
+        step(&mut g, &|g| g.on_ping_reply(100, 100), "a ping's answer");
+        step(&mut g, &|g| g.on_ping_timeout(0, 100), "a ping's timeout");
+        g.host_finished(0, 60);
+        for _ in 0..20 {
+            g.on_send();
+            g.on_timeout();
+            n += 1;
+        }
+        assert_eq!(g.take_global_ping(5_000_000), Some(0));
+        g.on_global_ping_timeout(5_000_000, 6_000_000);
+        assert_eq!(g.timing.num_updates, n + 1, "a global ping's timeout");
+    }
+
+    /// A global ping's answer folds into its finished host's own timeout
+    /// estimate, which times the next global ping (`scan_engine.cc:1597`,
+    /// `:2694-2711`).
+    #[test]
+    fn a_global_pings_answer_times_the_next() {
+        let g = lone();
+        let mut s = sched(1);
+        let p = s.next_probe(0, &g).unwrap();
+        s.on_reply(p, 2_000, 0, 2_000);
+        let before = s.probe_timeout_us(&g);
+        for _ in 0..8 {
+            s.on_global_ping_reply(400_000, 3_000_000);
+        }
+        assert!(s.probe_timeout_us(&g) > before, "it learns the slower RTT");
+        assert_eq!(s.lastrcvd_us, 3_000_000);
+    }
+
+    /// The group pings again only past 1.25 s since its last ping, however
+    /// long since its last answer (`scan_engine.cc:2358-2361`).
+    #[test]
+    fn a_global_ping_waits_on_the_last() {
+        let mut g = lone();
+        g.host_finished(0, 60);
+        for _ in 0..20 {
+            g.on_send();
+            g.on_timeout();
+        }
+        g.lastping_sent_us = 1_000_000;
+        assert_eq!(g.take_global_ping(2_250_000), None, "1.25 s, not past it");
+        assert_eq!(g.take_global_ping(2_250_001), Some(0));
+    }
+
+    #[test]
+    fn the_group_pings_its_best_finished_host() {
+        let mut g = lone();
+        g.host_finished(0, 0);
+        assert_eq!(g.pinghost(), None, "no ping probe, no ping host");
+        g.host_finished(1, 30);
+        assert_eq!(g.pinghost(), Some(1));
+        g.host_finished(2, 20);
+        assert_eq!(g.pinghost(), Some(1), "a worse probe is no change");
+        g.host_finished(3, 30);
+        assert_eq!(g.pinghost(), Some(3), "a probe as good takes over");
+        // Twenty probes since the last, and 1.25 s of silence.
+        for _ in 0..19 {
+            g.on_send();
+            g.on_timeout();
+        }
+        assert_eq!(g.take_global_ping(2_000_000), None, "nineteen are too few");
+        g.on_send();
+        g.on_timeout();
+        assert_eq!(g.take_global_ping(1_250_000), None, "1.25 s, not past it");
+        assert_eq!(g.take_global_ping(1_250_001), Some(3));
+        assert_eq!(g.in_flight(), 1);
+        // One at a time; and the ping host stays while one is out.
+        for _ in 0..20 {
+            g.on_send();
+            g.on_timeout();
+        }
+        assert_eq!(g.take_global_ping(9_000_000), None, "one in flight");
+        g.host_finished(4, 60);
+        assert_eq!(g.pinghost(), Some(3));
+        g.on_global_ping_reply(5_000, 1_255_001);
+        assert_eq!(g.in_flight(), 0);
+        g.host_finished(4, 60);
+        assert_eq!(g.pinghost(), Some(4));
+        assert_eq!(g.take_global_ping(9_000_000), Some(4));
+        let cwnd = g.cwnd();
+        g.on_global_ping_timeout(9_000_000, 10_000_000);
+        assert!((g.cwnd() - cwnd / 2.0).abs() < 1e-9, "a drop");
+        assert_eq!(g.in_flight(), 0);
+        for _ in 0..19 {
+            g.on_send();
+            g.on_timeout();
+        }
+        assert_eq!(
+            g.take_global_ping(20_000_000),
+            None,
+            "19 since, the ping not one"
+        );
+    }
+
+    /// An answer to a try above 3 (4 at `-T4` and up), the highest yet,
+    /// raises the send delay (`scan_engine.cc:2157-2170`).
+    #[test]
+    fn a_high_answered_try_raises_the_send_delay() {
+        for (template, low, high) in [
+            (TimingTemplate::Normal, 3, 4),
+            (TimingTemplate::Aggressive, 4, 5),
+        ] {
+            let mut s = HostScheduler::new(&[1, 2, 3], template);
+            let p = take(&mut s).unwrap();
+            s.on_reply(Probe { tryno: low, ..p }, 100, 0, 100);
+            assert_eq!(s.send_delay_ms(), 0, "{template:?}: try {low}");
+            let p = take(&mut s).unwrap();
+            s.on_reply(Probe { tryno: high, ..p }, 100, 0, 100);
+            assert_eq!(s.send_delay_ms(), 5, "{template:?}: try {high}");
+        }
     }
 
     /// 7.94's `adjust_timing` rule (`scan_engine.cc:2107-2133`): a first
@@ -668,14 +1850,14 @@ mod tests {
     #[test]
     fn an_untimed_answer_leaves_the_try_limit() {
         let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
-        let (a, b) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a, b) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a);
         s.on_timeout(b);
-        let (a1, b1) = (s.next_probe().unwrap(), s.next_probe().unwrap());
+        let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a1);
-        s.on_reply_untimed(b1, 1_000);
+        s.on_reply_untimed(b1, 1_000, 0);
         assert_eq!(s.take_given_up(), vec![1], "no third try for port 1");
-        assert!(s.next_probe().is_none());
+        assert!(take(&mut s).is_none());
         assert!(s.is_done());
     }
 
@@ -685,14 +1867,14 @@ mod tests {
     fn a_timeout_leaves_the_window() {
         let mut s = sched(50);
         let mut probes = Vec::new();
-        while let Some(p) = s.next_probe() {
+        while let Some(p) = take(&mut s) {
             probes.push(p);
         }
         let expected = s.timing.num_replies_expected;
         s.on_timeout(probes[0]);
         assert_eq!(s.cwnd(), 10.0, "no drop for a timeout");
         assert_eq!(s.timing.num_replies_expected, expected.saturating_add(1));
-        assert!(s.may_send(), "the slot is free again");
+        assert!(s.may_send(&lone()), "the slot is free again");
     }
 
     /// An answered retransmission is a drop: the window collapses to
@@ -704,7 +1886,7 @@ mod tests {
         let mut s = sched(50);
         s.timing_expected_seed();
         let mut probes = Vec::new();
-        while let Some(p) = s.next_probe() {
+        while let Some(p) = take(&mut s) {
             probes.push(p);
         }
         // Retries sent at 100 and 200; the first answer drops at 300.
@@ -735,7 +1917,7 @@ mod tests {
         // A first try never drops.
         let mut t = sched(50);
         t.timing_expected_seed();
-        let p = t.next_probe().unwrap();
+        let p = take(&mut t).unwrap();
         let c = t.cwnd();
         t.on_reply(p, 100, 0, 100);
         assert!(t.cwnd() > c);
@@ -748,7 +1930,7 @@ mod tests {
         while !s.is_done() {
             guard += 1;
             assert!(guard < 10_000, "scheduler failed to converge");
-            if let Some(p) = s.next_probe() {
+            if let Some(p) = take(&mut s) {
                 s.on_reply(p, 4_000, 0, 4_000);
             }
         }
@@ -766,7 +1948,7 @@ mod tests {
         while !s.is_done() {
             guard += 1;
             assert!(guard < 1_000_000, "did not converge");
-            if let Some(p) = s.next_probe() {
+            if let Some(p) = take(&mut s) {
                 if i.is_multiple_of(2) {
                     s.on_timeout(p);
                 } else {
@@ -783,7 +1965,7 @@ mod tests {
     fn probe_timeout_starts_at_template_initial() {
         let s = sched(1);
         // -T3 initial RTT timeout is 1000 ms = 1_000_000 µs.
-        assert_eq!(s.probe_timeout_us(), 1_000_000);
+        assert_eq!(s.probe_timeout_us(&lone()), 1_000_000);
     }
 
     #[test]
@@ -841,12 +2023,12 @@ mod tests {
         // An answered retransmission: drop_group, cwnd 10 -> max(1, 10/2) = 5
         // and ssthresh max(10 / 1.5, 2) = 6, then one ack (scale 2/1) up to
         // ssthresh.
-        g.on_reply(1, 100, 300);
+        g.on_reply(1, 100, 100, 300);
         assert_eq!(g.cwnd(), 6.0);
         assert_eq!(g.timing.ssthresh, 6);
         assert_eq!(g.in_flight(), 9);
         // Sent before that drop: no second one, so the window grows on.
-        g.on_reply(1, 200, 400);
+        g.on_reply(1, 100, 200, 400);
         assert!(g.cwnd() > 6.0);
         assert_eq!(g.timing.ssthresh, 6);
         // A timeout frees its slot and leaves the window.

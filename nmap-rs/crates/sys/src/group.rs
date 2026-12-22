@@ -44,7 +44,21 @@ use crate::capture::{AsyncCapture, CaptureFailed, PacketSource};
 use crate::rawio::RawSender;
 
 const DEFAULT_TTL: u8 = 64;
+
+/// How many try numbers past the scan's own a timing ping may carry, so that
+/// its answer is told from a scan probe's and from an earlier ping's to the
+/// same port: ping `n` carries `max_retries + 1 + n % PING_CODES`. 7.94 marks
+/// a ping with a flag beside a 7-bit sequence number in the same field
+/// (`tryno_t`, `scan_engine.h:142-148`).
+pub const PING_CODES: u32 = 8;
 const CAPTURE_CAPACITY: usize = 4096;
+/// Bytes captured per frame, as 7.94's port scan asks for
+/// (`scan_engine_raw.cc:869`): headers are all a reply is matched on, and a
+/// short snap length keeps the kernel's capture ring from filling. At 65535
+/// libpcap's default ring holds about 30 frames, and a burst of replies
+/// overran it (`raw-scan-capture-snaplen`).
+#[cfg(feature = "pcap")]
+const SCAN_SNAPLEN: i32 = 256;
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 
 /// An IP family the engine scans, implemented by its address type ([`Ipv4Addr`],
@@ -212,6 +226,24 @@ pub trait RawScanKind {
     ) -> Option<GroupReply<A>>;
     /// The `(state, reason)` for a port that never answered (this scan's default).
     fn default_final(&self) -> (PortState, Reason);
+    /// How good a timing ping a probe of `dport` makes, having been answered
+    /// with `state` (`pingprobe_score`, `scan_engine.cc:1755-1810`).
+    fn ping_score(&self, dport: u16, state: PortState) -> u32;
+}
+
+/// `pingprobe_score` for a raw TCP probe with `flags` (`scan_engine.cc:1759-1771`):
+/// one an ICMP error answered, 20; a SYN to an open port, 30, as answering it
+/// risks a SYN flood; to a port often spoofed, 50; else 60.
+fn tcp_ping_score(flags: u8, dport: u16, state: PortState) -> u32 {
+    if state == PortState::Filtered {
+        20
+    } else if flags == nmap_core::headers::tcp::TH_SYN && state == PortState::Open {
+        30
+    } else if matches!(dport, 25 | 113 | 135 | 139 | 445) {
+        50
+    } else {
+        60
+    }
 }
 
 /// Per-host mutable state carried through the group loop.
@@ -225,10 +257,47 @@ struct HostCtx<A> {
     /// Whether it ran out of time: it sends nothing more, and its replies and
     /// results are dropped (decisions D3, D4).
     timed_out: bool,
-    /// `--scan-delay`: earliest time (microseconds since the scan started) this
-    /// host may be probed again. Per host, as nmap's scan delay is — `-T0`
-    /// waits five minutes between probes *to a host*.
-    next_send_us: i64,
+    /// Whether the group has been told it finished, once, as 7.94 retires a
+    /// host once (`removeCompletedHosts`).
+    noted: bool,
+}
+
+/// What an outstanding entry is: a scan probe, a host's timing ping, or the
+/// group's global ping to its ping host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Probe,
+    Ping,
+    GlobalPing,
+}
+
+/// When a probe host `idx` sent at `sent_us` times out: its host's
+/// probe timeout now (`probeTimeout`, `scan_engine.cc:507-518`), the global
+/// ping's its ping host's (`:2694-2700`).
+fn expiry<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, idx: usize, sent_us: i64) -> i64 {
+    let timeout = ctxs.get(idx).map_or(0, |c| c.sched.probe_timeout_us(group));
+    sent_us.saturating_add(timeout)
+}
+
+/// The try number of a timing ping to `(idx, port)` that no ping still
+/// outstanding there carries, if there is one.
+fn free_ping_code(
+    outstanding: &HashMap<(usize, u16, u32), (i64, Sent)>,
+    max_tryno: u32,
+    next: &mut u32,
+    idx: usize,
+    port: u16,
+) -> Option<u32> {
+    for _ in 0..PING_CODES {
+        let code = max_tryno
+            .saturating_add(1)
+            .saturating_add(*next % PING_CODES);
+        *next = next.wrapping_add(1);
+        if !outstanding.contains_key(&(idx, port, code)) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// Run a group scan over `targets` that share one route (interface + source), driving
@@ -261,26 +330,27 @@ where
     // --max-retries / --scan-delay). It used to be re-derived from the template
     // right here, which silently dropped every explicit knob.
     let max_tryno = params.max_retransmissions;
-    let scan_delay_us = params.scan_delay_ms.max(0).saturating_mul(1000);
     // `--min-parallelism`; the CLI used to pass a hardcoded 0 here.
     let min_par = params.min_parallelism;
+    // A reply may carry a timing ping's try number, past the scan's own.
     let match_params = MatchParams {
         our_ip: src.octets(),
         base_port,
-        max_tryno,
+        max_tryno: max_tryno.saturating_add(PING_CODES),
     };
 
     let mut ctxs: Vec<HostCtx<A>> = targets
         .iter()
         .map(|&t| HostCtx {
-            sched: HostScheduler::with_params(ports, template, params, min_par, max_par),
+            sched: HostScheduler::with_params(ports, template, params, min_par, max_par)
+                .with_protocol(kind.protocol()),
             target: t,
             finals: Vec::new(),
             clock: nmap_core::hosttimeout::HostClock::new(
                 u64::try_from(params.host_timeout_ms).unwrap_or(0),
             ),
             timed_out: false,
-            next_send_us: 0,
+            noted: false,
         })
         .collect();
     // src IP -> host index, for O(1) reply demux.
@@ -290,12 +360,14 @@ where
         .map(|(i, c)| (c.target.octets(), i))
         .collect();
 
-    let mut group = GroupScheduler::new(template, min_par, max_par);
+    let mut group = GroupScheduler::with_params(template, params, min_par, max_par);
     let mut capture = AsyncCapture::spawn(source, CAPTURE_CAPACITY);
     let start = Instant::now();
-    // (host_idx, port, tryno) -> (send_us, deadline_us).
-    let mut outstanding: HashMap<(usize, u16, u32), (i64, i64)> = HashMap::new();
+    // (host_idx, port, tryno) -> (send_us, deadline_us, what was sent).
+    let mut outstanding: HashMap<(usize, u16, u32), (i64, Sent)> = HashMap::new();
     let mut ipid: u16 = base_port;
+    // The next timing ping's sequence number, its try number's offset.
+    let mut ping_seq: u32 = 0;
     // Once the capture has ended, `recv` is ready at once with `None` forever:
     // polling it would spin this loop until the next probe deadline. A capture that
     // ended in an error ends the scan with it, as 7.94's `read_reply_pcap` exits
@@ -325,6 +397,83 @@ where
                     u32::try_from(before.saturating_sub(outstanding.len())).unwrap_or(u32::MAX),
                 );
             }
+            // A retired host may become the group's ping host
+            // (`scan_engine.cc:1187-1196`).
+            if ctx.finished() && !ctx.noted {
+                ctx.noted = true;
+                group.host_finished(idx, ctx.sched.ping_score());
+            }
+        }
+
+        // The timing pings due go first, as in 7.94's main loop (`doAnyPings`,
+        // `scan_engine.cc:2333-2365`, `:2789`): each unfinished host's, then
+        // the group's global ping to its ping host, each past the group
+        // window first, and only while a host is unfinished, as 7.94 pings
+        // only in its loop over them (`ultra_scan`, `:2783-2789`). (The raw
+        // scans keep no rate: `raw-scan-ignores-rate`.)
+        let mut pings: Vec<(usize, u16, u32, Sent)> = Vec::new();
+        let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+        if incomplete > 0 {
+            let now_ping = now_us(start);
+            let clock_now = crate::hostclock::now();
+            for (idx, ctx) in ctxs.iter_mut().enumerate() {
+                if !group.may_admit(incomplete) {
+                    break;
+                }
+                if ctx.finished() || ctx.clock.timed_out(clock_now) {
+                    continue;
+                }
+                let Some(port) = ctx.sched.ping_port() else {
+                    continue;
+                };
+                let Some(code) = free_ping_code(&outstanding, max_tryno, &mut ping_seq, idx, port)
+                else {
+                    continue;
+                };
+                if ctx.sched.take_ping(now_ping, &group, false).is_some() {
+                    group.on_send();
+                    pings.push((idx, port, code, Sent::Ping));
+                    // Held in the table at once, so the next code is free.
+                    outstanding.insert((idx, port, code), (now_ping, Sent::Ping));
+                }
+            }
+            if group.may_admit(incomplete) {
+                if let Some((idx, port)) = group
+                    .pinghost()
+                    .and_then(|i| ctxs[i].sched.ping_port().map(|p| (i, p)))
+                {
+                    if let Some(code) =
+                        free_ping_code(&outstanding, max_tryno, &mut ping_seq, idx, port)
+                    {
+                        if group.take_global_ping(now_ping).is_some() {
+                            pings.push((idx, port, code, Sent::GlobalPing));
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, port, code, what) in pings {
+            ipid = ipid.wrapping_add(1);
+            let spec = A::probe_spec(src, ctxs[idx].target, ipid, overrides);
+            let now = now_us(start);
+            match kind.build_probes(&spec, base_port, port, code) {
+                Ok(pkts) if !pkts.is_empty() => {
+                    for pkt in &pkts {
+                        let _ = sender.send(pkt);
+                    }
+                    outstanding.insert((idx, port, code), (now, what));
+                }
+                // A ping that cannot be built goes unanswered.
+                Ok(_) | Err(_) => {
+                    outstanding.remove(&(idx, port, code));
+                    if what == Sent::Ping {
+                        ctxs[idx].sched.on_ping_timeout(now, now);
+                        group.on_ping_timeout(now, now);
+                    } else {
+                        group.on_global_ping_timeout(now, now);
+                    }
+                }
+            }
         }
 
         // Launch every probe the group window + each host's own window permit.
@@ -337,7 +486,7 @@ where
             let now_launch = now_us(start);
             let clock_now = crate::hostclock::now();
             for (idx, ctx) in ctxs.iter_mut().enumerate() {
-                if ctx.finished() || !ctx.sched.may_send() {
+                if ctx.finished() {
                     continue;
                 }
                 // A host out of time sends nothing more (`sendOK`,
@@ -345,12 +494,9 @@ where
                 if ctx.clock.timed_out(clock_now) {
                     continue;
                 }
-                // `--scan-delay`: skip this host, not the whole group, so one
-                // host's delay does not stall the others.
-                if ctx.next_send_us > now_launch {
-                    continue;
-                }
-                let Some(probe) = ctx.sched.next_probe() else {
+                // `next_probe` applies the host's pacing (its send delay, or a
+                // rate-limit wait): a held host is skipped, not the group.
+                let Some(probe) = ctx.sched.next_probe(now_launch, &group) else {
                     continue;
                 };
                 ipid = ipid.wrapping_add(1);
@@ -371,11 +517,7 @@ where
                         }
                         group.on_send();
                         let now = now_us(start);
-                        ctx.next_send_us = now.saturating_add(scan_delay_us);
-                        outstanding.insert(
-                            (idx, probe.port, probe.tryno),
-                            (now, now.saturating_add(ctx.sched.probe_timeout_us())),
-                        );
+                        outstanding.insert((idx, probe.port, probe.tryno), (now, Sent::Probe));
                     }
                     // A build error, or a kind that produced nothing to send: this
                     // attempt cannot be made, so retire it as a timeout would.
@@ -401,22 +543,29 @@ where
             }
         }
 
-        if ctxs.iter().all(HostCtx::finished) && outstanding.is_empty() {
+        // Every host finished: done, as 7.94 ends with no host incomplete
+        // (`ultra_scan`, `scan_engine.cc:2784`). A finished host has nothing
+        // in flight; a global ping still out is left unanswered.
+        if ctxs.iter().all(HostCtx::finished) {
             break;
         }
 
         let now = now_us(start);
         // Wake for whichever comes first: the next probe timeout, or the moment
-        // a scan-delayed host is allowed to send again. Leaving the delay out
-        // would sleep for IDLE_WAIT with work ready, making a delayed scan
-        // slower than it was asked to be.
+        // a host's pacing (its send delay, or a rate-limit wait) lets it send
+        // again. Leaving the pacing out would sleep for IDLE_WAIT with work
+        // ready, making a paced scan slower than it was asked to be. A
+        // probe's timeout is its host's now, not when it was sent, as 7.94
+        // judges each pass (`processData`, `scan_engine.cc:2620-2650`): one
+        // sent before the group learned its RTT times out by what it learned.
         let next_deadline = outstanding
-            .values()
-            .map(|(_, d)| *d)
+            .iter()
+            .map(|(&(i, _, _), &(sent, _))| expiry(&ctxs, &group, i, sent))
             .chain(
                 ctxs.iter()
-                    .filter(|c| !c.finished() && c.next_send_us > now)
-                    .map(|c| c.next_send_us),
+                    .filter(|c| !c.finished())
+                    .filter_map(|c| c.sched.send_wait_until())
+                    .filter(|&t| t > now),
             )
             // A host's deadline: no wait runs past it, so its work stops at its
             // timeout (decision D4).
@@ -445,11 +594,27 @@ where
                 if let Some(f) = frame {
                     if let Some(reply) = kind.match_reply(&f.data, eth_included, &match_params) {
                         if let Some(&idx) = by_ip.get(&reply.src_ip) {
-                            if let Some((send_us, _)) =
+                            if let Some((send_us, what)) =
                                 outstanding.remove(&(idx, reply.port, reply.tryno))
                             {
                                 let now = now_us(start);
                                 let rtt = now.saturating_sub(send_us).max(1);
+                                // A timing ping's answer, whatever it says, is
+                                // timing only (`get_pcap_result`,
+                                // `scan_engine_raw.cc:2140-2141`).
+                                match what {
+                                    Sent::Ping => {
+                                        ctxs[idx].sched.on_ping_reply(rtt, send_us, now);
+                                        group.on_ping_reply(rtt, now);
+                                        continue;
+                                    }
+                                    Sent::GlobalPing => {
+                                        ctxs[idx].sched.on_global_ping_reply(rtt, now);
+                                        group.on_global_ping_reply(rtt, now);
+                                        continue;
+                                    }
+                                    Sent::Probe => {}
+                                }
                                 let probe = Probe { port: reply.port, tryno: reply.tryno };
                                 // 7.94's `adjust_timing` (`scan_engine.cc:2107-2133`):
                                 // a filtered answer to a retry, or a closed one
@@ -464,10 +629,18 @@ where
                                 let sched = &mut ctxs[idx].sched;
                                 if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {
                                     sched.on_reply(probe, rtt, send_us, now);
-                                    group.on_reply(reply.tryno, send_us, now);
+                                    group.on_reply(reply.tryno, rtt, send_us, now);
                                 } else {
-                                    sched.on_reply_untimed(probe, rtt);
-                                    group.on_reply_untimed();
+                                    sched.on_reply_untimed(probe, rtt, now);
+                                    group.on_reply_untimed(rtt, now);
+                                }
+                                // `adjust_ping` (`scan_engine.cc:2105-2151`,
+                                // `:2174-2184`).
+                                if sched.adjusts_ping(reply.state, noresp_open) {
+                                    sched.offer_ping(
+                                        reply.port,
+                                        kind.ping_score(reply.port, reply.state),
+                                    );
                                 }
                                 ctxs[idx].finals.push((reply.port, reply.state, reply.reason));
                             }
@@ -479,14 +652,26 @@ where
                 let now = now_us(start);
                 let expired: Vec<(usize, u16, u32)> = outstanding
                     .iter()
-                    .filter(|(_, (_, d))| *d <= now)
+                    .filter(|(&(i, _, _), &(sent, _))| expiry(&ctxs, &group, i, sent) <= now)
                     .map(|(k, _)| *k)
                     .collect();
                 for key in expired {
-                    outstanding.remove(&key);
+                    let Some((send_us, what)) = outstanding.remove(&key) else {
+                        continue;
+                    };
                     let (idx, port, tryno) = key;
-                    ctxs[idx].sched.on_timeout(Probe { port, tryno });
-                    group.on_timeout();
+                    match what {
+                        Sent::Probe => {
+                            ctxs[idx].sched.on_timeout(Probe { port, tryno });
+                            group.on_timeout();
+                        }
+                        // An unanswered ping is a drop (`scan_engine.cc:1622-1631`).
+                        Sent::Ping => {
+                            ctxs[idx].sched.on_ping_timeout(send_us, now);
+                            group.on_ping_timeout(send_us, now);
+                        }
+                        Sent::GlobalPing => group.on_global_ping_timeout(send_us, now),
+                    }
                 }
             }
         }
@@ -616,6 +801,10 @@ impl RawScanKind for SynKind {
             Reason::NoResponse,
         )
     }
+
+    fn ping_score(&self, dport: u16, state: PortState) -> u32 {
+        tcp_ping_score(nmap_core::headers::tcp::TH_SYN, dport, state)
+    }
 }
 
 // ---- UDP scan kind ----------------------------------------------------------------
@@ -710,6 +899,18 @@ impl RawScanKind for UdpKind {
             Reason::NoResponse,
         )
     }
+
+    /// 20, less one for each payload the port has past the first, as an
+    /// answer to several cannot be put down to one (`scan_engine.cc:1792-1798`).
+    /// The C's unsigned arithmetic wraps past twenty payloads, and so does
+    /// this.
+    fn ping_score(&self, dport: u16, _state: PortState) -> u32 {
+        let n = u32::try_from(self.payloads.count(dport)).unwrap_or(u32::MAX);
+        match 20u32.wrapping_sub(n) {
+            19 => 20,
+            score => score,
+        }
+    }
 }
 
 // ---- Stateless TCP flag scan kinds --------------------------------------------------
@@ -778,6 +979,10 @@ impl RawScanKind for FlagKind {
             Reason::NoResponse,
         )
     }
+
+    fn ping_score(&self, dport: u16, state: PortState) -> u32 {
+        tcp_ping_score(flags_for(self.scan).unwrap_or(0), dport, state)
+    }
 }
 
 /// Route + capture setup for a group scan: group the targets that share an egress route,
@@ -835,7 +1040,8 @@ pub async fn group_scan_targets_routed<K: RawScanKind>(
     // The same privilege opens the IPv6 path's capture handle for sending.
     drop(RawIpv4Sender::new()?);
 
-    let span = u16::try_from(params.max_retransmissions).unwrap_or(16);
+    // The try numbers a reply may carry: the scan's own, and its timing pings'.
+    let span = u16::try_from(params.max_retransmissions.saturating_add(PING_CODES)).unwrap_or(16);
 
     // Unroutable targets become `Down` placeholders, keeping the output aligned with
     // the input.
@@ -1088,7 +1294,7 @@ impl RouteGroupRun<'_> {
         let (_seqmask, base_port) = random_scan_keys();
         let group_targets: Vec<A> = members.iter().map(|(_, ip)| *ip).collect();
         let filter = A::reply_filter(src, kind.protocol(), base_port, self.span);
-        let source = PcapSource::open_with(iface, 65535, 100, Some(&filter), promiscuous)?;
+        let source = PcapSource::open_with(iface, SCAN_SNAPLEN, 100, Some(&filter), promiscuous)?;
         // Ethernet framing or not is the capture's datalink to say (FreeBSD's
         // lo0 is DLT_NULL).
         let eth = source.eth_included();
@@ -1252,12 +1458,32 @@ mod tests {
     }
     impl PacketSource for MockSource {
         fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-            if let Some(f) = self.frames.lock().unwrap().pop() {
+            // The lock is let go before the sleep: held through it, a
+            // sender pushing a reply waits on it, and every answer is late.
+            let frame = self.frames.lock().unwrap().pop();
+            if let Some(f) = frame {
                 Ok(Some(f))
             } else {
                 std::thread::sleep(Duration::from_micros(200));
                 Ok(None)
             }
+        }
+    }
+
+    /// A [`MockSource`] that hands over its frames only once something has
+    /// been sent, as a target answers only a probe: with a send delay the
+    /// first probe waits, and a reply read before it would go unmatched.
+    struct GatedSource {
+        inner: MockSource,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl PacketSource for GatedSource {
+        fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.sent.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_micros(200));
+                return Ok(None);
+            }
+            self.inner.next_frame()
         }
     }
 
@@ -1397,14 +1623,19 @@ mod tests {
         frames: Vec<Vec<u8>>,
         params: TimingParams,
     ) -> Vec<Host> {
+        let sender = MockSender::default();
+        let source = GatedSource {
+            inner: MockSource {
+                frames: Arc::new(Mutex::new(frames)),
+            },
+            sent: Arc::clone(&sender.sent),
+        };
         group_scan(
             Ipv4Addr::from(US),
             targets,
             ports,
-            MockSender::default(),
-            MockSource {
-                frames: Arc::new(Mutex::new(frames)),
-            },
+            sender,
+            source,
             kind,
             TimingTemplate::Insane,
             params,
@@ -1590,7 +1821,10 @@ mod tests {
 
     /// D4 between probes: a silent host waiting out a `--scan-delay` longer than
     /// its budget is retired at its deadline, not when the delay ends or its
-    /// probe times out (10 s and 20 s here; the budget is 300 ms).
+    /// probe times out. Its first probe waits the 2 s delay too, as in 7.94
+    /// (`lastprobe_sent`, `scan_engine.cc:456`), and its clock starts then;
+    /// the budget is 300 ms, the next send would be at 4 s and the probe's
+    /// timeout at 22 s.
     #[cfg_attr(
         miri,
         ignore = "spawns a capture thread; miri cannot run real threads/time"
@@ -1598,7 +1832,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_scan_delay_does_not_outlast_the_budget() {
         let mut params = TimingParams::for_template(TimingTemplate::Insane);
-        params.scan_delay_ms = 10_000;
+        params.scan_delay_ms = 2_000;
         params.host_timeout_ms = 300;
         params.initial_rtt_timeout_ms = 20_000;
         params.max_rtt_timeout_ms = 20_000;
@@ -1614,8 +1848,8 @@ mod tests {
         .await;
         let took = started.elapsed();
         assert!(hosts[0].timed_out, "{:?}", hosts[0]);
-        assert!(took < Duration::from_secs(3), "took {took:?}");
-        assert!(took >= Duration::from_millis(300), "took {took:?}");
+        assert!(took < Duration::from_millis(3_500), "took {took:?}");
+        assert!(took >= Duration::from_millis(2_300), "took {took:?}");
     }
 
     fn tv(sec: i64) -> Timeval {
@@ -1633,7 +1867,7 @@ mod tests {
             finals,
             clock,
             timed_out: false,
-            next_send_us: 0,
+            noted: false,
         }
     }
 
@@ -2190,6 +2424,245 @@ mod tests {
             }
             Ok(packet.len())
         }
+    }
+
+    /// A target, `target`, that answers every SYN with a RST; any other is
+    /// silent.
+    struct ResetSender {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        target: [u8; 4],
+    }
+    impl RawSender for ResetSender {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().push(packet.to_vec());
+            if packet[16..20] == self.target {
+                let tcp = &packet[20..];
+                let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+                let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+                let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+                let spec = Ipv4Spec::new(self.target, US, 64, 1);
+                let seg = build_tcp_raw(
+                    &spec,
+                    dport,
+                    sport,
+                    5,
+                    seq.wrapping_add(1),
+                    0,
+                    TH_RST | TH_ACK,
+                    0,
+                    0,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+                self.frames.lock().unwrap().push(framed(&seg));
+            }
+            Ok(packet.len())
+        }
+    }
+
+    /// A silent host's probes time out by the group's estimate, learned
+    /// from the host that answers (`probeTimeout`, `scan_engine.cc:507-518`):
+    /// 127.0.0.3's 80 probes take some 2 s, where at its initial second each
+    /// they would take some 9 s; and the host that answered, finished, is
+    /// sent a global ping meanwhile.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_silent_raw_host_learns_from_the_group() {
+        let base = 40000u16;
+        let answers = Ipv4Addr::new(127, 0, 0, 2);
+        let silent = Ipv4Addr::new(127, 0, 0, 3);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender = ResetSender {
+            sent: Arc::clone(&sent),
+            frames: Arc::clone(&frames),
+            target: answers.octets(),
+        };
+        let ports: Vec<u16> = (1..=40).collect();
+        let began = Instant::now();
+        let hosts = group_scan(
+            Ipv4Addr::from(US),
+            &[answers, silent],
+            &ports,
+            sender,
+            MockSource { frames },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            TimingParams::for_template(TimingTemplate::Normal),
+            0,
+            base,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let took = began.elapsed();
+        assert_eq!(hosts[0].ports.len(), 40);
+        assert_eq!(hosts[1].ports.len(), 40);
+        // Once the group has been quiet 1.25 s, 127.0.0.2, finished with
+        // ping probes, is sent a global ping (`scan_engine.cc:2354-2365`).
+        let to_answers = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p[16..20] == answers.octets())
+            .count();
+        assert!(to_answers > 40, "a global ping: {to_answers}");
+        assert!(port_of(&hosts, 0, 7).state == PortState::Closed);
+        assert!(port_of(&hosts, 1, 7).state == PortState::Filtered);
+        assert!(
+            took < Duration::from_secs(4),
+            "the group's timeout: {took:?}"
+        );
+    }
+
+    /// Each kind scores its answers as ping probes as 7.94's
+    /// `pingprobe_score` does (`scan_engine.cc:1755-1810`).
+    #[test]
+    fn ping_scores_follow_the_probe_kind() {
+        use nmap_core::payload::UdpPayloads;
+        use nmap_core::probedb::ProbeDb;
+        let syn = SynKind { seqmask: 0 };
+        assert_eq!(syn.ping_score(80, PortState::Open), 30, "SYN to open");
+        assert_eq!(syn.ping_score(80, PortState::Closed), 60);
+        assert_eq!(syn.ping_score(445, PortState::Closed), 50, "often spoofed");
+        assert_eq!(syn.ping_score(25, PortState::Open), 30);
+        assert_eq!(syn.ping_score(80, PortState::Filtered), 20, "ICMP");
+        let ack = FlagKind {
+            scan: ScanType::Ack,
+            seqmask: 0,
+        };
+        assert_eq!(ack.ping_score(80, PortState::Unfiltered), 60);
+        assert_eq!(ack.ping_score(113, PortState::Unfiltered), 50);
+        let fin = FlagKind {
+            scan: ScanType::Fin,
+            seqmask: 0,
+        };
+        assert_eq!(fin.ping_score(80, PortState::Closed), 60);
+        assert_eq!(fin.ping_score(80, PortState::Filtered), 20);
+        // UDP: 20, less a payload past the first.
+        let db = ProbeDb::parse(concat!(
+            "Probe UDP A q|\\x01|\nports 53\n",
+            "Probe UDP B q|\\x02|\nports 53,161\n",
+            "Probe UDP C q|\\x03|\nports 53\n",
+        ));
+        let udp = UdpKind::new(UdpPayloads::from_probe_db(&db));
+        assert_eq!(udp.payloads.count(53), 3, "fixture");
+        assert_eq!(udp.ping_score(9999, PortState::Open), 20, "none");
+        assert_eq!(udp.ping_score(161, PortState::Closed), 20, "one is fine");
+        assert_eq!(udp.ping_score(53, PortState::Filtered), 17);
+    }
+
+    /// A target that answers every SYN to port 1 with a RST, for whichever
+    /// try or ping it carries, and nothing else.
+    struct PortOneSender {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        target: [u8; 4],
+    }
+    impl RawSender for PortOneSender {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().push(packet.to_vec());
+            let ihl = usize::from(packet[0] & 0x0f).saturating_mul(4);
+            let tcp = &packet[ihl..];
+            let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+            let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+            let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+            if dport == 1 {
+                let spec = Ipv4Spec::new(self.target, US, 64, 1);
+                let seg = build_tcp_raw(
+                    &spec,
+                    1,
+                    sport,
+                    5,
+                    seq.wrapping_add(1),
+                    0,
+                    TH_RST | TH_ACK,
+                    0,
+                    0,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+                self.frames.lock().unwrap().push(framed(&seg));
+            }
+            Ok(packet.len())
+        }
+    }
+
+    /// A host that answered once and then went quiet is sent timing pings
+    /// to the port that answered (`doAnyPings`, `scan_engine.cc:2340-2351`):
+    /// each a SYN to port 1 carrying a try number past the scan's own, its
+    /// answer timing only, the port reported once.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_quiet_raw_host_is_pinged() {
+        let base = 40000u16;
+        let seqmask = 0x0BAD_F00D;
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender = PortOneSender {
+            sent: Arc::clone(&sent),
+            frames: Arc::clone(&frames),
+            target: target.octets(),
+        };
+        let params = TimingParams::for_template(TimingTemplate::Normal);
+        let ports: Vec<u16> = (1..=40).collect();
+        let hosts = group_scan(
+            Ipv4Addr::from(US),
+            &[target],
+            &ports,
+            sender,
+            MockSource { frames },
+            &SynKind { seqmask },
+            TimingTemplate::Normal,
+            params,
+            0,
+            base,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hosts[0].ports.len(), 40);
+        let p = port_of(&hosts, 0, 1);
+        assert_eq!((p.state, p.reason), (PortState::Closed, Reason::Reset));
+        let to_port_one: Vec<u32> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|pkt| {
+                let tcp = &pkt[20..];
+                let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+                let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+                (dport == 1).then(|| u32::from(sport.wrapping_sub(base)))
+            })
+            .collect();
+        let pings: Vec<u32> = to_port_one
+            .iter()
+            .copied()
+            .filter(|&t| t > params.max_retransmissions)
+            .collect();
+        assert_eq!(to_port_one[0], 0, "the scan probe first");
+        assert!(!pings.is_empty(), "pinged: {to_port_one:?}");
+        assert!(
+            pings
+                .iter()
+                .all(|&t| t <= params.max_retransmissions + PING_CODES),
+            "{pings:?}"
+        );
+        assert_eq!(to_port_one.len(), pings.len() + 1, "{to_port_one:?}");
     }
 
     /// An ICMP error answering a SYN scan's retry leaves the try limit, as

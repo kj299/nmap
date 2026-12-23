@@ -34,6 +34,245 @@ pub struct Probe {
     pub tryno: u32,
 }
 
+/// The kinds of probe a host sends, in the order 7.94 offers them each
+/// pass (`ultra_scan`, `scan_engine.cc:2788-2794`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendKind {
+    /// A timed-out probe sent again (`doAnyOutstandingRetransmits`).
+    Retransmit,
+    /// A benched probe sent back (`doAnyRetryStackRetransmits`).
+    RetryStack,
+    /// A port not yet probed (`doAnyNewProbes`).
+    Fresh,
+}
+
+impl SendKind {
+    /// Every kind, in 7.94's order.
+    pub const ALL: [SendKind; 3] = [SendKind::Retransmit, SendKind::RetryStack, SendKind::Fresh];
+}
+
+/// The order a pass offers sends to a group's hosts, as 7.94's
+/// `ultra_scan` does (`scan_engine.cc:2788-2794`): first retransmissions,
+/// in rounds from the first host, one a host a round, until a round sends
+/// none (`doAnyOutstandingRetransmits`, `:2407-2490`); then benched probes,
+/// then fresh ones, each going round the hosts one at a time from where the
+/// last went round left off, until it has been all the way round without
+/// a send (`doAnyRetryStackRetransmits`, `doAnyNewProbes`, `:2235-2280`,
+/// with `nextIncompleteHost`, `:760-776`).
+///
+/// [`next_offer`](Self::next_offer) names the next host and kind to try. The driver
+/// checks the group's gate (`GroupScanStats::sendOK`) and then reports
+/// [`sent`](Self::sent), whether the host sent; or, with the gate shut,
+/// [`close_phase`](Self::close_phase), which ends that kind's turn, as the
+/// C's loops end. Its cursor carries from pass to pass:
+/// [`cursor`](Self::cursor).
+#[derive(Debug)]
+pub struct SendOrder {
+    by_addr: Vec<usize>,
+    incomplete: Vec<usize>,
+    hosts: usize,
+    cursor: usize,
+    phase: usize,
+    pos: usize,
+    round_sent: bool,
+    unable: Option<usize>,
+    pending: Option<usize>,
+}
+
+impl SendOrder {
+    /// A pass over `incomplete`, the places of the hosts not yet done in
+    /// the group's order, ascending, of `hosts` in all, its round starting
+    /// at `cursor`, the last pass's [`cursor`](Self::cursor) (0 for the
+    /// first). Here a host's place is its index; [`HostRound`] orders them
+    /// by address, as 7.94 does.
+    pub fn new(incomplete: Vec<usize>, hosts: usize, cursor: usize) -> Self {
+        Self::ordered((0..hosts).collect(), incomplete, cursor)
+    }
+
+    /// As [`new`](Self::new), the host at place `p` being `by_addr[p]`.
+    fn ordered(by_addr: Vec<usize>, incomplete: Vec<usize>, cursor: usize) -> Self {
+        let hosts = by_addr.len();
+        SendOrder {
+            by_addr,
+            incomplete,
+            hosts,
+            cursor,
+            phase: 0,
+            pos: 0,
+            round_sent: false,
+            unable: None,
+            pending: None,
+        }
+    }
+
+    /// Where the next pass's round starts.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The next host (by index) and kind to try, or `None` when the pass
+    /// is over.
+    pub fn next_offer(&mut self) -> Option<(usize, SendKind)> {
+        loop {
+            match self.phase {
+                0 => {
+                    if self.pos == self.incomplete.len() {
+                        if self.round_sent {
+                            self.pos = 0;
+                            self.round_sent = false;
+                        } else {
+                            self.start_round_robin();
+                            continue;
+                        }
+                    }
+                    if self.pos == self.incomplete.len() {
+                        self.start_round_robin();
+                        continue;
+                    }
+                    let idx = self.incomplete[self.pos];
+                    self.pos = self.pos.saturating_add(1);
+                    self.pending = Some(idx);
+                    return Some((self.host(idx), SendKind::Retransmit));
+                }
+                1 | 2 => {
+                    let Some(idx) = self.pending.take() else {
+                        self.phase = self.phase.saturating_add(1);
+                        if self.phase == 3 {
+                            return None;
+                        }
+                        self.unable = None;
+                        self.pending = self.next_incomplete();
+                        continue;
+                    };
+                    if Some(idx) == self.unable {
+                        self.phase = self.phase.saturating_add(1);
+                        if self.phase == 3 {
+                            return None;
+                        }
+                        self.unable = None;
+                        self.pending = self.next_incomplete();
+                        continue;
+                    }
+                    self.pending = Some(idx);
+                    let kind = if self.phase == 1 {
+                        SendKind::RetryStack
+                    } else {
+                        SendKind::Fresh
+                    };
+                    return Some((self.host(idx), kind));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The host at place `place`.
+    fn host(&self, place: usize) -> usize {
+        self.by_addr.get(place).copied().unwrap_or(place)
+    }
+
+    /// Whether the host [`next_offer`](Self::next_offer) named sent.
+    pub fn sent(&mut self, sent: bool) {
+        let Some(idx) = self.pending.take() else {
+            return;
+        };
+        if self.phase == 0 {
+            self.round_sent |= sent;
+            return;
+        }
+        if sent {
+            self.unable = None;
+        } else if self.unable.is_none() {
+            self.unable = Some(idx);
+        }
+        self.pending = self.next_incomplete();
+    }
+
+    /// The group may not send: this kind's turn is over.
+    pub fn close_phase(&mut self) {
+        self.pending = None;
+        if self.phase == 0 {
+            self.start_round_robin();
+        } else {
+            // `next_offer` sees no host and moves on, fetching the next kind's
+            // first, as the C fetches before it checks the gate.
+            self.unable = None;
+        }
+    }
+
+    fn start_round_robin(&mut self) {
+        self.phase = 1;
+        self.unable = None;
+        self.pending = self.next_incomplete();
+    }
+
+    /// `nextIncompleteHost`: the first host not done at or past the cursor,
+    /// going round, the cursor moved past it.
+    fn next_incomplete(&mut self) -> Option<usize> {
+        if self.hosts == 0 || self.incomplete.is_empty() {
+            return None;
+        }
+        let start = self.cursor.checked_rem(self.hosts).unwrap_or(0);
+        let idx = self
+            .incomplete
+            .iter()
+            .copied()
+            .find(|&i| i >= start)
+            .unwrap_or(self.incomplete[0]);
+        self.cursor = idx.saturating_add(1).checked_rem(self.hosts).unwrap_or(0);
+        Some(idx)
+    }
+}
+
+/// A group's hosts in 7.94's order and where its round stands, from pass
+/// to pass. 7.94 keeps its incomplete hosts in a set ordered by address
+/// (`HssPredicate`, `scan_engine.cc:101-106`, `sockaddr_storage_cmp`,
+/// `nbase_misc.c:131-155`): IPv4 before IPv6; IPv4 addresses compared as
+/// their `s_addr` read as a native integer, so, on the little-endian
+/// machines the port targets, by their last byte first; IPv6 addresses
+/// byte by byte. Hosts with the same address keep the order given.
+#[derive(Debug)]
+pub struct HostRound {
+    by_addr: Vec<usize>,
+    cursor: usize,
+}
+
+impl HostRound {
+    /// The round of the hosts with addresses `addrs`, by index, starting at
+    /// the first (`nextI = incompleteHosts.begin()`, `scan_engine.cc:936`).
+    pub fn new(addrs: &[std::net::IpAddr]) -> Self {
+        let mut by_addr: Vec<usize> = (0..addrs.len()).collect();
+        by_addr.sort_by_key(|&i| host_order_key(addrs[i]));
+        HostRound { by_addr, cursor: 0 }
+    }
+
+    /// The hosts by index, in 7.94's order.
+    pub fn by_addr(&self) -> &[usize] {
+        &self.by_addr
+    }
+
+    /// The order of a pass over the hosts `finished` does not say are done.
+    pub fn pass(&self, finished: impl Fn(usize) -> bool) -> SendOrder {
+        let incomplete = (0..self.by_addr.len())
+            .filter(|&p| !finished(self.by_addr[p]))
+            .collect();
+        SendOrder::ordered(self.by_addr.clone(), incomplete, self.cursor)
+    }
+
+    /// Carry the round on from where `order`'s pass left it.
+    pub fn end(&mut self, order: &SendOrder) {
+        self.cursor = order.cursor();
+    }
+}
+
+/// The key 7.94's host set sorts by ([`HostRound`]).
+fn host_order_key(addr: std::net::IpAddr) -> (u8, u128) {
+    match addr {
+        std::net::IpAddr::V4(a) => (0, u128::from(u32::from_le_bytes(a.octets()))),
+        std::net::IpAddr::V6(a) => (1, u128::from_be_bytes(a.octets())),
+    }
+}
+
 /// Per-host probe scheduler — the port of the scheduling subset of
 /// `HostScanStats`. Drives one host's ports through the congestion-controlled
 /// send/retransmit loop.
@@ -285,74 +524,82 @@ impl HostScheduler {
     /// it has more than one port (`doAnyOutstandingRetransmits`,
     /// `:2466-2478`).
     pub fn next_probe(&mut self, now_us: i64, group: &GroupScheduler) -> Option<Probe> {
-        self.take_probe(now_us, false, group)
+        SendKind::ALL
+            .into_iter()
+            .find_map(|kind| self.take(kind, now_us, false, group))
     }
 
     /// As [`next_probe`](Self::next_probe), for a send `--min-rate` forces:
     /// 7.94's `sendOK` lets it past the rate-limit wait, the send delay and
     /// the window (`scan_engine.cc:552-560`). A retransmission at a new try
-    /// number still marks the wait, and the next forced send ends it, as
-    /// `doAnyOutstandingRetransmits` does (`:2466-2478`).
+    /// number still marks the wait and goes unsent; a benched or fresh probe
+    /// goes instead, and with neither, the retransmission, as the next pass
+    /// would send it, the wait marked (`doAnyOutstandingRetransmits`,
+    /// `:2466-2478`).
     pub fn next_probe_forced(&mut self, now_us: i64, group: &GroupScheduler) -> Option<Probe> {
-        self.take_probe(now_us, true, group)
+        SendKind::ALL
+            .into_iter()
+            .find_map(|kind| self.take(kind, now_us, true, group))
+            .or_else(|| self.take(SendKind::Retransmit, now_us, true, group))
     }
 
-    fn take_probe(&mut self, now_us: i64, forced: bool, group: &GroupScheduler) -> Option<Probe> {
-        if let Some(until) = self.rld_until_us {
-            if now_us < until && !forced {
-                return None;
-            }
-            self.rld_until_us = None;
-            if let Some(p) = self.retransmit.pop_front() {
-                return Some(self.launch(p, now_us));
-            }
+    /// Take a probe of `kind` to send at `now_us`, or `None` if the host
+    /// has none or may not send (`sendOK`, `scan_engine.cc:540-590`); the
+    /// probe is marked in flight. `forced`: a send `--min-rate` forces,
+    /// which passes every gate (`:552-560`). A retransmission at a try
+    /// number above any sent yet marks the host's rate-limit wait and is
+    /// not sent (`doAnyOutstandingRetransmits`, `:2466-2478`); once the wait
+    /// ends, it goes past the delay and the window. The driver offers each
+    /// kind to the hosts in 7.94's order ([`SendOrder`]).
+    pub fn take(
+        &mut self,
+        kind: SendKind,
+        now_us: i64,
+        forced: bool,
+        group: &GroupScheduler,
+    ) -> Option<Probe> {
+        let has = match kind {
+            SendKind::Retransmit => !self.retransmit.is_empty(),
+            SendKind::RetryStack => !self.retry_stack.is_empty(),
+            SendKind::Fresh => !self.fresh.is_empty(),
+        };
+        if !has || !self.send_ok(now_us, forced, group) {
+            return None;
         }
-        if forced {
-            if !self.has_work() {
-                return None;
-            }
-        } else {
-            if self.delay_holds(now_us) {
-                return None;
-            }
-            if !self.may_send(group) {
-                return None;
-            }
-        }
-        let probe = if let Some(&p) = self.retransmit.front() {
-            if p.tryno > self.max_tryno_sent && self.total > 1 {
-                self.max_tryno_sent = p.tryno;
-                self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));
-                if !forced {
+        let probe = match kind {
+            SendKind::Retransmit => {
+                let p = *self.retransmit.front()?;
+                if p.tryno > self.max_tryno_sent && self.total > 1 {
+                    self.max_tryno_sent = p.tryno;
+                    self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));
                     return None;
                 }
-                // `--min-rate` still sends this pass: 7.94's retry stack and
-                // new probes pass `sendOK` on it (`scan_engine.cc:2245-2271`),
-                // and with neither, its next pass, at once, sends the
-                // retransmission past the wait (`:2466-2475`). (In a group,
-                // 7.94 would first offer the send to the other hosts'
-                // probes: `connect-scan-host-order`.)
-                if let Some(p) = self.retry_stack.pop() {
-                    p
-                } else if let Some(port) = self.fresh.pop_front() {
-                    Probe { port, tryno: 0 }
-                } else {
-                    self.rld_until_us = None;
-                    self.retransmit.pop_front()?
-                }
-            } else {
+                self.rld_until_us = None;
                 self.retransmit.pop_front()?
             }
-        } else if let Some(p) = self.retry_stack.pop() {
-            p
-        } else {
-            // has_work() guaranteed a fresh port if both retry queues are empty.
-            Probe {
+            SendKind::RetryStack => self.retry_stack.pop()?,
+            SendKind::Fresh => Probe {
                 port: self.fresh.pop_front()?,
                 tryno: 0,
-            }
+            },
         };
         Some(self.launch(probe, now_us))
+    }
+
+    /// `HostScanStats::sendOK`'s gates (`scan_engine.cc:552-589`), in its
+    /// order: a forced send passes; a rate-limit wait holds the host until
+    /// it ends, and then passes the delay and the window until the
+    /// retransmission it held is sent; the send delay holds it that long
+    /// after its last probe; and the window must have room, with work to
+    /// do.
+    fn send_ok(&self, now_us: i64, forced: bool, group: &GroupScheduler) -> bool {
+        if forced {
+            return true;
+        }
+        if let Some(until) = self.rld_until_us {
+            return now_us >= until;
+        }
+        !self.delay_holds(now_us) && self.may_send(group)
     }
 
     /// Mark `probe` in flight, sent at `now_us` (`probeSent`), and count it
@@ -1305,6 +1552,184 @@ mod tests {
             s.next_probe(1_000_010, &lone()).is_none(),
             "the window holds again"
         );
+    }
+
+    /// Drive a [`SendOrder`]: each named (host, kind) that `sends` says
+    /// sends, reported sent; the gate shut after `open` sends.
+    fn walk(
+        order: &mut SendOrder,
+        sends: &dyn Fn(usize, SendKind) -> bool,
+        open: usize,
+    ) -> Vec<(usize, SendKind, bool)> {
+        let mut seen = Vec::new();
+        let mut left = open;
+        while let Some((idx, kind)) = order.next_offer() {
+            if left == 0 {
+                order.close_phase();
+                continue;
+            }
+            let sent = sends(idx, kind);
+            if sent {
+                left = left.saturating_sub(1);
+            }
+            seen.push((idx, kind, sent));
+            order.sent(sent);
+        }
+        seen
+    }
+
+    /// Retransmissions go in rounds from the first host, one a host a
+    /// round, until a round sends none (`doAnyOutstandingRetransmits`,
+    /// `scan_engine.cc:2407-2490`); benched and then fresh probes go round
+    /// the hosts one at a time from the cursor, until a whole way round
+    /// sends none (`doAnyRetryStackRetransmits`, `doAnyNewProbes`,
+    /// `:2235-2280`), the cursor carried to the next pass
+    /// (`nextIncompleteHost`, `:760-776`). A done host is passed over.
+    #[test]
+    fn sends_go_round_the_hosts() {
+        use SendKind::{Fresh, Retransmit, RetryStack};
+        // Host 0 has two retransmissions, host 2 one; host 1 is done.
+        let left = std::cell::RefCell::new([2u32, 0, 1]);
+        let fresh = std::cell::RefCell::new([2u32, 0, 3]);
+        let sends = |i: usize, k: SendKind| match k {
+            Retransmit => {
+                let mut l = left.borrow_mut();
+                let has = l[i] > 0;
+                if has {
+                    l[i] = l[i].saturating_sub(1);
+                }
+                has
+            }
+            RetryStack => false,
+            Fresh => {
+                let mut f = fresh.borrow_mut();
+                let has = f[i] > 0;
+                if has {
+                    f[i] = f[i].saturating_sub(1);
+                }
+                has
+            }
+        };
+        let mut order = SendOrder::new(vec![0, 2], 3, 2);
+        let seen = walk(&mut order, &sends, usize::MAX);
+        let want = vec![
+            (0, Retransmit, true),
+            (2, Retransmit, true),
+            (0, Retransmit, true),
+            (2, Retransmit, false),
+            (0, Retransmit, false),
+            (2, Retransmit, false),
+            // Round the hosts from the cursor, host 2: no benched probes.
+            // Back at host 2, the first that could not send, the turn ends
+            // with the cursor past it.
+            (2, RetryStack, false),
+            (0, RetryStack, false),
+            // Then fresh ones, from where that left off; the turn ends back
+            // at the first host that could not send since the last send.
+            (0, Fresh, true),
+            (2, Fresh, true),
+            (0, Fresh, true),
+            (2, Fresh, true),
+            (0, Fresh, false),
+            (2, Fresh, true),
+            (0, Fresh, false),
+            (2, Fresh, false),
+        ];
+        assert_eq!(seen, want);
+        assert_eq!(order.cursor(), 1, "past host 0, where the turn ended");
+        // The next pass resumes there: host 2 is offered first.
+        let mut next = SendOrder::new(vec![0, 2], 3, order.cursor());
+        let seen = walk(&mut next, &|_, _| false, usize::MAX);
+        assert_eq!(seen[2], (2, RetryStack, false));
+    }
+
+    /// A shut gate ends a kind's turn; each later kind still takes its
+    /// first host from the cursor, as 7.94 fetches before it checks
+    /// (`scan_engine.cc:2244-2245`, `:2268-2269`).
+    #[test]
+    fn a_shut_gate_still_moves_the_cursor() {
+        let mut order = SendOrder::new(vec![0, 1, 2], 3, 0);
+        let seen = walk(&mut order, &|_, _| true, 0);
+        assert!(seen.is_empty());
+        assert_eq!(
+            order.cursor(),
+            2,
+            "one host each for the benched and fresh turns"
+        );
+        // With room for one send, it goes to the host the round has
+        // reached, and the round moves on.
+        let mut order = SendOrder::new(vec![0, 1, 2], 3, 1);
+        let seen = walk(&mut order, &|_, k| k == SendKind::Fresh, 1);
+        assert_eq!(seen.last(), Some(&(2, SendKind::Fresh, true)));
+        assert_eq!(order.cursor(), 1, "past host 2's send, then host 0 fetched");
+    }
+
+    /// The round follows 7.94's host set: by address, IPv4 read as a
+    /// native integer on a little-endian machine, so by its last byte
+    /// first, and IPv6 byte by byte (`HssPredicate`,
+    /// `scan_engine.cc:101-106`); the cursor counts places in that order.
+    #[test]
+    fn the_round_goes_by_address() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let round = HostRound::new(&[
+            v4(127, 0, 0, 3),
+            v4(127, 0, 0, 2),
+            v4(9, 0, 0, 2),
+            v4(10, 0, 0, 1),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+        assert_eq!(round.by_addr(), &[3, 2, 1, 0, 6, 5, 4]);
+        // Host 3 (10.0.0.1) is done: the pass walks the rest in order, and
+        // its first fresh offer goes to the second, the benched turn having
+        // gone round from the first.
+        let mut order = round.pass(|i| i == 3);
+        let mut offered = Vec::new();
+        while let Some((idx, kind)) = order.next_offer() {
+            offered.push((idx, kind));
+            order.sent(false);
+        }
+        let fresh: Vec<usize> = offered
+            .iter()
+            .filter(|(_, k)| *k == SendKind::Fresh)
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(fresh, [1, 0, 6, 5, 4, 2]);
+    }
+
+    /// A retransmission at a new try number marks the rate-limit wait and
+    /// is not sent, even by a forced send; a forced send still takes a
+    /// fresh probe in its turn, and the next forced offer of the
+    /// retransmission sends it (`scan_engine.cc:2466-2477`).
+    #[test]
+    fn a_new_try_number_is_not_sent_even_forced() {
+        let g = lone();
+        let mut s = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal);
+        let a = s.take(SendKind::Fresh, 0, false, &g).unwrap();
+        s.on_timeout(a);
+        assert_eq!(s.take(SendKind::Retransmit, 10, true, &g), None);
+        assert_eq!(s.rld_until_us, Some(1_000_010));
+        assert_eq!(
+            s.take(SendKind::Fresh, 10, false, &g),
+            None,
+            "the wait holds"
+        );
+        let b = s
+            .take(SendKind::Fresh, 10, true, &g)
+            .expect("forced past it");
+        assert_eq!((b.port, b.tryno), (2, 0));
+        assert_eq!(
+            s.take(SendKind::RetryStack, 10, true, &g),
+            None,
+            "none benched"
+        );
+        let a1 = s
+            .take(SendKind::Retransmit, 20, true, &g)
+            .expect("its next turn");
+        assert_eq!((a1.port, a1.tryno), (a.port, 1));
+        assert_eq!(s.rld_until_us, None);
     }
 
     /// A send `--min-rate` forces passes the send delay, the window and the

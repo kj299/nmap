@@ -1961,8 +1961,8 @@
   {
     "name": "the end of a rate-limit wait obeys the window",
     "file": "crates/core/src/engine.rs",
-    "old": "            if let Some(p) = self.retransmit.pop_front() {\n                return Some(self.launch(p, now_us));\n            }\n",
-    "new": "",
+    "old": "            return now_us >= until;\n",
+    "new": "            if now_us < until {\n                return false;\n            }\n",
     "cmd": [
       "cargo",
       "test",
@@ -2018,8 +2018,8 @@
   {
     "name": "a forced send waits out the rate-limit wait",
     "file": "crates/core/src/engine.rs",
-    "old": "            if now_us < until && !forced {\n",
-    "new": "            if now_us < until {\n",
+    "old": "        if forced {\n            return true;\n        }\n        if let Some(until)",
+    "new": "        if forced && self.rld_until_us.is_none() {\n            return true;\n        }\n        if let Some(until)",
     "cmd": [
       "cargo",
       "test",
@@ -2031,14 +2031,15 @@
       "engine::"
     ],
     "expect": [
-      "engine::tests::a_forced_send_passes_every_gate"
+      "engine::tests::a_forced_send_passes_every_gate",
+      "engine::tests::a_new_try_number_is_not_sent_even_forced"
     ]
   },
   {
     "name": "--min-rate does not pass a host's pacing",
     "file": "crates/sys/src/scan.rs",
-    "old": "                ctx.sched.next_probe_forced(now, group)\n",
-    "new": "                ctx.sched.next_probe(now, group)\n",
+    "old": "        RateVerdict::MustSend => Some(true),\n",
+    "new": "        RateVerdict::MustSend => Some(false),\n",
     "cmd": [
       "cargo",
       "test",
@@ -2075,10 +2076,10 @@
     ]
   },
   {
-    "name": "a forced send that marks the wait sends nothing",
+    "name": "a forced send that marks the wait sends the retransmission",
     "file": "crates/core/src/engine.rs",
-    "old": "                if !forced {\n                    return None;\n                }\n",
-    "new": "                if true {\n                    return None;\n                }\n",
+    "old": "            .find_map(|kind| self.take(kind, now_us, true, group))\n            .or_else",
+    "new": "            .take(1)\n            .find_map(|kind| self.take(kind, now_us, true, group))\n            .or_else",
     "cmd": [
       "cargo",
       "test",
@@ -2096,8 +2097,8 @@
   {
     "name": "a forced send with only the retransmission waits",
     "file": "crates/core/src/engine.rs",
-    "old": "                    self.rld_until_us = None;\n                    self.retransmit.pop_front()?\n",
-    "new": "                    return None;\n",
+    "old": "\n            .or_else(|| self.take(SendKind::Retransmit, now_us, true, group))",
+    "new": "",
     "cmd": [
       "cargo",
       "test",
@@ -2113,10 +2114,10 @@
     ]
   },
   {
-    "name": "a forced send that marks the wait skips the bench",
+    "name": "fresh ports go before benched probes",
     "file": "crates/core/src/engine.rs",
-    "old": "                if let Some(p) = self.retry_stack.pop() {\n                    p\n",
-    "new": "                if let Some(p) = None::<Probe> {\n                    p\n",
+    "old": "                    let kind = if self.phase == 1 {\n                        SendKind::RetryStack\n                    } else {\n                        SendKind::Fresh\n                    };",
+    "new": "                    let kind = if self.phase == 1 {\n                        SendKind::Fresh\n                    } else {\n                        SendKind::RetryStack\n                    };",
     "cmd": [
       "cargo",
       "test",
@@ -2128,7 +2129,7 @@
       "engine::"
     ],
     "expect": [
-      "engine::tests::a_forced_send_passes_every_gate"
+      "engine::tests::sends_go_round_the_hosts"
     ]
   },
   {
@@ -2715,6 +2716,302 @@
     ],
     "expect": [
       "group::tests::a_silent_raw_host_learns_from_the_group"
+    ]
+  },
+  {
+    "name": "host-order: the round's cursor never moves",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.cursor = idx.saturating_add(1).checked_rem(self.hosts).unwrap_or(0);\n",
+    "new": "        let _ = idx;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::sends_go_round_the_hosts",
+      "engine::tests::a_shut_gate_still_moves_the_cursor"
+    ]
+  },
+  {
+    "name": "host-order: a retransmission round's send is forgotten",
+    "file": "crates/core/src/engine.rs",
+    "old": "            self.round_sent |= sent;\n",
+    "new": "            let _ = sent;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: a send does not restart the way round",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if sent {\n            self.unable = None;\n        } else if self.unable.is_none() {",
+    "new": "        if sent {\n        } else if self.unable.is_none() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: a new try number goes out at once",
+    "file": "crates/core/src/engine.rs",
+    "old": "                    self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));\n                    return None;\n",
+    "new": "                    self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_new_try_number_is_not_sent_even_forced"
+    ]
+  },
+  {
+    "name": "host-order: connect passes restart the round at the first host",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    round.end(&order);\n",
+    "new": "    let _ = &order;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::forced_sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: connect sends all go to the first host",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            let ctx = &mut ctxs[idx];\n            // A host out of time sends nothing more",
+    "new": "            let ctx = &mut ctxs[0];\n            // A host out of time sends nothing more",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::the_first_sends_go_round_the_hosts",
+      "scan::tests::forced_sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: raw sends all go to the first host",
+    "file": "crates/sys/src/group.rs",
+    "old": "            let ctx = &mut ctxs[idx];\n            // A host out of time sends nothing more",
+    "new": "            let ctx = &mut ctxs[0];\n            // A host out of time sends nothing more",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::the_first_sends"
+    ],
+    "expect": [
+      "group::tests::the_first_sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: hosts go in the order given",
+    "file": "crates/core/src/engine.rs",
+    "old": "        by_addr.sort_by_key(|&i| host_order_key(addrs[i]));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_round_goes_by_address"
+    ]
+  },
+  {
+    "name": "host-order: IPv4 sorts by its first byte first",
+    "file": "crates/core/src/engine.rs",
+    "old": "(0, u128::from(u32::from_le_bytes(a.octets())))",
+    "new": "(0, u128::from(u32::from_be_bytes(a.octets())))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_round_goes_by_address"
+    ]
+  },
+  {
+    "name": "host-order: connect rounds go in the order given",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    let addrs: Vec<IpAddr> = ctxs.iter().map(|c| c.host.address).collect();\n    HostRound::new(&addrs)\n",
+    "new": "    HostRound::new(&vec![IpAddr::from([0u8, 0, 0, 0]); ctxs.len()])\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::the_round_goes_by_address"
+    ],
+    "expect": [
+      "scan::tests::the_round_goes_by_address"
+    ]
+  },
+  {
+    "name": "host-order: raw rounds go in the order given",
+    "file": "crates/sys/src/group.rs",
+    "old": "    let mut round = HostRound::new(&addrs);\n",
+    "new": "    let mut round = HostRound::new(&vec![IpAddr::from([0u8, 0, 0, 0]); addrs.len()]);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::the_first_sends"
+    ],
+    "expect": [
+      "group::tests::the_first_sends_go_round_the_hosts"
+    ]
+  },
+  {
+    "name": "host-order: a shut connect gate ends the pass",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {\n                order.close_phase();\n                continue;\n            };",
+    "new": "            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {\n                break;\n            };",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_shut_gate_still_moves_the_round"
+    ]
+  },
+  {
+    "name": "host-order: a forced connect send takes a new try number",
+    "file": "crates/core/src/engine.rs",
+    "old": "                    self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));\n                    return None;\n",
+    "new": "                    self.rld_until_us = Some(now_us.saturating_add(RLD_TIME_US));\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_forced_send_passes_a_host_marking_its_wait"
+    ]
+  },
+  {
+    "name": "host-order: IPv6 sorts by its last byte first",
+    "file": "crates/core/src/engine.rs",
+    "old": "std::net::IpAddr::V6(a) => (1, u128::from_be_bytes(a.octets())),",
+    "new": "std::net::IpAddr::V6(a) => (1, u128::from_le_bytes(a.octets())),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_round_goes_by_address"
+    ]
+  },
+  {
+    "name": "host-order: a pass still behind is not followed",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    for _ in 0..2 {\n",
+    "new": "    for _ in 0..1 {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_forced_retransmission_goes_on_the_next_pass",
+      "scan::tests::a_pass_still_behind_is_followed"
     ]
   }
 ]

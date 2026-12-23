@@ -496,10 +496,11 @@ narrower *rendering* of the same result.
       window, as in `sendOK` (`:552-560`), and the connect driver wakes
       when one falls due, or `--max-rate` lets one go (`:1036-1070`); only
       the connect scan has the rates (`raw-scan-ignores-rate`). A forced
-      send that marks a host's rate-limit wait goes to a benched or fresh
-      probe instead, as in 7.94 (`:2245-2271`); the next forced send ends
-      the wait, and with nothing else to send the retransmission goes at
-      once (in a group, see `connect-scan-host-order`). The drivers sleep until the soonest host may send. 7.94's `-v`
+      send that marks a host's rate-limit wait goes to another probe
+      instead, as in 7.94, in the order `connect-scan-host-order` gives;
+      while `--min-rate` is still behind, the connect driver's next pass,
+      at once, sends the retransmission past the wait (`:2466-2477`). The
+      drivers sleep until the soonest host may send. 7.94's `-v`
       line "Increasing send delay for … from … to …" is not printed: the
       port prints no scan-progress lines at `-v`.
       *Measured* on loopback, 300 closed ports behind an `-o lo -d
@@ -576,9 +577,10 @@ narrower *rendering* of the same result.
       stopped learning. E, 100 ports dropped on 127.0.0.2 scanned with
       127.0.0.3's closed ports: 200 probes to 127.0.0.2 in 2.0 s and 1.9 s
       by 7.94, 2.9 s and 2.8 s by the port, which took 21.1 s for each
-      before. The second left is `connect-scan-host-order`: the port
-      fills 127.0.0.2's initial window first, so 127.0.0.3 waits on its
-      timeouts. A scan where one port answers and the rest are dropped
+      before. The second left was `connect-scan-host-order`: the port
+      filled 127.0.0.2's initial window first, so 127.0.0.3 waited on its
+      timeouts; now 2.0 s and 1.9 s, as 7.94. A scan where one port
+      answers and the rest are dropped
       measures nothing here: 7.94's `-d2` trace chose a ping probe and a
       ping host but sent no ping. Tests:
       `engine::tests::the_best_scored_answer_is_the_ping_probe`,
@@ -661,24 +663,107 @@ narrower *rendering* of the same result.
       it. Not unit-tested: the mocks bypass libpcap. The OS-detection and
       neighbour-discovery captures are unchanged
       (`osscan-capture-snaplen`).
-- [ ] `connect-scan-host-order` (`sys::scan::launch_ready`,
-      `sys::group`; ports
-      `doAnyNewProbes`, `scan_engine.cc:2244-2256`, and
-      `doAnyOutstandingRetransmits`, `:2478`) — **the connect driver offers
-      each send to the first host that can take it, starting from the
-      first host every time; 7.94 goes round the hosts.** In a group the
-      first host with room fills its window before the next is offered a
-      probe, and a burst of sends `--min-rate` forces, which pass the
-      window, all go to one host. Likewise a forced send a host could only
-      use for a retransmission at a new try number goes out at once, where
-      7.94 marks that host's wait (`:2466-2476`) and gives the send to
-      another host's probe, keeping the first waiting until a later forced
-      send reaches it or its second ends (`sendOK`, `:552-572`). The raw
-      driver orders its sends the same way: measuring
-      `scan-engine-timing-pings`, 7.94 sent its first ten SYNs five to each
-      of two hosts, the port all ten to the first, so the second, which
-      answered, waited a second on the first's timeouts. Older than
-      `scan-engine-send-delay`, found in its review. Open.
+- [x] `connect-scan-host-order` (`sys::scan::launch_ready`,
+      `sys::group`, `core::engine::SendOrder`, `core::engine::HostRound`;
+      ports `ultra_scan`'s passes, `scan_engine.cc:2788-2794`, with
+      `doAnyNewProbes` and `doAnyRetryStackRetransmits`, `:2235-2280`,
+      `nextIncompleteHost`, `:760-776`, `doAnyOutstandingRetransmits`,
+      `:2407-2490`, and the host set's order, `HssPredicate`, `:101-106`)
+      — **the drivers offered each send to the first host that could take
+      it, starting from the first host given every time; they now go round
+      the hosts as 7.94 does.** The hosts go in 7.94's order, by address
+      (`sockaddr_storage_cmp`, `nbase_misc.c:131-155`): IPv4 before IPv6,
+      an IPv4 address compared as its `s_addr` read as a native integer,
+      so, on the little-endian machines the port targets, by its last byte
+      first, and IPv6 byte by byte. Each pass offers retransmissions in
+      rounds from the first host, one a host a round, until a round sends
+      none; then benched probes, then fresh ones, each going round the
+      hosts one at a time from where the last went round left off, until
+      it has been all the way round without a send. The group's gate is
+      checked before each host (part of `GroupScanStats::sendOK`,
+      `:322-404`; the rest is `scan-engine-sends-between-waits`), and a
+      shut gate ends that kind's turn; the round still moves past the host
+      each later kind would start at, as the C fetches before it checks. A
+      retransmission at a new try number marks the host's rate-limit wait
+      and is not sent, even by a send `--min-rate` forces (`:2466-2476`):
+      the send goes to the next probe offered, the host's own benched or
+      fresh ones in their turns or another host's. A pass after which
+      `--min-rate` is still behind is followed at once by another, as
+      7.94's wait for replies ends at once while a forced send is due
+      (`:1065-1072`), and that sends the retransmission, its try number
+      now recorded (`:2475-2477`); 7.94 runs its pings again first, the
+      port does not, though a ping can only fall due there after the first
+      pass's sends. The port stops after two passes: should `--min-rate`
+      fall behind during a first pass that was not forced and whose gate
+      was shut before the retransmissions, the second only marks the wait,
+      and the retransmission waits for the next answer or timeout, where
+      7.94's third pass sends it at once. Otherwise the retransmission goes once the host's
+      `sendOK` passes, which, once the wait ends, passes the delay and the
+      window until it goes (`:552-572`). Pings still go in the order
+      given (`scan-engine-ping-host-order`).
+      *Measured* on loopback with 127.0.0.2's 100 ports dropped by an `-o
+      lo -d 127.0.0.2` rule, scanned with closed ports on 127.0.0.3 (and
+      127.0.0.4), twice each: 7.94 took 2.0 s (`-sS`) and 1.9 s (`-sT`)
+      for `127.0.0.2 127.0.0.3`, `127.0.0.3 127.0.0.2` and the three
+      hosts; the previous build took 2.9-3.3 s and 2.8 s whenever 127.0.0.2
+      came first, and 2.0 s and 1.9 s when it came second; the port now
+      takes 2.0 s and 1.9 s in every order. Under strace, given `127.0.0.3
+      127.0.0.2`, 7.94's first ten SYNs and the port's alike go 3 2 3 2 3 2
+      3 2 3 2. The connect scan launches its probes in that order too, but
+      its `connect` calls follow as its tasks run
+      (`connect-scan-syscall-order`).
+      Tests: `engine::tests::sends_go_round_the_hosts`,
+      `a_shut_gate_still_moves_the_cursor`, `the_round_goes_by_address`,
+      `a_new_try_number_is_not_sent_even_forced`;
+      `scan::tests::the_first_sends_go_round_the_hosts`,
+      `forced_sends_go_round_the_hosts`, `the_round_goes_by_address`,
+      `a_shut_gate_still_moves_the_round`,
+      `a_forced_send_passes_a_host_marking_its_wait`,
+      `a_forced_retransmission_goes_on_the_next_pass`,
+      `a_pass_still_behind_is_followed`;
+      `group::tests::the_first_sends_go_round_the_hosts`. Sabotage entries
+      141-155 of `tests/differential/m7/sabotage_stepc.json`, with 102 and
+      105-110 re-pointed at the new code. Older than
+      `scan-engine-send-delay`, found in its review.
+- [ ] `connect-scan-syscall-order` (`sys::scan::spawn_connect`; ports
+      `sendConnectScanProbe`, `scan_engine_connect.cc:456`) — **the connect
+      scan's `connect` calls go out in the order its tasks first run, not
+      the order it launches them.** Each probe's connect is a task, and the
+      runtime's worker threads start a burst of them in no fixed order;
+      7.94 calls `connect` as it sends each probe. Under strace, given
+      `127.0.0.3 127.0.0.2` with 127.0.0.2 dropped, 7.94's first ten went
+      3 2 3 2 3 2 3 2 3 2 and the port's 3 2 2 2 2 3 3 3 3 2, the same
+      five each, within the same millisecond; the scan's time and results
+      match. Found in review of `connect-scan-host-order`. Open.
+- [ ] `scan-engine-ping-host-order` (`sys::scan::send_pings`,
+      `sys::group`; ports `doAnyPings`, `scan_engine.cc:2333-2365`) —
+      **timing pings go to the hosts in the order given; 7.94 goes over
+      its host set, by address (`:2339`, `HssPredicate`, `:101-106`).**
+      Whenever two or more pings go in one pass they go in a different
+      order, and with the group's gate shutting partway, different hosts'
+      pings go. Not measured. Older than `connect-scan-host-order`, found
+      in its review. Open.
+- [ ] `scan-engine-retransmit-order` (`core::engine::HostScheduler::take`;
+      ports `doAnyOutstandingRetransmits`, `scan_engine.cc:2455-2486`) —
+      **a host retransmits its oldest timed-out probe first; 7.94 walks
+      its outstanding probes from the newest, keeping its place from round
+      to round within a pass.** So the ports retransmitted first differ,
+      and within one pass 7.94 goes past a probe that has just marked the
+      host's rate-limit wait, where a forced send in the port's next round
+      sends it. Not measured. Older than `connect-scan-host-order`, found
+      in its review. Open.
+- [ ] `scan-engine-sends-between-waits` (`sys::scan::group_gate`,
+      `sys::group`; ports `GroupScanStats::sendOK`,
+      `scan_engine.cc:330-343`, `:381`, and `ConnectScanInfo::sendOK`,
+      `scan_engine_connect.cc:139-141`) — **the group's gate lacks three
+      of 7.94's checks.** 7.94 sends at most 50 probes between waits for
+      replies; once it has sent any since its last wait, a connect scan
+      (or one without good capture times) sends nothing more after
+      `max(srtt * 3/4, 50 ms)` has passed since that wait; and a connect
+      scan opens no more sockets than `maxSocketsAllowed`. The port has
+      none of these, so with large windows it can send more than 50
+      probes in one pass. Not measured. Older than
+      `connect-scan-host-order`, found in its review. Open.
 - [ ] `osscan-capture-snaplen` (`sys::osscan`, `sys::fpengine`; ports
       `osscan2.cc:410`) — **OS detection captures 65535 bytes a frame;
       7.94 captures 8192.** The same small capture ring that lost port-scan

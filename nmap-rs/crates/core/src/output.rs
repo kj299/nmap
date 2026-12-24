@@ -128,10 +128,25 @@ fn is_ignored_state(host: &Host, state: PortState, meta: &ScanMeta) -> bool {
 }
 
 /// The ports listed individually for a host, in the order they were discovered.
+///
+/// Each state is judged once: the judgement counts the host's ports, so
+/// judging it again for every port took time growing with their square
+/// (`scan-thousands-of-ports-slow`).
 fn shown_ports<'a>(host: &'a Host, meta: &ScanMeta) -> Vec<&'a crate::model::Port> {
+    let mut judged: Vec<(PortState, bool)> = Vec::new();
     host.ports
         .iter()
-        .filter(|p| !is_ignored_state(host, p.state, meta))
+        .filter(|p| {
+            let ignored = match judged.iter().find(|(s, _)| *s == p.state) {
+                Some(&(_, ignored)) => ignored,
+                None => {
+                    let ignored = is_ignored_state(host, p.state, meta);
+                    judged.push((p.state, ignored));
+                    ignored
+                }
+            };
+            !ignored
+        })
         .collect()
 }
 
@@ -2488,6 +2503,29 @@ mod tests {
             }
         }
         h
+    }
+
+    /// Picking the ports to list judges each state once, not once a port:
+    /// 60000 closed ports and an open one take moments, where judging every
+    /// port's state again, counting all the ports each time, took seconds
+    /// (`scan-thousands-of-ports-slow`). Only the open port is listed.
+    #[cfg_attr(miri, ignore = "times a 60000-port host; too slow under miri")]
+    #[test]
+    fn listing_many_ports_takes_time_linear_in_them() {
+        let h = with_ports(
+            2,
+            Protocol::Tcp,
+            &[
+                (PortState::Closed, Reason::ConnRefused, 60000),
+                (PortState::Open, Reason::ConnAccept, 1),
+            ],
+        );
+        let began = std::time::Instant::now();
+        let shown = shown_ports(&h, &meta());
+        let took = began.elapsed();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].state, PortState::Open);
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     }
 
     /// Every port in an ignored state, as 7.94 writes it (*measured*,

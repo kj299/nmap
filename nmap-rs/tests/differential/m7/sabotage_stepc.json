@@ -3567,5 +3567,24 @@
     "expect": [
       "group::tests::a_host_out_of_time_is_retired_not_expired"
     ]
+  },
+  {
+    "name": "thousands-of-ports: each port's state judged again",
+    "file": "crates/core/src/output.rs",
+    "old": "                    judged.push((p.state, ignored));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests::listing_many_ports"
+    ],
+    "expect": [
+      "output::tests::listing_many_ports_takes_time_linear_in_them"
+    ]
   }
 ]

@@ -838,17 +838,53 @@ narrower *rendering* of the same result.
       dropped ports: 7.94 2.10-2.14 s, the port 2.05-2.09 s (2.06-2.09 s
       before). Pinned by the engine's, the connect driver's and the raw
       driver's tests and sabotage entries 156-183.
-- [ ] `scan-thousands-of-ports-slow` (`sys::scan::run_group`,
-      `sys::group`) — **a scan of many thousands of ports is far slower
-      than 7.94's.** Measured on loopback, `-sT -p1-N -n -Pn 127.0.0.1`,
-      all closed but one: 2500 ports take 0.07 s and 5000 take 0.15 s, as
-      7.94 does, but 10000 take 1.8-2.0 s and 20000 take 10-11 s, where
-      7.94 takes 0.15 s; `-sS` on 20000 ports takes 7-8 s to 7.94's 0.2 s.
-      The output matches 7.94's. The builds before and after
-      `scan-engine-sends-between-waits` take the same time, so that change
-      did not cause it; the growth suggests work per pass that grows with
-      the ports. Not investigated. Found measuring
-      `scan-engine-sends-between-waits`. Open.
+- [x] `scan-thousands-of-ports-slow` (`core::output::shown_ports`) —
+      **a scan of many thousands of ports was far slower than 7.94's; the
+      time was in writing the report, not in the scan.** Picking the
+      ports to list judged each port's state afresh, as 7.94 asks
+      `isIgnoredState` of each port (`output.cc:661`, `:714`), but each of
+      the port's judgements counted all the host's ports
+      (`is_ignored_state`, after `PortList::isIgnoredState`,
+      `portlist.cc:788-823`), so each output format took time growing with
+      the square of the ports. Each state is now judged once. *Measured*
+      on loopback, `-n -Pn 127.0.0.1`, all closed but one, against 7.94
+      (and the build before, where run): `-sT -p1-20000` 10-11 s, now 0.13 s (7.94 0.13
+      s); `-sT -p-` 0.40 s (7.94 1.37 s); `-sS -p1-20000` 7.2 s, now 0.23 s
+      (7.94 0.17 s); `-sS -p-` 88 s, now 0.60 s (7.94 0.33 s); `-sT -p-` on
+      two hosts 0.75 s (7.94 0.72 s). The normal, XML and grepable output
+      of the build before and after are the same at `-v`, `-vv`, `-d`,
+      `--open` and `-sS`. The raw scan's remaining gap is the work done a
+      pass: the port expires probes and finds its next deadline over every
+      probe in flight at each frame it takes, where 7.94 does so once a
+      wait, after taking every frame ready (`raw-scan-work-per-frame`).
+      Pinned by
+      `listing_many_ports_takes_time_linear_in_them` and sabotage entry
+      184.
+- [ ] `raw-scan-work-per-frame` (`sys::group::group_scan`; ports
+      `waitForResponses`, `scan_engine.cc:2543-2571`, and `processData`,
+      `:2575-2700`) — **a raw scan of many ports takes up to twice 7.94's
+      time.** Each of the port's waits takes one frame, and each pass
+      after it expires probes and finds the next deadline over every
+      probe in flight, so the work grows with frames times probes in
+      flight; 7.94 takes every frame ready in one wait and walks its
+      probes once after it. *Measured* on loopback, `-sS -n -Pn
+      127.0.0.1`: 20000 ports 0.23 s (7.94 0.17 s), all 65535 0.60 s
+      (7.94 0.33 s), where profiling puts most of the port's time in
+      `expire_due` and the deadline. Taking every ready frame in one wait
+      would also close the one-frame-a-wait difference
+      `scan-engine-sends-between-waits` records. Found closing
+      `scan-thousands-of-ports-slow`. Open.
+- [ ] `output-script-lookup-quadratic` (`core::model::HostScripts::port`,
+      `core::output`, `core::nse::engine`, `cli::main`) — **a host with
+      thousands of ports that have script or version results is reported
+      in time growing with the square of them.** `HostScripts::port`
+      finds a port's script results by a search over every port that has
+      any, once a listed port in each output format; building
+      `HostScripts` (`nse/engine.rs`) and storing `-sV` results
+      (`cli/src/main.rs`) each search the host's ports a result. 7.94
+      keeps them on the port itself. Not measured; without scripts or
+      `-sV` the lists are empty. Found in review of
+      `scan-thousands-of-ports-slow`. Open.
 - [ ] `osscan-capture-snaplen` (`sys::osscan`, `sys::fpengine`; ports
       `osscan2.cc:410`) — **OS detection captures 65535 bytes a frame;
       7.94 captures 8192.** The same small capture ring that lost port-scan

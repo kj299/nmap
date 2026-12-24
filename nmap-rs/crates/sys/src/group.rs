@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use nmap_core::build::{BuildError, Ipv4Spec, Ipv6Spec, PacketOverrides, ProbeSpec};
 use nmap_core::classify::{default_port_state, ScanType};
-use nmap_core::engine::{GroupScheduler, HostScheduler, Probe};
+use nmap_core::engine::{GroupScheduler, HostRound, HostScheduler, Probe};
 use nmap_core::flagscan::{build_flag_probe, flags_for, match_flag_response, FlagMatchCtx};
 use nmap_core::hosttimeout::Timeval;
 use nmap_core::ipfamily::IpFamily;
@@ -368,6 +368,10 @@ where
     let mut ipid: u16 = base_port;
     // The next timing ping's sequence number, its try number's offset.
     let mut ping_seq: u32 = 0;
+    // The hosts in 7.94's order, and where their round resumes
+    // (`nextIncompleteHost`'s `nextI`).
+    let addrs: Vec<IpAddr> = ctxs.iter().map(|c| c.target.into()).collect();
+    let mut round = HostRound::new(&addrs);
     // Once the capture has ended, `recv` is ready at once with `None` forever:
     // polling it would spin this loop until the next probe deadline. A capture that
     // ended in an error ends the scan with it, as 7.94's `read_reply_pcap` exits
@@ -476,62 +480,67 @@ where
             }
         }
 
-        // Launch every probe the group window + each host's own window permit.
-        loop {
+        // Launch every probe the group window + each host's own window
+        // permit, offered to the hosts in 7.94's order (`SendOrder`):
+        // retransmissions in rounds from the first host, then benched and
+        // fresh probes going round the hosts from where the last pass left
+        // off, the hosts in address order ([`HostRound`]). A full group
+        // window ends that kind's turn (`GroupScanStats::sendOK`,
+        // `scan_engine.cc:322-404`; its cap of 50 sends between waits is
+        // `scan-engine-sends-between-waits`). (The raw scans keep no rate:
+        // `raw-scan-ignores-rate`.)
+        let mut order = round.pass(|i| ctxs[i].finished());
+        while let Some((idx, send_kind)) = order.next_offer() {
             let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
             if !group.may_admit(incomplete) {
-                break;
+                order.close_phase();
+                continue;
             }
-            let mut launched = false;
             let now_launch = now_us(start);
             let clock_now = crate::hostclock::now();
-            for (idx, ctx) in ctxs.iter_mut().enumerate() {
-                if ctx.finished() {
-                    continue;
-                }
-                // A host out of time sends nothing more (`sendOK`,
-                // `scan_engine.cc:546`); the next pass retires it.
-                if ctx.clock.timed_out(clock_now) {
-                    continue;
-                }
-                // `next_probe` applies the host's pacing (its send delay, or a
-                // rate-limit wait): a held host is skipped, not the group.
-                let Some(probe) = ctx.sched.next_probe(now_launch, &group) else {
-                    continue;
-                };
-                ipid = ipid.wrapping_add(1);
-                // The one site where --ttl / --badsum / -S take effect. A default
-                // `overrides` leaves these bytes exactly as before the options
-                // existed, which is what makes the wiring safe to review.
-                let spec = A::probe_spec(src, ctx.target, ipid, overrides);
-                match kind.build_probes(&spec, base_port, probe.port, probe.tryno) {
-                    // One logical probe, one outstanding entry, however many datagrams
-                    // it takes — a reply is matched by (port, tryno), and for UDP we
-                    // cannot tell which payload provoked it anyway.
-                    Ok(pkts) if !pkts.is_empty() => {
-                        // The host's clock starts with its first probe
-                        // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
-                        ctx.clock.start(clock_now);
-                        for pkt in &pkts {
-                            let _ = sender.send(pkt);
-                        }
-                        group.on_send();
-                        let now = now_us(start);
-                        outstanding.insert((idx, probe.port, probe.tryno), (now, Sent::Probe));
+            let ctx = &mut ctxs[idx];
+            // A host out of time sends nothing more (`sendOK`,
+            // `scan_engine.cc:546`); the next pass retires it. `take` applies
+            // the host's pacing (its send delay, or a rate-limit wait) and
+            // its window.
+            let taken = if ctx.finished() || ctx.clock.timed_out(clock_now) {
+                None
+            } else {
+                ctx.sched.take(send_kind, now_launch, false, &group)
+            };
+            let Some(probe) = taken else {
+                order.sent(false);
+                continue;
+            };
+            ipid = ipid.wrapping_add(1);
+            // The one site where --ttl / --badsum / -S take effect. A default
+            // `overrides` leaves these bytes exactly as before the options
+            // existed, which is what makes the wiring safe to review.
+            let spec = A::probe_spec(src, ctx.target, ipid, overrides);
+            match kind.build_probes(&spec, base_port, probe.port, probe.tryno) {
+                // One logical probe, one outstanding entry, however many datagrams
+                // it takes — a reply is matched by (port, tryno), and for UDP we
+                // cannot tell which payload provoked it anyway.
+                Ok(pkts) if !pkts.is_empty() => {
+                    // The host's clock starts with its first probe
+                    // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
+                    ctx.clock.start(clock_now);
+                    for pkt in &pkts {
+                        let _ = sender.send(pkt);
                     }
-                    // A build error, or a kind that produced nothing to send: this
-                    // attempt cannot be made, so retire it as a timeout would.
-                    Ok(_) | Err(_) => {
-                        ctx.sched.on_timeout(probe);
-                    }
+                    group.on_send();
+                    let now = now_us(start);
+                    outstanding.insert((idx, probe.port, probe.tryno), (now, Sent::Probe));
                 }
-                launched = true;
-                break;
+                // A build error, or a kind that produced nothing to send: this
+                // attempt cannot be made, so retire it as a timeout would.
+                Ok(_) | Err(_) => {
+                    ctx.sched.on_timeout(probe);
+                }
             }
-            if !launched {
-                break;
-            }
+            order.sent(true);
         }
+        round.end(&order);
 
         // The ports given up on since the last pass, by a timeout, a probe
         // that could not be built, or an answer that ended the bench's wait,
@@ -2424,6 +2433,52 @@ mod tests {
             }
             Ok(packet.len())
         }
+    }
+
+    /// The group's first sends go round its hosts one at a time, as 7.94's
+    /// `doAnyNewProbes` does (`scan_engine.cc:2235-2256`), not ten to the
+    /// first host: here five each, alternating, in the initial window of
+    /// ten. They start at the second host in address order, 127.0.0.3,
+    /// though it is given first: the round goes by address, as 7.94's host
+    /// set does (`HssPredicate`, `scan_engine.cc:101-106`), and the
+    /// benched-probe turn before them went round both, sending nothing,
+    /// and stopped back at 127.0.0.2 with the round past it, as 7.94's
+    /// first SYN goes to the second host too (measured with strace,
+    /// `scan-engine-timing-pings`).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn the_first_sends_go_round_the_hosts() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sender = MockSender {
+            sent: Arc::clone(&sent),
+        };
+        let targets = [Ipv4Addr::new(127, 0, 0, 3), Ipv4Addr::new(127, 0, 0, 2)];
+        let ports: Vec<u16> = (1..=10).collect();
+        group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &ports,
+            sender,
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            TimingParams::for_template(TimingTemplate::Normal),
+            0,
+            40000,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let first: Vec<u8> = sent.lock().unwrap()[..10].iter().map(|p| p[19]).collect();
+        assert_eq!(first, [3, 2, 3, 2, 3, 2, 3, 2, 3, 2]);
     }
 
     /// A target, `target`, that answers every SYN with a RST; any other is

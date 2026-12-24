@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 
-use nmap_core::engine::{GroupScheduler, HostScheduler, Probe, RateLimiter, RateVerdict};
+use nmap_core::engine::{
+    GroupScheduler, HostRound, HostScheduler, Probe, RateLimiter, RateVerdict,
+};
 use nmap_core::hosttimeout::{HostClock, Timeval};
 use nmap_core::model::{Host, HostState, Port, PortState, Protocol, Reason, ScanResults};
 use nmap_core::timing::{TimingParams, TimingTemplate};
@@ -204,6 +206,9 @@ async fn run_group<C, F>(
     let start = Instant::now();
     let mut set: JoinSet<Done> = JoinSet::new();
     let mut in_flight: InFlight = HashMap::new();
+    // The hosts in 7.94's order, and where their round resumes
+    // (`nextIncompleteHost`'s `nextI`).
+    let mut round = round_of(ctxs);
 
     loop {
         // Each pass over the incomplete hosts retires those out of time
@@ -219,7 +224,16 @@ async fn run_group<C, F>(
             }
             break;
         }
-        launch_ready(ctxs, group, rate, start, &mut set, &mut in_flight, connect);
+        launch_ready(
+            ctxs,
+            group,
+            rate,
+            start,
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            connect,
+        );
 
         // The earliest host deadline: no wait below runs past it, so a host's
         // work stops at its timeout (decision D4). Nor past the moment a
@@ -227,8 +241,13 @@ async fn run_group<C, F>(
         // again, so a waiting host is not left until some probe completes;
         // nor past the moment `--min-rate` forces a send, or `--max-rate`
         // lets one go (`UltraScanInfo::sendOK`, `scan_engine.cc:1036-1070`).
-        // A forced send already due finds no host with work (a host with
-        // work takes it), and only an event below can give one some.
+        // A forced send still due finds no host with work: a host with work
+        // took one, and a retransmission that marked its wait went on
+        // `launch_ready`'s second pass; only an event below can give one
+        // some. (Unless `--min-rate` fell behind during an unforced first
+        // pass whose gate was shut: then the second pass marks the wait and
+        // the retransmission waits for that event; see
+        // `connect-scan-host-order`.)
         let now = now_us(start);
         let min_rate_wait = rate
             .must_send_at()
@@ -498,7 +517,14 @@ fn earliest_deadline(ctxs: &[HostCtx]) -> Option<i64> {
 }
 
 /// Launch as many probes as the rate limiter, the group window, and each host's
-/// own congestion window currently permit.
+/// own congestion window currently permit, offered to the hosts in 7.94's
+/// order ([`SendOrder`](nmap_core::engine::SendOrder)): retransmissions in
+/// rounds from the first host, then benched and fresh probes going round
+/// the hosts from where `round` left off, the hosts by address
+/// ([`HostRound`]). The group's gate ([`group_gate`]) is checked before
+/// each host: `--max-rate` too early, or the window full and `--min-rate`
+/// not behind, ends that kind's turn; `--min-rate` behind forces the send
+/// past the host's gates (`sendOK`, `scan_engine.cc:552-560`).
 #[allow(clippy::too_many_arguments)]
 fn launch_ready<C, F>(
     ctxs: &mut [HostCtx],
@@ -507,72 +533,94 @@ fn launch_ready<C, F>(
     start: Instant,
     set: &mut JoinSet<Done>,
     in_flight: &mut InFlight,
+    round: &mut HostRound,
     connect: C,
 ) where
     C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
     F: Future<Output = ConnectResult> + Send + 'static,
 {
     send_pings(ctxs, group, rate, start, set, in_flight, connect);
-    loop {
+    // A pass after which `--min-rate` is still behind, a host having marked
+    // its rate-limit wait (`scan_engine.cc:2466-2476`), is followed by
+    // another at once: 7.94's wait for replies ends at once while a forced
+    // send is due (`waitForResponses`, `:1065-1072`), and its next pass
+    // sends the retransmission, its try number now recorded (`:2475-2477`).
+    // Anything else the forced gates allow went in the first pass. The
+    // driver's own wake skips a forced send already due.
+    for _ in 0..2 {
+        let mut order = round.pass(|i| ctxs[i].finished());
         let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-        let verdict = rate.verdict(now_us(start));
-        if matches!(verdict, RateVerdict::TooEarly(_)) {
-            return;
-        }
-        // `--min-rate` behind schedule forces a send past the congestion gate.
-        let must_send = matches!(verdict, RateVerdict::MustSend);
-        if !must_send && !group.may_admit(incomplete) {
-            return;
-        }
-
-        // Find a host that can and wants to send. `next_probe` applies the host's
-        // own congestion gate, so a host at its window is skipped.
-        let mut launched = false;
-        let now = now_us(start);
-        let clock_now = hostclock::now();
-        for (idx, ctx) in ctxs.iter_mut().enumerate() {
-            if ctx.finished() {
+        while let Some((idx, kind)) = order.next_offer() {
+            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {
+                order.close_phase();
                 continue;
-            }
-            // A host out of time sends nothing more (`sendOK`,
-            // `scan_engine.cc:546`); the next pass retires it.
-            if ctx.host.clock.timed_out(clock_now) {
-                continue;
-            }
-            // `next_probe` applies the host's pacing too: a host that sent too
-            // recently, or waits out a rate limit, is skipped, not the group.
-            // A send `--min-rate` forces passes those too (`sendOK`,
-            // `scan_engine.cc:552-560`).
-            let taken = if must_send {
-                ctx.sched.next_probe_forced(now, group)
-            } else {
-                ctx.sched.next_probe(now, group)
             };
-            if let Some(probe) = taken {
-                // The host's clock starts with its first probe
-                // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
-                ctx.host.clock.start(clock_now);
-                group.on_send();
-                rate.record_send(now_us(start));
-                let timeout = connect_timeout(&ctx.sched, group);
-                let addr = SocketAddr::new(ctx.host.address, probe.port);
-                spawn_connect(
-                    set,
-                    in_flight,
-                    connect,
-                    idx,
-                    Sent::Probe(probe),
-                    addr,
-                    timeout,
-                    start,
-                );
-                launched = true;
-                break;
-            }
+            let now = now_us(start);
+            let clock_now = hostclock::now();
+            let ctx = &mut ctxs[idx];
+            // A host out of time sends nothing more (`sendOK`,
+            // `scan_engine.cc:546`); the next pass retires it. `take` applies
+            // the host's own gates: its pacing (the send delay, a rate-limit
+            // wait) and its window.
+            let taken = if ctx.finished() || ctx.host.clock.timed_out(clock_now) {
+                None
+            } else {
+                ctx.sched.take(kind, now, forced, group)
+            };
+            let Some(probe) = taken else {
+                order.sent(false);
+                continue;
+            };
+            // The host's clock starts with its first probe
+            // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
+            ctx.host.clock.start(clock_now);
+            group.on_send();
+            rate.record_send(now_us(start));
+            let timeout = connect_timeout(&ctx.sched, group);
+            let addr = SocketAddr::new(ctx.host.address, probe.port);
+            spawn_connect(
+                set,
+                in_flight,
+                connect,
+                idx,
+                Sent::Probe(probe),
+                addr,
+                timeout,
+                start,
+            );
+            order.sent(true);
         }
-        if !launched {
-            return;
+        round.end(&order);
+        if !matches!(rate.verdict(now_us(start)), RateVerdict::MustSend) {
+            break;
         }
+    }
+}
+
+/// The round of `ctxs`' hosts, in 7.94's order ([`HostRound`]), from the
+/// first.
+fn round_of(ctxs: &[HostCtx]) -> HostRound {
+    let addrs: Vec<IpAddr> = ctxs.iter().map(|c| c.host.address).collect();
+    HostRound::new(&addrs)
+}
+
+/// The group's gate before a send at `now_us` (`GroupScanStats::sendOK`,
+/// `scan_engine.cc:322-404`), with `incomplete` hosts not yet done:
+/// `None` when `--max-rate` says too early, or when the group window is
+/// full and `--min-rate` is not behind; else whether `--min-rate` forces
+/// the send past the host's own gates (`sendOK`, `:552-560`). The rest of
+/// 7.94's gate, the cap of 50 sends between waits and the connect scan's
+/// stop a while after its last wait, is `scan-engine-sends-between-waits`.
+fn group_gate(
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    incomplete: usize,
+    now_us: i64,
+) -> Option<bool> {
+    match rate.verdict(now_us) {
+        RateVerdict::TooEarly(_) => None,
+        RateVerdict::MustSend => Some(true),
+        _ => group.may_admit(incomplete).then_some(false),
     }
 }
 
@@ -627,12 +675,8 @@ fn send_pings<C, F>(
     F: Future<Output = ConnectResult> + Send + 'static,
 {
     let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-    let group_ok = |group: &GroupScheduler, rate: &RateLimiter| -> Option<bool> {
-        match rate.verdict(now_us(start)) {
-            RateVerdict::TooEarly(_) => None,
-            RateVerdict::MustSend => Some(true),
-            _ => group.may_admit(incomplete).then_some(false),
-        }
+    let group_ok = |group: &GroupScheduler, rate: &RateLimiter| {
+        group_gate(group, rate, incomplete, now_us(start))
     };
     let clock_now = hostclock::now();
     for (idx, ctx) in ctxs.iter_mut().enumerate() {
@@ -1319,6 +1363,251 @@ mod tests {
         }
         let after = ctxs[0].sched.probe_timeout_us(&g);
         assert!(after > before, "{before} -> {after}");
+    }
+
+    /// A pass the group's gate keeps shut still moves the round: each kind
+    /// after the retransmissions takes its first host from it, as 7.94
+    /// fetches the host before it checks the gate (`scan_engine.cc:2244`,
+    /// `:2268`). Window held to one send: the first pass sends to the
+    /// second host; a shut pass moves the round two hosts on; and once the
+    /// window opens the next send goes to the first host, not the second
+    /// again.
+    #[tokio::test]
+    async fn a_shut_gate_still_moves_the_round() {
+        let ports: Vec<u16> = (1..=10).collect();
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 4), &ports, 0, 0),
+        ];
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+        for pass in 0..3 {
+            if pass == 2 {
+                // A fresh group, its window open again.
+                group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+            }
+            let mut rate = RateLimiter::new(None, None);
+            launch_ready(
+                &mut ctxs,
+                &mut group,
+                &mut rate,
+                Instant::now(),
+                &mut set,
+                &mut in_flight,
+                &mut round,
+                silent,
+            );
+        }
+        let held: Vec<u32> = ctxs.iter().map(|c| c.sched.in_flight()).collect();
+        assert_eq!(held, [1, 1, 0]);
+        set.abort_all();
+    }
+
+    /// A send `--min-rate` forces that a host could only use for a
+    /// retransmission at a new try number marks that host's wait and goes
+    /// to the next host's probe (`scan_engine.cc:2466-2476`), not out at
+    /// once.
+    #[tokio::test]
+    async fn a_forced_send_passes_a_host_marking_its_wait() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &[1, 2], 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &[1, 2], 0, 0),
+        ];
+        let a = ctxs[0].sched.next_probe(0, &g).unwrap();
+        let _b = ctxs[0].sched.next_probe(0, &g).unwrap();
+        ctxs[0].sched.on_timeout(a);
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+        let mut rate = RateLimiter::new(Some(1.0), None);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        launch_ready(
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            Instant::now(),
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        assert_eq!(
+            (ctxs[0].sched.in_flight(), ctxs[1].sched.in_flight()),
+            (1, 1),
+            "the forced send went to 127.0.0.3"
+        );
+        assert!(ctxs[0].sched.send_wait_until().is_some(), "127.0.0.2 waits");
+        set.abort_all();
+    }
+
+    /// A send `--min-rate` forces whose only taker is a retransmission at a
+    /// new try number marks the host's wait, and the pass after, at once,
+    /// sends it, as 7.94's does (`scan_engine.cc:1065-1072`, `:2475-2477`),
+    /// rather than leaving it to the end of the wait.
+    #[tokio::test]
+    async fn a_forced_retransmission_goes_on_the_next_pass() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[1, 2], 0, 0)];
+        let a = ctxs[0].sched.next_probe(0, &g).unwrap();
+        let _b = ctxs[0].sched.next_probe(0, &g).unwrap();
+        ctxs[0].sched.on_timeout(a);
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut rate = RateLimiter::new(Some(1.0), None);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        launch_ready(
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            Instant::now(),
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        assert_eq!(ctxs[0].sched.in_flight(), 2, "the retransmission went");
+        set.abort_all();
+    }
+
+    /// `--min-rate` still behind after a pass that sent sends the
+    /// retransmission a host's wait held on the pass after, at once, as
+    /// 7.94's next pass does (`scan_engine.cc:1065-1072`, `:2475-2477`):
+    /// a second behind at 1000 a second, the first pass sends port 3 and
+    /// marks port 1's wait, the second sends port 1 again.
+    #[tokio::test]
+    async fn a_pass_still_behind_is_followed() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[1, 2, 3], 0, 0)];
+        let a = ctxs[0].sched.next_probe(0, &g).unwrap();
+        let _b = ctxs[0].sched.next_probe(0, &g).unwrap();
+        ctxs[0].sched.on_timeout(a);
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut rate = RateLimiter::new(Some(1000.0), None);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a second ago");
+        launch_ready(
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            start,
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        assert_eq!(ctxs[0].sched.in_flight(), 3, "port 3, then port 1 again");
+        set.abort_all();
+    }
+
+    /// The round goes by address, as 7.94's host set does (`HssPredicate`,
+    /// `scan_engine.cc:101-106`), not by the order the targets were given:
+    /// given 127.0.0.4, .2 and .3, with the group's window held to one
+    /// send, the first goes to 127.0.0.3, the second by address (the
+    /// benched-probe turn went round from 127.0.0.2), not to .4, the first
+    /// given, nor to .2, the second given.
+    #[tokio::test]
+    async fn the_round_goes_by_address() {
+        let ports: Vec<u16> = (1..=10).collect();
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 4), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &ports, 0, 0),
+        ];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+        let mut rate = RateLimiter::new(None, None);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        launch_ready(
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            Instant::now(),
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        let held: Vec<u32> = ctxs.iter().map(|c| c.sched.in_flight()).collect();
+        assert_eq!(held, [0, 0, 1]);
+        set.abort_all();
+    }
+
+    /// The group's first sends go round its hosts one at a time, as 7.94's
+    /// `doAnyNewProbes` does (`scan_engine.cc:2235-2256`), so the initial
+    /// window of ten holds five of each host's, not ten of the first's.
+    #[tokio::test]
+    async fn the_first_sends_go_round_the_hosts() {
+        let ports: Vec<u16> = (1..=10).collect();
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &ports, 0, 0),
+        ];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut rate = RateLimiter::new(None, None);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        launch_ready(
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            Instant::now(),
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        assert_eq!(
+            (ctxs[0].sched.in_flight(), ctxs[1].sched.in_flight()),
+            (5, 5)
+        );
+        set.abort_all();
+    }
+
+    /// Sends `--min-rate` forces go round the hosts too: with the group's
+    /// window held to one, each pass sends only the one forced probe, and
+    /// four passes give each of two hosts two, where offering every send to
+    /// the first host first gave it all four.
+    #[tokio::test]
+    async fn forced_sends_go_round_the_hosts() {
+        let ports: Vec<u16> = (1..=10).collect();
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &ports, 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &ports, 0, 0),
+        ];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        for _ in 0..4 {
+            // A fresh limiter is behind at once: one forced send.
+            let mut rate = RateLimiter::new(Some(1.0), None);
+            launch_ready(
+                &mut ctxs,
+                &mut group,
+                &mut rate,
+                Instant::now(),
+                &mut set,
+                &mut in_flight,
+                &mut round,
+                silent,
+            );
+        }
+        assert_eq!(
+            (ctxs[0].sched.in_flight(), ctxs[1].sched.in_flight()),
+            (2, 2)
+        );
+        set.abort_all();
     }
 
     async fn silent(_: SocketAddr, timeout: Duration) -> ConnectResult {

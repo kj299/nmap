@@ -363,6 +363,10 @@ pub struct HostScheduler {
 /// limit has time to let up (`RLD_TIME_MS`, `scan_engine.cc:97`).
 const RLD_TIME_US: i64 = 1_000_000;
 
+/// The most probes 7.94 sends between waits for replies, unless
+/// `--min-rate` is behind (`GroupScanStats::sendOK`, `scan_engine.cc:381`).
+const SENDS_PER_WAIT: u64 = 50;
+
 /// How long a host, or the whole group, goes unanswered before it is sent a
 /// timing ping (`perf.pingtime`, `scan_engine.cc:126`).
 pub const PING_TIME_US: i64 = 1_250_000;
@@ -600,6 +604,16 @@ impl HostScheduler {
             return now_us >= until;
         }
         !self.delay_holds(now_us) && self.may_send(group)
+    }
+
+    /// Whether the host could send a probe at `now_us`, the group's gate
+    /// aside: it has work to do and `HostScanStats::sendOK` passes
+    /// (`scan_engine.cc:540-590`), as it always does for a send `--min-rate`
+    /// forces (`forced`, `:552-560`). The drivers ask it when a wait for
+    /// replies begins, as 7.94 asks `UltraScanInfo::sendOK` how long to wait
+    /// (`:2552`, `:1026-1079`).
+    pub fn ready_to_send(&self, now_us: i64, forced: bool, group: &GroupScheduler) -> bool {
+        self.has_work() && self.send_ok(now_us, forced, group)
     }
 
     /// Mark `probe` in flight, sent at `now_us` (`probeSent`), and count it
@@ -979,6 +993,14 @@ pub struct GroupScheduler {
     /// Whether a global ping is in flight: the ping host's only probe, as
     /// it has finished (`pinghost->num_probes_active`).
     global_ping_out: bool,
+    /// When the driver last waited for replies, and `probes_sent` when that
+    /// wait began (`last_wait`, `probes_sent_at_last_wait`,
+    /// `waitForResponses`, `scan_engine.cc:2543-2571`).
+    last_wait_us: i64,
+    probes_sent_at_last_wait: u64,
+    /// The most sockets a connect scan holds open at once
+    /// (`ConnectScanInfo::maxSocketsAllowed`); unbounded for other scans.
+    max_sockets: usize,
 }
 
 impl GroupScheduler {
@@ -1015,7 +1037,78 @@ impl GroupScheduler {
             lastping_sent_numprobes: 0,
             pinghost: None,
             global_ping_out: false,
+            last_wait_us: 0,
+            probes_sent_at_last_wait: 0,
+            max_sockets: usize::MAX,
         }
+    }
+
+    /// This group, a connect scan's, holding at most `max` sockets open at
+    /// once (`ConnectScanInfo::maxSocketsAllowed`,
+    /// `scan_engine_connect.cc:91-127`).
+    pub fn with_socket_cap(mut self, max: usize) -> Self {
+        self.max_sockets = max;
+        self
+    }
+
+    /// Whether `open` sockets are as many as the group may hold, so it
+    /// sends nothing until one closes; the first of the group's checks, not
+    /// even `--min-rate` passing it (`ConnectScanInfo::sendOK`,
+    /// `scan_engine_connect.cc:139-141`, from `GroupScanStats::sendOK`,
+    /// `scan_engine.cc:330`).
+    pub fn sockets_full(&self, open: usize) -> bool {
+        open >= self.max_sockets
+    }
+
+    /// The driver begins to wait for replies at `now_us`: the sends since
+    /// count from here (`waitForResponses`, `scan_engine.cc:2546-2548`).
+    pub fn wait_begins(&mut self, now_us: i64) {
+        self.last_wait_us = now_us;
+        self.probes_sent_at_last_wait = self.probes_sent;
+    }
+
+    /// The driver's wait for replies ended at `now_us` (`scan_engine.cc:2570`).
+    pub fn wait_ends(&mut self, now_us: i64) {
+        self.last_wait_us = now_us;
+    }
+
+    /// Probes sent, timing pings included, since the driver last began to
+    /// wait (`recentsends`, `scan_engine.cc:337`).
+    fn recent_sends(&self) -> u64 {
+        self.probes_sent
+            .saturating_sub(self.probes_sent_at_last_wait)
+    }
+
+    /// Whether the group must stop sending until it next waits for replies,
+    /// having sent since its last wait and gone on longer than three
+    /// quarters of its smoothed RTT, and at least 50 ms, since then
+    /// (`GroupScanStats::sendOK`, `scan_engine.cc:333-343`). 7.94 checks
+    /// this for the connect scan, which learns no exact reply times, and
+    /// where capture times are not to be trusted (`pcap_recv_timeval_valid`,
+    /// `tcpip.cc:1461-1467`: on Windows); not even `--min-rate` passes it.
+    pub fn waited_too_long_ago(&self, now_us: i64) -> bool {
+        if self.recent_sends() == 0 {
+            return false;
+        }
+        let to_ms = self
+            .to
+            .srtt
+            .saturating_mul(3)
+            .checked_div(4000)
+            .unwrap_or(0)
+            .max(50);
+        now_us
+            .saturating_sub(self.last_wait_us)
+            .checked_div(1000)
+            .unwrap_or(0)
+            > to_ms
+    }
+
+    /// Whether the group has sent 50 probes since it last began to wait,
+    /// the most 7.94 sends between waits, unless `--min-rate` is behind
+    /// (`GroupScanStats::sendOK`, `scan_engine.cc:374-382`).
+    pub fn sent_enough_for_one_wait(&self) -> bool {
+        self.recent_sends() >= SENDS_PER_WAIT
     }
 
     /// May the group admit another probe right now? Mirrors the group congestion
@@ -2116,6 +2209,73 @@ mod tests {
             "its own once it has one"
         );
         assert_ne!(t.probe_timeout_us(&g), g.probe_timeout_us());
+    }
+
+    /// The group sends at most 50 probes between waits for replies, a
+    /// global ping counting as one, and a wait begun starts the count again
+    /// (`GroupScanStats::sendOK`, `scan_engine.cc:337`, `:381`;
+    /// `waitForResponses`, `:2546-2548`).
+    #[test]
+    fn fifty_sends_fill_a_wait() {
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        for _ in 0..49 {
+            g.on_send();
+        }
+        assert!(!g.sent_enough_for_one_wait(), "49");
+        g.on_send();
+        assert!(g.sent_enough_for_one_wait(), "50");
+        g.wait_ends(10);
+        assert!(
+            g.sent_enough_for_one_wait(),
+            "a wait ending does not reset it"
+        );
+        g.wait_begins(10);
+        assert!(!g.sent_enough_for_one_wait(), "a wait begun does");
+        for _ in 0..49 {
+            g.on_send();
+        }
+        g.pinghost = Some((0, 1));
+        g.lastrcvd_us = -2_000_000;
+        g.lastping_sent_us = -2_000_000;
+        assert_eq!(g.take_global_ping(10), Some(0));
+        assert!(g.sent_enough_for_one_wait(), "49 and a global ping");
+    }
+
+    /// Once it has sent since its last wait, the group sends nothing more
+    /// longer than three quarters of its smoothed RTT, and at least 50 ms,
+    /// after that wait (`scan_engine.cc:333-343`): at 50 ms it may, at 51
+    /// it may not; with a 100 ms RTT, 75 ms. Unsent, it may whenever.
+    #[test]
+    fn a_long_pass_stops_until_the_next_wait() {
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        g.wait_ends(1_000_000);
+        assert!(!g.waited_too_long_ago(9_000_000), "nothing sent since");
+        g.on_send();
+        assert!(!g.waited_too_long_ago(1_050_999));
+        assert!(g.waited_too_long_ago(1_051_000));
+        g.on_reply(0, 100_000, 1_000_000, 1_100_000);
+        assert_eq!(g.to.srtt, 100_000);
+        g.on_send();
+        g.wait_ends(2_000_000);
+        assert!(!g.waited_too_long_ago(2_075_999));
+        assert!(g.waited_too_long_ago(2_076_000));
+        g.wait_begins(2_076_000);
+        assert!(
+            !g.waited_too_long_ago(9_000_000),
+            "a wait begun counts afresh"
+        );
+    }
+
+    /// A connect scan's group holds no more sockets open than its cap
+    /// (`ConnectScanInfo::sendOK`, `scan_engine_connect.cc:139-141`);
+    /// other scans' are unbounded.
+    #[test]
+    fn the_socket_cap_holds() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        assert!(!g.sockets_full(usize::MAX - 1));
+        let g = g.with_socket_cap(3);
+        assert!(!g.sockets_full(2));
+        assert!(g.sockets_full(3));
     }
 
     /// Every answer and every timeout, a ping's included, is an update of

@@ -2937,8 +2937,8 @@
   {
     "name": "host-order: a shut connect gate ends the pass",
     "file": "crates/sys/src/scan.rs",
-    "old": "            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {\n                order.close_phase();\n                continue;\n            };",
-    "new": "            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {\n                break;\n            };",
+    "old": "            let Some(forced) = gate else {\n                order.close_phase();\n                continue;\n            };",
+    "new": "            let Some(forced) = gate else {\n                break;\n            };",
     "cmd": [
       "cargo",
       "test",
@@ -3012,6 +3012,579 @@
     "expect": [
       "scan::tests::a_forced_retransmission_goes_on_the_next_pass",
       "scan::tests::a_pass_still_behind_is_followed"
+    ]
+  },
+  {
+    "name": "sends-between-waits: no cap of 50",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.recent_sends() >= SENDS_PER_WAIT\n",
+    "new": "        self.recent_sends() >= u64::MAX\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::fifty_sends_fill_a_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a wait begun does not count afresh",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.last_wait_us = now_us;\n        self.probes_sent_at_last_wait = self.probes_sent;\n",
+    "new": "        self.last_wait_us = now_us;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::fifty_sends_fill_a_wait",
+      "engine::tests::a_long_pass_stops_until_the_next_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the cutoff includes its last millisecond",
+    "file": "crates/core/src/engine.rs",
+    "old": "            .unwrap_or(0)\n            > to_ms",
+    "new": "            .unwrap_or(0)\n            >= to_ms",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_long_pass_stops_until_the_next_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the cutoff has no 50 ms floor",
+    "file": "crates/core/src/engine.rs",
+    "old": "            .unwrap_or(0)\n            .max(50);",
+    "new": "            .unwrap_or(0)\n            .max(0);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_long_pass_stops_until_the_next_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the cutoff is the whole RTT",
+    "file": "crates/core/src/engine.rs",
+    "old": "            .saturating_mul(3)\n            .checked_div(4000)",
+    "new": "            .saturating_mul(4)\n            .checked_div(4000)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_long_pass_stops_until_the_next_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the cutoff holds with nothing sent",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if self.recent_sends() == 0 {\n            return false;\n        }\n        let to_ms",
+    "new": "        let to_ms",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::a_long_pass_stops_until_the_next_wait"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the socket cap allows one more",
+    "file": "crates/core/src/engine.rs",
+    "old": "        open >= self.max_sockets\n",
+    "new": "        open > self.max_sockets\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests"
+    ],
+    "expect": [
+      "engine::tests::the_socket_cap_holds"
+    ]
+  },
+  {
+    "name": "sends-between-waits: connect sends past the socket cap",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if group.sockets_full(open) || group.waited_too_long_ago(now_us) {",
+    "new": "    if group.waited_too_long_ago(now_us) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::the_socket_cap_bounds_a_pass"
+    ]
+  },
+  {
+    "name": "sends-between-waits: connect sends long after its wait",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if group.sockets_full(open) || group.waited_too_long_ago(now_us) {",
+    "new": "    if group.sockets_full(open) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_pass_long_after_its_wait_stops"
+    ]
+  },
+  {
+    "name": "sends-between-waits: --min-rate passes the cutoff",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if group.sockets_full(open) || group.waited_too_long_ago(now_us) {",
+    "new": "    if group.sockets_full(open)\n        || (group.waited_too_long_ago(now_us)\n            && !matches!(rate.verdict(now_us), RateVerdict::MustSend))\n    {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_pass_long_after_its_wait_stops"
+    ]
+  },
+  {
+    "name": "sends-between-waits: connect sends past 50",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        _ => (!group.sent_enough_for_one_wait() && group.may_admit(incomplete)).then_some(false),",
+    "new": "        _ => group.may_admit(incomplete).then_some(false),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::a_pass_sends_fifty_between_waits"
+    ]
+  },
+  {
+    "name": "sends-between-waits: connect never begins a wait",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        let now = now_us(start);\n        group.wait_begins(now);\n        let look =",
+    "new": "        let now = now_us(start);\n        let look =",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_scan_past_fifty_sends_finishes"
+    ],
+    "expect": [
+      "scan::tests::a_scan_past_fifty_sends_finishes"
+    ]
+  },
+  {
+    "name": "sends-between-waits: --max-parallelism does not cap the sockets",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if max_parallelism > 0 && max_parallelism < cap {\n        cap = max_parallelism;\n    }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::the_socket_cap_follows_7_94"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the open-file room keeps no 10",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        Some(n) => usize::try_from(n.saturating_sub(10))",
+    "new": "        Some(n) => usize::try_from(n)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::the_socket_cap_follows_7_94"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the open-file limit is not raised",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    if now.maximum.is_none_or(|hard| soft < hard) {",
+    "new": "    if false && now.maximum.is_none_or(|hard| soft < hard) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests"
+    ],
+    "expect": [
+      "scan::tests::the_open_file_limit_is_raised_to_its_hard_limit"
+    ]
+  },
+  {
+    "name": "sends-between-waits: raw sends past 50",
+    "file": "crates/sys/src/group.rs",
+    "old": "        && !group.sent_enough_for_one_wait()\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::the_raw_gate"
+    ],
+    "expect": [
+      "group::tests::the_raw_gate_shuts_at_fifty"
+    ]
+  },
+  {
+    "name": "sends-between-waits: raw never begins a wait",
+    "file": "crates/sys/src/group.rs",
+    "old": "        group.wait_begins(now);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_scan_past_fifty_sends_finishes"
+    ],
+    "expect": [
+      "group::tests::a_raw_scan_past_fifty_sends_finishes"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a connect wait is never only a look",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        let look = may_send_at_once(ctxs, group, rate, in_flight.len(), now);",
+    "new": "        let look = false && may_send_at_once(ctxs, group, rate, in_flight.len(), now);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_wait_after_fifty"
+    ],
+    "expect": [
+      "scan::tests::a_wait_after_fifty_sends_goes_on"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a raw wait is never only a look",
+    "file": "crates/sys/src/group.rs",
+    "old": "        let sleep_dur = if may_send_at_once(&ctxs, &group, now) {",
+    "new": "        let sleep_dur = if false && may_send_at_once(&ctxs, &group, now) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_pass"
+    ],
+    "expect": [
+      "group::tests::a_raw_pass_sends_fifty_between_waits"
+    ]
+  },
+  {
+    "name": "sends-between-waits: raw capture times untrusted everywhere",
+    "file": "crates/sys/src/group.rs",
+    "old": "const CAPTURE_TIMES_UNTRUSTED: bool = cfg!(windows);",
+    "new": "const CAPTURE_TIMES_UNTRUSTED: bool = true;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::the_raw_gate"
+    ],
+    "expect": [
+      "group::tests::the_raw_gate_shuts_at_fifty"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the look ignores the group's gate",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    let Some(forced) = group_gate(group, rate, incomplete, open, now_us) else {\n        return false;\n    };",
+    "new": "    let forced = group_gate(group, rate, incomplete, open, now_us).unwrap_or(false);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_wait_after_fifty"
+    ],
+    "expect": [
+      "scan::tests::a_wait_after_fifty_sends_goes_on"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the raw send loop keeps only the window",
+    "file": "crates/sys/src/group.rs",
+    "old": "            if !raw_gate(&group, incomplete, now_us(start)) {\n                order.close_phase();",
+    "new": "            if !group.may_admit(incomplete) {\n                order.close_phase();",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_pass_stops"
+    ],
+    "expect": [
+      "group::tests::a_raw_pass_stops_at_fifty"
+    ]
+  },
+  {
+    "name": "sends-between-waits: the look ignores a forced send",
+    "file": "crates/sys/src/scan.rs",
+    "old": "            && c.sched.ready_to_send(now_us, forced, group)",
+    "new": "            && c.sched.ready_to_send(now_us, false, group)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_wait_with_a_send_forced"
+    ],
+    "expect": [
+      "scan::tests::a_wait_with_a_send_forced_goes_on"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a full raw window only looks",
+    "file": "crates/sys/src/group.rs",
+    "old": "    if !raw_gate(group, incomplete, now_us) {\n        return false;\n    }",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_full_raw_window"
+    ],
+    "expect": [
+      "group::tests::a_full_raw_window_waits"
+    ]
+  },
+  {
+    "name": "sends-between-waits: raw probes expire only after a quiet wait",
+    "file": "crates/sys/src/group.rs",
+    "old": "    for key in expired {\n        let Some((send_us, what)) = outstanding.remove(&key) else {",
+    "new": "    for key in expired.into_iter().take(0) {\n        let Some((send_us, what)) = outstanding.remove(&key) else {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::probes_expire_on_a_busy"
+    ],
+    "expect": [
+      "group::tests::probes_expire_on_a_busy_link"
+    ]
+  },
+  {
+    "name": "sends-between-waits: hosts out of time expire before they retire",
+    "file": "crates/sys/src/group.rs",
+    "old": "            !ctxs.get(i).is_some_and(retiring) && expiry(ctxs, group, i, sent) <= now_us",
+    "new": "            expiry(ctxs, group, i, sent) <= now_us",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_out_of_time"
+    ],
+    "expect": [
+      "group::tests::a_host_out_of_time_is_retired_not_expired"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a retired host still counts as retiring",
+    "file": "crates/sys/src/group.rs",
+    "old": "    let retiring =\n        |c: &HostCtx<A>| !c.timed_out && !c.sched.is_done()",
+    "new": "    let retiring =\n        |c: &HostCtx<A>| !c.sched.is_done()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_out_of_time"
+    ],
+    "expect": [
+      "group::tests::a_host_out_of_time_is_retired_not_expired"
+    ]
+  },
+  {
+    "name": "sends-between-waits: a done host still counts as retiring",
+    "file": "crates/sys/src/group.rs",
+    "old": "!c.timed_out && !c.sched.is_done() && c.clock.timed_out(clock_now);",
+    "new": "!c.timed_out && c.clock.timed_out(clock_now);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_out_of_time"
+    ],
+    "expect": [
+      "group::tests::a_host_out_of_time_is_retired_not_expired"
+    ]
+  },
+  {
+    "name": "thousands-of-ports: each port's state judged again",
+    "file": "crates/core/src/output.rs",
+    "old": "                    judged.push((p.state, ignored));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "output::tests::listing_many_ports"
+    ],
+    "expect": [
+      "output::tests::listing_many_ports_takes_time_linear_in_them"
     ]
   }
 ]

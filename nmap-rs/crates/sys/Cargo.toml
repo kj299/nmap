@@ -102,6 +102,10 @@ pcap = ["dep:pcap"]
 # block the scan (`datafile-special-file-refused`). No `unsafe` comes with it; the
 # FFI calls stay behind `raw-ffi`. Already in the tree through tokio and socket2.
 libc = "0.2"
+# The connect scan's socket cap raises the open-file limit to its hard limit
+# and reads it back, as 7.94's `max_sd` does (`scan-engine-sends-between-waits`):
+# `rustix`'s safe `getrlimit`/`setrlimit`, so no first-party `unsafe`.
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [lints]
 workspace = true

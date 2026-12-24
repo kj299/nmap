@@ -380,12 +380,32 @@ where
     let mut capture_live = true;
 
     loop {
+        // Each pass follows a wait for replies, and the group counts its
+        // sends from the last (`waitForResponses`, `scan_engine.cc:2570`).
+        group.wait_ends(now_us(start));
+        // Then the probes out of time expire, as 7.94's `processData` expires
+        // them after every wait (`scan_engine.cc:2596-2686`): every pass, not
+        // only after a wait no frame cut short, or replies coming faster than
+        // the shortest wait would hold them unexpired. Before the hosts are
+        // retired, so that one these expiries finish is retired in the same
+        // pass, as 7.94 retires again after them (`:2690`); a host already
+        // out of time is left to that retiring, as 7.94 retires it first
+        // (`:2592`).
+        // One reading of the hosts' clocks serves both, as 7.94's one `now`
+        // does (`:2586`).
+        let clock_now = crate::hostclock::now();
+        expire_due(
+            &mut ctxs,
+            &mut group,
+            &mut outstanding,
+            now_us(start),
+            clock_now,
+        );
         // Each pass retires the hosts out of time (`removeCompletedHosts`,
         // `scan_engine.cc:1151`): marked, their clocks stopped, their probes
         // dropped from the table so a late reply is ignored, and the group
         // slots those held freed (`destroyAllOutstandingProbes`). A host whose
         // last port resolved stops its clock (`:1202`).
-        let clock_now = crate::hostclock::now();
         for (idx, ctx) in ctxs.iter_mut().enumerate() {
             if ctx.timed_out {
                 continue;
@@ -421,7 +441,7 @@ where
             let now_ping = now_us(start);
             let clock_now = crate::hostclock::now();
             for (idx, ctx) in ctxs.iter_mut().enumerate() {
-                if !group.may_admit(incomplete) {
+                if !raw_gate(&group, incomplete, now_us(start)) {
                     break;
                 }
                 if ctx.finished() || ctx.clock.timed_out(clock_now) {
@@ -441,7 +461,7 @@ where
                     outstanding.insert((idx, port, code), (now_ping, Sent::Ping));
                 }
             }
-            if group.may_admit(incomplete) {
+            if raw_gate(&group, incomplete, now_us(start)) {
                 if let Some((idx, port)) = group
                     .pinghost()
                     .and_then(|i| ctxs[i].sched.ping_port().map(|p| (i, p)))
@@ -484,15 +504,12 @@ where
         // permit, offered to the hosts in 7.94's order (`SendOrder`):
         // retransmissions in rounds from the first host, then benched and
         // fresh probes going round the hosts from where the last pass left
-        // off, the hosts in address order ([`HostRound`]). A full group
-        // window ends that kind's turn (`GroupScanStats::sendOK`,
-        // `scan_engine.cc:322-404`; its cap of 50 sends between waits is
-        // `scan-engine-sends-between-waits`). (The raw scans keep no rate:
-        // `raw-scan-ignores-rate`.)
+        // off, the hosts in address order ([`HostRound`]). A shut group
+        // gate ([`raw_gate`]) ends that kind's turn.
         let mut order = round.pass(|i| ctxs[i].finished());
         while let Some((idx, send_kind)) = order.next_offer() {
             let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-            if !group.may_admit(incomplete) {
+            if !raw_gate(&group, incomplete, now_us(start)) {
                 order.close_phase();
                 continue;
             }
@@ -586,10 +603,17 @@ where
                     .map(move |w| now.saturating_add(w))
             })
             .min();
-        let sleep_dur = next_deadline
-            .map(|d| micros_to_duration(d.saturating_sub(now)))
-            .unwrap_or(IDLE_WAIT);
-
+        // The wait begins (`waitForResponses`, `scan_engine.cc:2546`), and
+        // only looks for replies already in when a probe may go at once.
+        group.wait_begins(now);
+        let sleep_dur = if may_send_at_once(&ctxs, &group, now) {
+            MIN_CAPTURE_WAIT
+        } else {
+            next_deadline
+                .map(|d| micros_to_duration(d.saturating_sub(now)))
+                .unwrap_or(IDLE_WAIT)
+                .max(MIN_CAPTURE_WAIT)
+        };
         tokio::select! {
             frame = capture.recv(), if capture_live => {
                 if frame.is_none() {
@@ -657,32 +681,8 @@ where
                     }
                 }
             }
-            () = tokio::time::sleep(sleep_dur) => {
-                let now = now_us(start);
-                let expired: Vec<(usize, u16, u32)> = outstanding
-                    .iter()
-                    .filter(|(&(i, _, _), &(sent, _))| expiry(&ctxs, &group, i, sent) <= now)
-                    .map(|(k, _)| *k)
-                    .collect();
-                for key in expired {
-                    let Some((send_us, what)) = outstanding.remove(&key) else {
-                        continue;
-                    };
-                    let (idx, port, tryno) = key;
-                    match what {
-                        Sent::Probe => {
-                            ctxs[idx].sched.on_timeout(Probe { port, tryno });
-                            group.on_timeout();
-                        }
-                        // An unanswered ping is a drop (`scan_engine.cc:1622-1631`).
-                        Sent::Ping => {
-                            ctxs[idx].sched.on_ping_timeout(send_us, now);
-                            group.on_ping_timeout(send_us, now);
-                        }
-                        Sent::GlobalPing => group.on_global_ping_timeout(send_us, now),
-                    }
-                }
-            }
+            // Expiries are swept at the top of the next pass.
+            () = tokio::time::sleep(sleep_dur) => {}
         }
     }
 
@@ -694,6 +694,88 @@ where
         .into_iter()
         .map(|ctx| finish_host(ctx, proto, end))
         .collect())
+}
+
+/// The shortest a raw scan's wait reads its capture, as 7.94's
+/// (`get_pcap_result`, `scan_engine_raw.cc:1633-1636`): a wait that only
+/// looks for replies, when a probe may go at once, waits this long.
+const MIN_CAPTURE_WAIT: Duration = Duration::from_millis(2);
+
+/// Whether 7.94 does not trust its capture's reply times
+/// (`pcap_recv_timeval_valid`, `tcpip.cc:1461-1467`): on Windows. Then a
+/// raw scan stops sending a while after its last wait too, as a connect scan
+/// does ([`GroupScheduler::waited_too_long_ago`]).
+const CAPTURE_TIMES_UNTRUSTED: bool = cfg!(windows);
+
+/// The group's gate before a raw send at `now_us`, with `incomplete` hosts
+/// not yet done (`GroupScanStats::sendOK`, `scan_engine.cc:322-404`): no
+/// send a while after the last wait where capture times are untrusted,
+/// none past 50 since it, and the group window must have room. (The raw
+/// scans keep no rate: `raw-scan-ignores-rate`.)
+fn raw_gate(group: &GroupScheduler, incomplete: usize, now_us: i64) -> bool {
+    !(CAPTURE_TIMES_UNTRUSTED && group.waited_too_long_ago(now_us))
+        && !group.sent_enough_for_one_wait()
+        && group.may_admit(incomplete)
+}
+
+/// Expire the probes in `outstanding` out of time at `now_us` (`processData`,
+/// `scan_engine.cc:2596-2686`): a probe's host takes the timeout, and the
+/// group with it; an unanswered ping is a drop (`:1622-1631`). A host out of
+/// time at `clock_now` is left to the retiring after, which drops its probes
+/// uncounted, as 7.94 retires such hosts before it expires anything
+/// (`:2592`, `:1151`).
+fn expire_due<A>(
+    ctxs: &mut [HostCtx<A>],
+    group: &mut GroupScheduler,
+    outstanding: &mut HashMap<(usize, u16, u32), (i64, Sent)>,
+    now_us: i64,
+    clock_now: Timeval,
+) {
+    let retiring =
+        |c: &HostCtx<A>| !c.timed_out && !c.sched.is_done() && c.clock.timed_out(clock_now);
+    let expired: Vec<(usize, u16, u32)> = outstanding
+        .iter()
+        .filter(|(&(i, _, _), &(sent, _))| {
+            !ctxs.get(i).is_some_and(retiring) && expiry(ctxs, group, i, sent) <= now_us
+        })
+        .map(|(k, _)| *k)
+        .collect();
+    for key in expired {
+        let Some((send_us, what)) = outstanding.remove(&key) else {
+            continue;
+        };
+        let (idx, port, tryno) = key;
+        match what {
+            Sent::Probe => {
+                ctxs[idx].sched.on_timeout(Probe { port, tryno });
+                group.on_timeout();
+            }
+            Sent::Ping => {
+                ctxs[idx].sched.on_ping_timeout(send_us, now_us);
+                group.on_ping_timeout(send_us, now_us);
+            }
+            Sent::GlobalPing => group.on_global_ping_timeout(send_us, now_us),
+        }
+    }
+}
+
+/// Whether a probe may go at `now_us`, a wait just begun: 7.94 begins
+/// its wait for replies by clearing the group's count of sends since the
+/// last (`waitForResponses`, `scan_engine.cc:2546-2548`), then waits only
+/// until `UltraScanInfo::sendOK` lets a probe go (`:2552`, `:1026-1079`).
+/// So a pass the 50-send cap stopped looks for replies already in and goes
+/// on, where one a window stopped waits for a reply or a timeout.
+fn may_send_at_once<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, now_us: i64) -> bool {
+    let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+    if !raw_gate(group, incomplete, now_us) {
+        return false;
+    }
+    let clock_now = crate::hostclock::now();
+    ctxs.iter().any(|c| {
+        !c.finished()
+            && !c.clock.timed_out(clock_now)
+            && c.sched.ready_to_send(now_us, false, group)
+    })
 }
 
 /// A host as the scan leaves it at `end`. As at output in 7.94 (`nmap.cc:2296`):
@@ -2433,6 +2515,317 @@ mod tests {
             }
             Ok(packet.len())
         }
+    }
+
+    /// A raw pass sends at most 50 probes, then looks for replies already
+    /// in and goes on, as 7.94's wait clears the count and waits only until
+    /// a probe may go (`GroupScanStats::sendOK`, `scan_engine.cc:381`;
+    /// `waitForResponses`, `:2546-2552`): with nothing answering, the
+    /// scan's first 300 ms, before any probe times out, fill the windows,
+    /// held open to 100, rather than stopping at 50 until a timeout.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_pass_sends_fifty_between_waits() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sender = MockSender {
+            sent: Arc::clone(&sent),
+        };
+        let targets = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)];
+        let ports: Vec<u16> = (1..=60).collect();
+        let params = TimingParams {
+            min_parallelism: 100,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let scan = group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &ports,
+            sender,
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        );
+        tokio::select! {
+            _ = scan => panic!("the scan ended before its probes timed out"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        assert_eq!(sent.lock().unwrap().len(), 100);
+    }
+
+    /// A host out of time keeps its expired probes for the retiring, which
+    /// drops them uncounted, as 7.94 retires it before it expires anything
+    /// (`processData`, `scan_engine.cc:2592`, `:1151`); another host's
+    /// expired probe times out.
+    #[test]
+    fn a_host_out_of_time_is_retired_not_expired() {
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut ctxs: Vec<HostCtx<Ipv4Addr>> = [(2u8, 500u64), (3, 0)]
+            .into_iter()
+            .map(|(last, budget)| {
+                let mut clock = nmap_core::hosttimeout::HostClock::new(budget);
+                clock.start(tv(100));
+                HostCtx {
+                    sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
+                    target: Ipv4Addr::new(127, 0, 0, last),
+                    finals: Vec::new(),
+                    clock,
+                    timed_out: false,
+                    noted: false,
+                }
+            })
+            .collect();
+        let mut outstanding = HashMap::new();
+        for (idx, ctx) in ctxs.iter_mut().enumerate() {
+            let p = ctx.sched.next_probe_forced(0, &group).expect("a probe");
+            group.on_send();
+            outstanding.insert((idx, p.port, p.tryno), (0, Sent::Probe));
+        }
+        expire_due(&mut ctxs, &mut group, &mut outstanding, 10_000_000, tv(101));
+        assert!(outstanding.keys().any(|k| k.0 == 0), "{outstanding:?}");
+        assert!(!outstanding.keys().any(|k| k.0 == 1), "{outstanding:?}");
+        assert_eq!(ctxs[0].sched.in_flight(), 1);
+        assert_eq!(ctxs[1].sched.in_flight(), 0);
+
+        // A host already retired, out of time or done, is not left to the
+        // retiring, which passes it by: a global ping to it expires, so the
+        // group may send another.
+        for done in [false, true] {
+            let mut ctx = std::mem::replace(
+                &mut ctxs[0],
+                HostCtx {
+                    sched: HostScheduler::new(&[80], TimingTemplate::Normal),
+                    target: Ipv4Addr::new(127, 0, 0, 4),
+                    finals: Vec::new(),
+                    clock: nmap_core::hosttimeout::HostClock::new(500),
+                    timed_out: false,
+                    noted: false,
+                },
+            );
+            ctx.timed_out = !done;
+            if done {
+                ctx.sched = HostScheduler::new(&[], TimingTemplate::Normal);
+                assert!(ctx.sched.is_done());
+            }
+            ctx.clock = nmap_core::hosttimeout::HostClock::new(500);
+            ctx.clock.start(tv(100));
+            ctxs[0] = ctx;
+            let mut table = HashMap::new();
+            table.insert((0, 80, 7), (0, Sent::GlobalPing));
+            expire_due(&mut ctxs, &mut group, &mut table, 10_000_000, tv(101));
+            assert!(table.is_empty(), "done {done}: {table:?}");
+        }
+    }
+
+    /// A capture handing over a frame nothing sent asks for every half
+    /// millisecond, without end: a busy link.
+    struct BusySource;
+    impl PacketSource for BusySource {
+        fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            std::thread::sleep(Duration::from_micros(500));
+            let spec = Ipv4Spec::new([127, 0, 0, 9], US, 64, 1);
+            let seg =
+                build_tcp_raw(&spec, 80, 5555, 5, 1, 0, TH_RST | TH_ACK, 0, 0, &[], &[]).unwrap();
+            Ok(Some(framed(&seg)))
+        }
+    }
+
+    /// Probes expire on a busy link too, as 7.94 expires them after every
+    /// wait (`processData`, `scan_engine.cc:2596-2650`): frames coming
+    /// faster than the shortest wait do not hold a silent host's probes
+    /// past their timeouts, and the scan ends, its ports filtered.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn probes_expire_on_a_busy_link() {
+        let targets = [Ipv4Addr::new(127, 0, 0, 2)];
+        let params = TimingParams {
+            max_retransmissions: 0,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let scan = group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &[1, 2, 3],
+            MockSender {
+                sent: Arc::new(Mutex::new(Vec::new())),
+            },
+            BusySource,
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        );
+        let hosts = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan finished")
+            .unwrap();
+        assert!(hosts[0]
+            .ports
+            .iter()
+            .all(|p| p.state == PortState::Filtered));
+        assert_eq!(hosts[0].ports.len(), 3);
+    }
+
+    /// The raw driver's first pass stops at 50 probes, though the windows,
+    /// held open to 100, would take more (`scan_engine.cc:381`): the scan
+    /// first yields, looking for replies, with 50 sent.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_pass_stops_at_fifty() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sender = MockSender {
+            sent: Arc::clone(&sent),
+        };
+        let targets = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)];
+        let ports: Vec<u16> = (1..=60).collect();
+        let params = TimingParams {
+            min_parallelism: 100,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let scan = group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &ports,
+            sender,
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        );
+        let first = async {
+            loop {
+                let n = sent.lock().unwrap().len();
+                if n > 0 {
+                    return n;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let seen = tokio::select! {
+            biased;
+            _ = scan => panic!("the scan ended before its probes timed out"),
+            n = first => n,
+        };
+        assert_eq!(seen, 50);
+    }
+
+    /// A raw wait only looks for replies when a probe may go at once: with
+    /// the count cleared and hosts with work, a full group window still
+    /// means a real wait, for a reply or a timeout (`UltraScanInfo::sendOK`,
+    /// `scan_engine.cc:1036-1046`).
+    #[test]
+    fn a_full_raw_window_waits() {
+        let ctxs: Vec<HostCtx<Ipv4Addr>> = [2u8, 3]
+            .into_iter()
+            .map(|last| HostCtx {
+                sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
+                target: Ipv4Addr::new(127, 0, 0, last),
+                finals: Vec::new(),
+                clock: nmap_core::hosttimeout::HostClock::new(0),
+                timed_out: false,
+                noted: false,
+            })
+            .collect();
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        group.wait_begins(0);
+        assert!(may_send_at_once(&ctxs, &group, 0));
+        while group.may_admit(2) {
+            group.on_send();
+        }
+        group.wait_begins(0);
+        assert!(!may_send_at_once(&ctxs, &group, 0));
+    }
+
+    /// The raw gate: shut once the group has sent 50 since its last wait,
+    /// open again once a wait begins (`scan_engine.cc:381`, `:2546-2548`);
+    /// the time since the last wait shuts it only where capture times are
+    /// untrusted (`:333-343`, `tcpip.cc:1461-1467`).
+    #[test]
+    fn the_raw_gate_shuts_at_fifty() {
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 100, 0);
+        for _ in 0..49 {
+            group.on_send();
+        }
+        assert!(raw_gate(&group, 2, 0));
+        group.on_send();
+        assert!(!raw_gate(&group, 2, 0));
+        group.wait_begins(0);
+        assert!(raw_gate(&group, 2, 0));
+        group.on_send();
+        // A second on: Windows stops; elsewhere capture times are trusted.
+        assert_eq!(raw_gate(&group, 2, 1_000_000), !cfg!(windows));
+    }
+
+    /// Each wait for replies begun counts the sends afresh, so a raw scan
+    /// of 120 ports, past the 50 a wait allows, finishes, every port closed
+    /// (`waitForResponses`, `scan_engine.cc:2546-2548`).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_scan_past_fifty_sends_finishes() {
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender = ResetSender {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            frames: Arc::clone(&frames),
+            target: target.octets(),
+        };
+        let ports: Vec<u16> = (1..=120).collect();
+        let targets = [target];
+        let scan = group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &ports,
+            sender,
+            MockSource { frames },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Normal,
+            TimingParams::for_template(TimingTemplate::Normal),
+            0,
+            40000,
+            true,
+            Default::default(),
+        );
+        let hosts = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan finished")
+            .unwrap();
+        assert_eq!(hosts[0].ports.len(), 120);
+        assert!(hosts[0].ports.iter().all(|p| p.state == PortState::Closed));
     }
 
     /// The group's first sends go round its hosts one at a time, as 7.94's

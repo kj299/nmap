@@ -146,7 +146,8 @@ where
         })
         .collect();
 
-    let mut group = GroupScheduler::with_params(config.template, config.params, min_par, max_par);
+    let mut group = GroupScheduler::with_params(config.template, config.params, min_par, max_par)
+        .with_socket_cap(max_sockets_allowed(config.max_parallelism));
     let mut rate = RateLimiter::new(config.min_rate, config.max_rate);
 
     run_group(&mut ctxs, &mut group, &mut rate, connect).await;
@@ -211,6 +212,9 @@ async fn run_group<C, F>(
     let mut round = round_of(ctxs);
 
     loop {
+        // Each pass follows a wait for replies, and the group counts its
+        // sends from the last (`waitForResponses`, `scan_engine.cc:2570`).
+        group.wait_ends(now_us(start));
         // Each pass over the incomplete hosts retires those out of time
         // (`removeCompletedHosts`, `scan_engine.cc:1151`).
         retire_timed_out(ctxs, group, &mut in_flight);
@@ -267,6 +271,14 @@ async fn run_group<C, F>(
         .into_iter()
         .flatten()
         .min();
+        // The wait below begins (`waitForResponses`, `scan_engine.cc:2546`),
+        // and only looks for replies already in when a probe may go at once:
+        // it takes one that has come, if any, as 7.94's `select` with a zero
+        // timeout (`scan_engine_connect.cc:543-554`), without a timer, which
+        // tokio would round up to its next millisecond.
+        let now = now_us(start);
+        group.wait_begins(now);
+        let look = may_send_at_once(ctxs, group, rate, in_flight.len(), now);
 
         if set.is_empty() {
             // Nothing in flight. Either the whole group is finished, or the rate
@@ -298,13 +310,27 @@ async fn run_group<C, F>(
                 _ => None,
             };
             let wait = [rate_wait, deadline].into_iter().flatten().min();
-            if let Some(w) = wait {
+            if look {
+                tokio::task::yield_now().await;
+            } else if let Some(w) = wait {
                 tokio::time::sleep(micros_to_duration(w)).await;
+            } else {
+                // Nothing to wait for should mean the next pass sends, the
+                // wait just begun having cleared the group's count; should a
+                // gate still hold, yield rather than spin the thread.
+                tokio::task::yield_now().await;
             }
             continue;
         }
 
         let joined = match deadline {
+            _ if look => {
+                let Some(j) = set.try_join_next_with_id() else {
+                    tokio::task::yield_now().await;
+                    continue;
+                };
+                Some(j)
+            }
             Some(w) => {
                 tokio::select! {
                     j = set.join_next_with_id() => j,
@@ -551,7 +577,8 @@ fn launch_ready<C, F>(
         let mut order = round.pass(|i| ctxs[i].finished());
         let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
         while let Some((idx, kind)) = order.next_offer() {
-            let Some(forced) = group_gate(group, rate, incomplete, now_us(start)) else {
+            let gate = group_gate(group, rate, incomplete, in_flight.len(), now_us(start));
+            let Some(forced) = gate else {
                 order.close_phase();
                 continue;
             };
@@ -604,24 +631,118 @@ fn round_of(ctxs: &[HostCtx]) -> HostRound {
     HostRound::new(&addrs)
 }
 
+/// The sockets `select` can watch, less those 7.94 keeps in reserve
+/// (`ConnectScanInfo`, `scan_engine_connect.cc:95-105`): on Windows
+/// `FD_SETSIZE` is Winsock's 64, of which 63 may be scan sockets; elsewhere
+/// it is 1024, less 10 to keep descriptor numbers under it.
+#[cfg(windows)]
+const FD_SETSIZE_ROOM: usize = 64 - 1;
+#[cfg(not(windows))]
+const FD_SETSIZE_ROOM: usize = 1024 - 10;
+
+/// The most sockets the connect scan holds open at once
+/// (`ConnectScanInfo::maxSocketsAllowed`, `scan_engine_connect.cc:91-127`):
+/// what `select` can watch, `--max-parallelism` if lower, and on Unix the
+/// open-file limit, raised to its hard limit first, less 10 for the files
+/// the scan keeps open, and at least 5.
+fn max_sockets_allowed(max_parallelism: usize) -> usize {
+    let mut cap = FD_SETSIZE_ROOM;
+    if max_parallelism > 0 && max_parallelism < cap {
+        cap = max_parallelism;
+    }
+    #[cfg(unix)]
+    {
+        cap = cap.min(open_file_room(max_sd()));
+    }
+    cap
+}
+
+/// The sockets an open-file limit of `max_sd` leaves the scan: 10 fewer,
+/// and at least 5 (`scan_engine_connect.cc:110-125`). No limit leaves room
+/// for any number: 7.94 reads an unlimited limit as 0, and so allows 5
+/// (`set_max_open_descriptors`, `netutil.cc:3813-3850`, `:3880-3882`), a difference
+/// `scan-engine-sends-between-waits` records.
+#[cfg(unix)]
+fn open_file_room(max_sd: Option<u64>) -> usize {
+    match max_sd {
+        None => usize::MAX,
+        Some(n) => usize::try_from(n.saturating_sub(10))
+            .unwrap_or(usize::MAX)
+            .max(5),
+    }
+}
+
+/// The process's open-file limit, its soft limit first raised to its hard
+/// limit, as 7.94's `max_sd` does (`set_max_open_descriptors(-1)`,
+/// `netutil.cc:3813-3850`, `:3880-3882`); `None` for no limit. A raise the system refuses
+/// leaves the limit as it was, which is read back.
+#[cfg(unix)]
+fn max_sd() -> Option<u64> {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let now = getrlimit(Resource::Nofile);
+    let soft = now.current?;
+    if now.maximum.is_none_or(|hard| soft < hard) {
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: now.maximum,
+                maximum: now.maximum,
+            },
+        );
+    }
+    getrlimit(Resource::Nofile).current
+}
+
 /// The group's gate before a send at `now_us` (`GroupScanStats::sendOK`,
-/// `scan_engine.cc:322-404`), with `incomplete` hosts not yet done:
-/// `None` when `--max-rate` says too early, or when the group window is
-/// full and `--min-rate` is not behind; else whether `--min-rate` forces
-/// the send past the host's own gates (`sendOK`, `:552-560`). The rest of
-/// 7.94's gate, the cap of 50 sends between waits and the connect scan's
-/// stop a while after its last wait, is `scan-engine-sends-between-waits`.
+/// `scan_engine.cc:322-404`), with `incomplete` hosts not yet done and
+/// `open` sockets: `None` when the sockets are all in use
+/// (`ConnectScanInfo::sendOK`, `:330`), the group sent since its last wait
+/// and that was too long ago (`:333-343`), `--max-rate` says too early, or,
+/// `--min-rate` not behind, the group sent 50 probes since its last wait
+/// (`:381`) or its window is full; else whether `--min-rate` forces the
+/// send past the host's own gates (`sendOK`, `:552-560`).
 fn group_gate(
     group: &GroupScheduler,
     rate: &RateLimiter,
     incomplete: usize,
+    open: usize,
     now_us: i64,
 ) -> Option<bool> {
+    if group.sockets_full(open) || group.waited_too_long_ago(now_us) {
+        return None;
+    }
     match rate.verdict(now_us) {
         RateVerdict::TooEarly(_) => None,
         RateVerdict::MustSend => Some(true),
-        _ => group.may_admit(incomplete).then_some(false),
+        _ => (!group.sent_enough_for_one_wait() && group.may_admit(incomplete)).then_some(false),
     }
+}
+
+/// Whether a probe may go at `now_us`, a wait just begun: 7.94 begins
+/// its wait for replies by clearing the group's count of sends since the
+/// last (`waitForResponses`, `scan_engine.cc:2546-2548`), then waits only
+/// until `UltraScanInfo::sendOK` lets a probe go (`:2552`, `:1026-1079`).
+/// So a pass the 50-send cap or the time since the last wait stopped
+/// looks for replies already in and goes on, as does one after which
+/// `--min-rate` is behind (`:1065-1068`), where one a window stopped waits
+/// for a reply or a timeout. With `open` sockets.
+fn may_send_at_once(
+    ctxs: &[HostCtx],
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    open: usize,
+    now_us: i64,
+) -> bool {
+    let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+    let Some(forced) = group_gate(group, rate, incomplete, open, now_us) else {
+        return false;
+    };
+    let clock_now = hostclock::now();
+    ctxs.iter().any(|c| {
+        !c.finished()
+            && !c.host.clock.timed_out(clock_now)
+            && c.sched.ready_to_send(now_us, forced, group)
+    })
 }
 
 /// How long a connect task may wait for its own answer: the longest the
@@ -675,12 +796,12 @@ fn send_pings<C, F>(
     F: Future<Output = ConnectResult> + Send + 'static,
 {
     let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-    let group_ok = |group: &GroupScheduler, rate: &RateLimiter| {
-        group_gate(group, rate, incomplete, now_us(start))
+    let group_ok = |group: &GroupScheduler, rate: &RateLimiter, open: usize| {
+        group_gate(group, rate, incomplete, open, now_us(start))
     };
     let clock_now = hostclock::now();
     for (idx, ctx) in ctxs.iter_mut().enumerate() {
-        let Some(forced) = group_ok(group, rate) else {
+        let Some(forced) = group_ok(group, rate, in_flight.len()) else {
             return;
         };
         if ctx.finished() || ctx.host.clock.timed_out(clock_now) {
@@ -704,7 +825,7 @@ fn send_pings<C, F>(
             start,
         );
     }
-    if group_ok(group, rate).is_none() {
+    if group_ok(group, rate, in_flight.len()).is_none() {
         return;
     }
     if let Some(idx) = group.take_global_ping(now_us(start)) {
@@ -1494,6 +1615,8 @@ mod tests {
         let start = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("a second ago");
+        // The driver's last wait ended just now.
+        group.wait_ends(now_us(start));
         launch_ready(
             &mut ctxs,
             &mut group,
@@ -1506,6 +1629,247 @@ mod tests {
         );
         assert_eq!(ctxs[0].sched.in_flight(), 3, "port 3, then port 1 again");
         set.abort_all();
+    }
+
+    /// Two hosts of 60 ports each whose windows, and the group's, are held
+    /// open to 100, for the gates between waits to show.
+    fn wide_open() -> (Vec<HostCtx>, GroupScheduler) {
+        let ports: Vec<u16> = (1..=60).collect();
+        let ctxs = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)]
+            .into_iter()
+            .map(|ip| {
+                let mut c = ctx(ip, &ports, 0, 0);
+                c.sched = HostScheduler::with_params(
+                    &ports,
+                    TimingTemplate::Normal,
+                    TimingParams::default(),
+                    100,
+                    0,
+                );
+                c
+            })
+            .collect();
+        (ctxs, GroupScheduler::new(TimingTemplate::Normal, 100, 0))
+    }
+
+    /// Run one [`launch_ready`] over `ctxs` started at `start`, returning
+    /// how many probes it left in flight.
+    fn one_launch(
+        ctxs: &mut [HostCtx],
+        group: &mut GroupScheduler,
+        rate: &mut RateLimiter,
+        start: Instant,
+    ) -> u32 {
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(ctxs);
+        launch_ready(
+            ctxs,
+            group,
+            rate,
+            start,
+            &mut set,
+            &mut in_flight,
+            &mut round,
+            silent,
+        );
+        set.abort_all();
+        ctxs.iter().map(|c| c.sched.in_flight()).sum()
+    }
+
+    /// A pass sends at most 50 probes between waits for replies, though
+    /// the windows would take 100 (`GroupScanStats::sendOK`,
+    /// `scan_engine.cc:381`); the next wait begun lets 50 more go.
+    #[tokio::test]
+    async fn a_pass_sends_fifty_between_waits() {
+        let (mut ctxs, mut group) = wide_open();
+        let mut rate = RateLimiter::new(None, None);
+        let start = Instant::now();
+        assert_eq!(one_launch(&mut ctxs, &mut group, &mut rate, start), 50);
+        group.wait_begins(now_us(start));
+        group.wait_ends(now_us(start));
+        assert_eq!(one_launch(&mut ctxs, &mut group, &mut rate, start), 100);
+    }
+
+    /// Every connect refused at once.
+    async fn refused(_: SocketAddr, _: Duration) -> ConnectResult {
+        ConnectResult {
+            state: PortState::Closed,
+            reason: Reason::ConnRefused,
+            rtt: Some(Duration::from_millis(1)),
+        }
+    }
+
+    /// Each wait for replies begun counts the sends afresh, so a scan of
+    /// 120 ports, past the 50 a wait allows, finishes, all of them closed
+    /// (`waitForResponses`, `scan_engine.cc:2546-2548`).
+    /// (On a thread of its own, so that a scan that spins without waiting
+    /// still lets the timeout fire.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_past_fifty_sends_finishes() {
+        let scan = tokio::spawn(async {
+            let (mut ctxs, mut group) = wide_open();
+            let mut rate = RateLimiter::new(None, None);
+            run_group(&mut ctxs, &mut group, &mut rate, refused).await;
+            ctxs
+        });
+        let ctxs = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan finished")
+            .expect("the scan did not panic");
+        let closed: usize = ctxs
+            .iter()
+            .map(|c| {
+                c.finals
+                    .iter()
+                    .filter(|(_, st, _)| *st == PortState::Closed)
+                    .count()
+            })
+            .sum();
+        assert_eq!(closed, 120);
+    }
+
+    /// A wait the 50-send cap brings looks for replies already in and goes
+    /// on, as 7.94's clears the count and waits only until a probe may go
+    /// (`waitForResponses`, `scan_engine.cc:2546-2552`): with nothing
+    /// answering, the scan's first 300 ms, before any probe times out, fill
+    /// the windows, held open to 100, rather than stopping at 50 until a
+    /// timeout. One with every socket in use waits.
+    #[tokio::test]
+    async fn a_wait_after_fifty_sends_goes_on() {
+        static CONNECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        async fn counted(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+            CONNECTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            silent(addr, timeout).await
+        }
+        let scan = tokio::spawn(async {
+            let (mut ctxs, mut group) = wide_open();
+            let mut rate = RateLimiter::new(None, None);
+            run_group(&mut ctxs, &mut group, &mut rate, counted).await;
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        scan.abort();
+        assert_eq!(CONNECTS.load(std::sync::atomic::Ordering::SeqCst), 100);
+
+        let (ctxs, mut group) = wide_open();
+        let rate = RateLimiter::new(None, None);
+        for _ in 0..50 {
+            group.on_send();
+        }
+        assert!(!may_send_at_once(&ctxs, &group, &rate, 50, 0));
+        group.wait_begins(0);
+        assert!(may_send_at_once(&ctxs, &group, &rate, 50, 0));
+        assert!(!may_send_at_once(
+            &ctxs,
+            &group.with_socket_cap(50),
+            &rate,
+            50,
+            0
+        ));
+    }
+
+    /// A wait after which `--min-rate` is behind only looks for replies,
+    /// though every window is full, as 7.94's `sendOK` passes a forced send
+    /// whatever the window (`scan_engine.cc:552-560`, `:1065-1068`).
+    #[test]
+    fn a_wait_with_a_send_forced_goes_on() {
+        let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[1, 2, 3], 0, 1)];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        assert!(ctxs[0].sched.next_probe_forced(0, &group).is_some());
+        group.on_send();
+        group.wait_begins(1_000_000);
+        let unforced = RateLimiter::new(None, None);
+        assert!(!may_send_at_once(&ctxs, &group, &unforced, 1, 1_000_000));
+        let behind = RateLimiter::new(Some(1000.0), None);
+        assert!(matches!(behind.verdict(1_000_000), RateVerdict::MustSend));
+        assert!(may_send_at_once(&ctxs, &group, &behind, 1, 1_000_000));
+    }
+
+    /// A connect scan that has sent since its last wait sends nothing
+    /// once 50 ms have passed since it, `--min-rate` behind or not
+    /// (`scan_engine.cc:333-343`): its last wait a second gone, one probe
+    /// goes and the pass stops.
+    #[tokio::test]
+    async fn a_pass_long_after_its_wait_stops() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a second ago");
+        for min_rate in [None, Some(1000.0)] {
+            let (mut ctxs, mut group) = wide_open();
+            let mut rate = RateLimiter::new(min_rate, None);
+            assert_eq!(
+                one_launch(&mut ctxs, &mut group, &mut rate, start),
+                1,
+                "--min-rate {min_rate:?}"
+            );
+        }
+    }
+
+    /// The connect scan holds no more sockets open than its cap, timing
+    /// pings' included (`ConnectScanInfo::sendOK`,
+    /// `scan_engine_connect.cc:139-141`), not even `--min-rate` passing it.
+    #[tokio::test]
+    async fn the_socket_cap_bounds_a_pass() {
+        for min_rate in [None, Some(1000.0)] {
+            let (mut ctxs, group) = wide_open();
+            let mut group = group.with_socket_cap(3);
+            let mut rate = RateLimiter::new(min_rate, None);
+            let start = Instant::now();
+            assert_eq!(
+                one_launch(&mut ctxs, &mut group, &mut rate, start),
+                3,
+                "--min-rate {min_rate:?}"
+            );
+        }
+    }
+
+    /// The socket cap: `select`'s room, `--max-parallelism` below it, and
+    /// on Unix the open-file limit less 10, at least 5, none for no limit
+    /// (`scan_engine_connect.cc:91-127`).
+    #[test]
+    fn the_socket_cap_follows_7_94() {
+        assert_eq!(max_sockets_allowed(4), 4);
+        assert!(max_sockets_allowed(0) <= FD_SETSIZE_ROOM);
+        assert!(max_sockets_allowed(100_000) <= FD_SETSIZE_ROOM);
+        #[cfg(windows)]
+        assert_eq!(FD_SETSIZE_ROOM, 63);
+        #[cfg(unix)]
+        {
+            assert_eq!(FD_SETSIZE_ROOM, 1014);
+            assert_eq!(open_file_room(Some(1024)), 1014);
+            assert_eq!(open_file_room(Some(12)), 5);
+            assert_eq!(open_file_room(Some(0)), 5);
+            assert_eq!(open_file_room(None), usize::MAX);
+        }
+    }
+
+    /// On Unix the cap raises the open-file limit to its hard limit first,
+    /// as 7.94's `max_sd` does (`netutil.cc:3813-3850`, `:3880-3882`).
+    /// (Linux and FreeBSD only: macOS refuses a soft limit above
+    /// `OPEN_MAX`, so its limit is read back unraised, as in 7.94.)
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg_attr(miri, ignore = "miri cannot make the rlimit system calls")]
+    #[test]
+    fn the_open_file_limit_is_raised_to_its_hard_limit() {
+        use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+        // Lower the soft limit one below the hard, harmless to the tests
+        // alongside, so that the raise shows.
+        if let Some(hard) = getrlimit(Resource::Nofile).maximum {
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(hard.saturating_sub(1)),
+                    maximum: Some(hard),
+                },
+            )
+            .expect("a lower soft limit");
+        }
+        let read = max_sd();
+        let now = getrlimit(Resource::Nofile);
+        assert_eq!(read, now.current);
+        if now.current.is_some() {
+            assert_eq!(now.current, now.maximum);
+        }
     }
 
     /// The round goes by address, as 7.94's host set does (`HssPredicate`,

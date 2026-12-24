@@ -681,7 +681,7 @@ narrower *rendering* of the same result.
       hosts one at a time from where the last went round left off, until
       it has been all the way round without a send. The group's gate is
       checked before each host (part of `GroupScanStats::sendOK`,
-      `:322-404`; the rest is `scan-engine-sends-between-waits`), and a
+      `:322-404`, with the rest, `scan-engine-sends-between-waits`), and a
       shut gate ends that kind's turn; the round still moves past the host
       each later kind would start at, as the C fetches before it checks. A
       retransmission at a new try number marks the host's rate-limit wait
@@ -752,18 +752,103 @@ narrower *rendering* of the same result.
       host's rate-limit wait, where a forced send in the port's next round
       sends it. Not measured. Older than `connect-scan-host-order`, found
       in its review. Open.
-- [ ] `scan-engine-sends-between-waits` (`sys::scan::group_gate`,
-      `sys::group`; ports `GroupScanStats::sendOK`,
-      `scan_engine.cc:330-343`, `:381`, and `ConnectScanInfo::sendOK`,
-      `scan_engine_connect.cc:139-141`) — **the group's gate lacks three
-      of 7.94's checks.** 7.94 sends at most 50 probes between waits for
-      replies; once it has sent any since its last wait, a connect scan
-      (or one without good capture times) sends nothing more after
-      `max(srtt * 3/4, 50 ms)` has passed since that wait; and a connect
-      scan opens no more sockets than `maxSocketsAllowed`. The port has
-      none of these, so with large windows it can send more than 50
-      probes in one pass. Not measured. Older than
-      `connect-scan-host-order`, found in its review. Open.
+- [x] `scan-engine-sends-between-waits` (`core::engine::GroupScheduler`,
+      `sys::scan::group_gate`, `sys::scan::max_sockets_allowed`,
+      `sys::group::raw_gate`; ports `GroupScanStats::sendOK`,
+      `scan_engine.cc:322-404`, `waitForResponses`, `:2543-2571`,
+      `ConnectScanInfo`, `scan_engine_connect.cc:91-141`, and `max_sd`,
+      `netutil.cc:3813-3850`, `:3880-3882`) — **the group's gate lacked three of 7.94's
+      checks; it now has them, in 7.94's order.** A connect scan opens no
+      more sockets than `maxSocketsAllowed`, timing pings' included, not
+      even for a send `--min-rate` forces: 1014 (63 on Windows, Winsock's
+      `FD_SETSIZE` less one), or `--max-parallelism` below that, or on Unix
+      the open-file limit less 10, at least 5, the soft limit first raised
+      to the hard one as 7.94's `max_sd` does (`rustix`'s safe `setrlimit`,
+      no first-party `unsafe`). Once the group has sent since its last wait
+      for replies, a connect scan (and a raw one on Windows, where 7.94
+      does not trust capture times, `tcpip.cc:1461-1467`) sends nothing more
+      after `max(srtt * 3/4, 50 ms)` has passed since it, forced or not.
+      Unless `--min-rate` is behind, the group sends at most 50 probes
+      between waits. Each wait begins by clearing that count, and, as 7.94
+      waits only until `UltraScanInfo::sendOK` lets a probe go (`:2552`,
+      `:1026-1079`), a wait that clearing alone ends, or after which
+      `--min-rate` is behind (`:1065-1070`) with a host that has work and
+      the group's gate open, only looks for replies already in: a connect
+      scan takes one that has come, if any, with no timer, as 7.94's
+      `select` with a zero timeout (`scan_engine_connect.cc:543-554`); a
+      raw one reads its capture for
+      2 ms, the least any of 7.94's raw waits reads it
+      (`scan_engine_raw.cc:1633-1636`), and the port holds every raw wait
+      to that least too (tokio's timer rounds each up to its next
+      millisecond, so about 3 ms). The raw driver now expires probes after
+      every wait, as 7.94's `processData` does (`:2596-2686`), not only
+      after one no frame cut short, so a busy link cannot hold them past
+      their timeouts; a host already out of time is retired first, its
+      probes never expired (`:2592`), and one the expiries finish is
+      retired in the same pass (`:2690`). (The port drops a retired host's
+      probes at once, where 7.94 keeps them in flight for up to 120 s,
+      `COMPL_HOST_LIFETIME_MS`, `:1120-1141`: `scan-engine-timed-out-ping-host`.) The port judges a reply late by
+      when it takes the frame, one a pass, not when the frame was
+      captured, and drops an expired probe at once, so a reply captured
+      in time but queued behind a backlog longer than its timeout is
+      ignored, where 7.94 reads every frame ready first and keeps an
+      expired probe matchable (`scan-engine-bench-expire-time`). Some differences
+      remain. An unlimited open-file limit leaves the port only `select`'s
+      cap, where 7.94 reads it as 0 (an unlimited hard limit as -1) and
+      allows 5 sockets; so too on FreeBSD and DragonFly, whose signed
+      `rlim_t` makes 7.94's test against `(rlim_t)-1` (`netutil.cc:3827`)
+      always false, so it never raises the limit, reads 0 and allows 5
+      sockets, where the port raises it as on Linux. 7.94 also holds off
+      when a new socket's descriptor number reaches `FD_SETSIZE`
+      (`scan_engine_connect.cc:149-158`); `select` does not watch the
+      port's sockets, so it has no such check. A probe the port stops at
+      its timeout leaves the count of open sockets at once, though its
+      socket closes only when the runtime drops its task, so the sockets
+      open can briefly pass the cap. 7.94 also raises the open-file limit
+      at startup whenever `--max-parallelism` or `-T0`-`-T2` sets a
+      parallelism, for every scan, and warns when it is under that
+      (`nmap.cc:2023-2025`); the port raises it only for a connect scan,
+      silently. 7.94 makes every wait only a look while `--min-rate` is
+      behind (`:1065-1070`), whatever its gate and the hosts' work, so with
+      its sockets all in use or no host having work it looks again and
+      again until a reply comes, where the port waits for one.
+      And each of the
+      port's waits takes one reply (a connect) or frame (a raw scan) and
+      goes back to sending, where 7.94 takes replies until none is ready;
+      and a raw wait ends at any frame, one matching no probe too, where
+      7.94's reads past it (`scan_engine_raw.cc:2133`), so on a busy link
+      the port's count of 50 is cleared at every frame.
+      And 7.94 counts the time since the last wait in its wall clock's
+      milliseconds, truncating the microseconds of each second apart
+      (`TIMEVAL_MSEC_SUBTRACT`, `nbase.h:191`), the port in whole
+      milliseconds elapsed, so at the 50 ms edge one may stop a send the
+      other allows, by up to a millisecond.
+      *Measured* on loopback with 127.0.0.2's ports dropped by an `-o lo -d
+      127.0.0.2` rule (removed after). `-sT -p1-300 --max-retries 0
+      --min-parallelism 200`, three times each, traced with `strace`: 7.94
+      sent 50 connects, looked for replies, and sent 50 more, four times
+      (200 within 25 ms), then 100 at 1 s, in 2.1 s. The port sent 200
+      within 40-70 ms and 100 at 1 s, in 2.02-2.05 s. A first cut that waited for
+      a timeout after the first 50 stalled a second there (3.05 s); a test
+      pins the look. Under `ulimit -n 30` (soft and hard),
+      `-sT -p1-100 --max-retries 0 --min-parallelism 100` took 7.94 5.04 s
+      and the port 5.03 s, twice each, 20 sockets at a time; the build
+      before took 1.02 s. With the soft limit at 30 and the hard at 4096,
+      both raised it and took 1.03 s and 1.02 s. `-sS` on the same 300
+      dropped ports: 7.94 2.10-2.14 s, the port 2.05-2.09 s (2.06-2.09 s
+      before). Pinned by the engine's, the connect driver's and the raw
+      driver's tests and sabotage entries 156-183.
+- [ ] `scan-thousands-of-ports-slow` (`sys::scan::run_group`,
+      `sys::group`) — **a scan of many thousands of ports is far slower
+      than 7.94's.** Measured on loopback, `-sT -p1-N -n -Pn 127.0.0.1`,
+      all closed but one: 2500 ports take 0.07 s and 5000 take 0.15 s, as
+      7.94 does, but 10000 take 1.8-2.0 s and 20000 take 10-11 s, where
+      7.94 takes 0.15 s; `-sS` on 20000 ports takes 7-8 s to 7.94's 0.2 s.
+      The output matches 7.94's. The builds before and after
+      `scan-engine-sends-between-waits` take the same time, so that change
+      did not cause it; the growth suggests work per pass that grows with
+      the ports. Not investigated. Found measuring
+      `scan-engine-sends-between-waits`. Open.
 - [ ] `osscan-capture-snaplen` (`sys::osscan`, `sys::fpengine`; ports
       `osscan2.cc:410`) — **OS detection captures 65535 bytes a frame;
       7.94 captures 8192.** The same small capture ring that lost port-scan

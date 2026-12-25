@@ -1693,8 +1693,8 @@
   {
     "name": "the raw engine times every answer",
     "file": "crates/sys/src/group.rs",
-    "old": "                                if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
-    "new": "                                if true || sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
+    "old": "    if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
+    "new": "    if true || sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
     "cmd": [
       "cargo",
       "test",
@@ -2522,8 +2522,8 @@
   {
     "name": "the raw scan finds no ping probe",
     "file": "crates/sys/src/group.rs",
-    "old": "                                if sched.adjusts_ping(reply.state, noresp_open) {",
-    "new": "                                if false && sched.adjusts_ping(reply.state, noresp_open) {",
+    "old": "    if sched.adjusts_ping(reply.state, noresp_open) {",
+    "new": "    if false && sched.adjusts_ping(reply.state, noresp_open) {",
     "cmd": [
       "cargo",
       "test",
@@ -3331,7 +3331,7 @@
   {
     "name": "sends-between-waits: raw never begins a wait",
     "file": "crates/sys/src/group.rs",
-    "old": "        group.wait_begins(now);\n",
+    "old": "    group.wait_begins(now_us(start));\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -3371,8 +3371,8 @@
   {
     "name": "sends-between-waits: a raw wait is never only a look",
     "file": "crates/sys/src/group.rs",
-    "old": "        let sleep_dur = if may_send_at_once(&ctxs, &group, now) {",
-    "new": "        let sleep_dur = if false && may_send_at_once(&ctxs, &group, now) {",
+    "old": "        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {\n",
+    "new": "        let until = if awaits_retiring(ctxs, group, now) {\n",
     "cmd": [
       "cargo",
       "test",
@@ -3471,8 +3471,8 @@
   {
     "name": "sends-between-waits: a full raw window only looks",
     "file": "crates/sys/src/group.rs",
-    "old": "    if !raw_gate(group, incomplete, now_us) {\n        return false;\n    }",
-    "new": "",
+    "old": "    if !raw_gate(group, incomplete, now_us) {\n        return false;\n    }\n    let clock_now = crate::hostclock::now();\n    ctxs.iter().any(|c| {\n        !c.finished()",
+    "new": "    let clock_now = crate::hostclock::now();\n    ctxs.iter().any(|c| {\n        !c.finished()",
     "cmd": [
       "cargo",
       "test",
@@ -3585,6 +3585,158 @@
     ],
     "expect": [
       "output::tests::listing_many_ports_takes_time_linear_in_them"
+    ]
+  },
+  {
+    "name": "raw-wait: one reply ends it",
+    "file": "crates/sys/src/group.rs",
+    "old": "        if !(answered && group.in_flight() > 0) {\n",
+    "new": "        if true {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ],
+    "expect": [
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ]
+  },
+  {
+    "name": "raw-wait: reads on with nothing in flight",
+    "file": "crates/sys/src/group.rs",
+    "old": "        if !(answered && group.in_flight() > 0) {\n",
+    "new": "        if !answered {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ],
+    "expect": [
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ]
+  },
+  {
+    "name": "raw-wait: any frame ends a read",
+    "file": "crates/sys/src/group.rs",
+    "old": "            if answered || late {\n",
+    "new": "            if true {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ],
+    "expect": [
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ]
+  },
+  {
+    "name": "raw-wait: no grace past its time",
+    "file": "crates/sys/src/group.rs",
+    "old": "            let late = now_us(start).saturating_sub(until) > LATE_FRAME_GRACE_US;\n",
+    "new": "            let late = false;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::probes_expire_on_a_busy_link"
+    ],
+    "expect": [
+      "group::tests::probes_expire_on_a_busy_link"
+    ]
+  },
+  {
+    "name": "raw-wait: a finished host waits out the others",
+    "file": "crates/sys/src/group.rs",
+    "old": "        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {\n",
+    "new": "        let until = if may_send_at_once(ctxs, group, now) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_that_finishes_stops_its_clock"
+    ],
+    "expect": [
+      "group::tests::a_host_that_finishes_stops_its_clock"
+    ]
+  },
+  {
+    "name": "raw-wait: a look for a host with the window full",
+    "file": "crates/sys/src/group.rs",
+    "old": "    if !raw_gate(group, unretired, now_us) {\n        return false;\n    }\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ],
+    "expect": [
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ]
+  },
+  {
+    "name": "raw-wait: a look for a host already retired",
+    "file": "crates/sys/src/group.rs",
+    "old": ".any(|c| !c.noted && (c.sched.is_done()",
+    "new": ".any(|c| (c.sched.is_done()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ],
+    "expect": [
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ]
+  },
+  {
+    "name": "raw-wait: no look for a host out of time",
+    "file": "crates/sys/src/group.rs",
+    "old": ".any(|c| !c.noted && (c.sched.is_done() || c.clock.timed_out(clock_now)))",
+    "new": ".any(|c| !c.noted && c.sched.is_done())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ],
+    "expect": [
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
     ]
   }
 ]

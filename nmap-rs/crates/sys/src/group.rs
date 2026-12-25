@@ -59,7 +59,8 @@ const CAPTURE_CAPACITY: usize = 4096;
 /// overran it (`raw-scan-capture-snaplen`).
 #[cfg(feature = "pcap")]
 const SCAN_SNAPLEN: i32 = 256;
-const IDLE_WAIT: Duration = Duration::from_millis(50);
+/// How long a wait with nothing due lasts, in microseconds.
+const IDLE_WAIT_US: i64 = 50_000;
 
 /// An IP family the engine scans, implemented by its address type ([`Ipv4Addr`],
 /// [`Ipv6Addr`]). See the module docs.
@@ -576,114 +577,19 @@ where
             break;
         }
 
-        let now = now_us(start);
-        // Wake for whichever comes first: the next probe timeout, or the moment
-        // a host's pacing (its send delay, or a rate-limit wait) lets it send
-        // again. Leaving the pacing out would sleep for IDLE_WAIT with work
-        // ready, making a paced scan slower than it was asked to be. A
-        // probe's timeout is its host's now, not when it was sent, as 7.94
-        // judges each pass (`processData`, `scan_engine.cc:2620-2650`): one
-        // sent before the group learned its RTT times out by what it learned.
-        let next_deadline = outstanding
-            .iter()
-            .map(|(&(i, _, _), &(sent, _))| expiry(&ctxs, &group, i, sent))
-            .chain(
-                ctxs.iter()
-                    .filter(|c| !c.finished())
-                    .filter_map(|c| c.sched.send_wait_until())
-                    .filter(|&t| t > now),
-            )
-            // A host's deadline: no wait runs past it, so its work stops at its
-            // timeout (decision D4).
-            .chain({
-                let clock_now = crate::hostclock::now();
-                ctxs.iter()
-                    .filter(|c| !c.finished())
-                    .filter_map(move |c| c.clock.micros_until_timeout(clock_now))
-                    .map(move |w| now.saturating_add(w))
-            })
-            .min();
-        // The wait begins (`waitForResponses`, `scan_engine.cc:2546`), and
-        // only looks for replies already in when a probe may go at once.
-        group.wait_begins(now);
-        let sleep_dur = if may_send_at_once(&ctxs, &group, now) {
-            MIN_CAPTURE_WAIT
-        } else {
-            next_deadline
-                .map(|d| micros_to_duration(d.saturating_sub(now)))
-                .unwrap_or(IDLE_WAIT)
-                .max(MIN_CAPTURE_WAIT)
-        };
-        tokio::select! {
-            frame = capture.recv(), if capture_live => {
-                if frame.is_none() {
-                    if let Some(e) = capture.error() {
-                        capture.stop();
-                        return Err(CaptureFailed(format!("during the scan: {e}")).into());
-                    }
-                    capture_live = false;
-                    nmap_core::debug!(1, "packet capture ended: closed");
-                }
-                if let Some(f) = frame {
-                    if let Some(reply) = kind.match_reply(&f.data, eth_included, &match_params) {
-                        if let Some(&idx) = by_ip.get(&reply.src_ip) {
-                            if let Some((send_us, what)) =
-                                outstanding.remove(&(idx, reply.port, reply.tryno))
-                            {
-                                let now = now_us(start);
-                                let rtt = now.saturating_sub(send_us).max(1);
-                                // A timing ping's answer, whatever it says, is
-                                // timing only (`get_pcap_result`,
-                                // `scan_engine_raw.cc:2140-2141`).
-                                match what {
-                                    Sent::Ping => {
-                                        ctxs[idx].sched.on_ping_reply(rtt, send_us, now);
-                                        group.on_ping_reply(rtt, now);
-                                        continue;
-                                    }
-                                    Sent::GlobalPing => {
-                                        ctxs[idx].sched.on_global_ping_reply(rtt, now);
-                                        group.on_global_ping_reply(rtt, now);
-                                        continue;
-                                    }
-                                    Sent::Probe => {}
-                                }
-                                let probe = Probe { port: reply.port, tryno: reply.tryno };
-                                // 7.94's `adjust_timing` (`scan_engine.cc:2107-2133`):
-                                // a filtered answer to a retry, or a closed one
-                                // under `--open`, leaves the windows and the try
-                                // limit, unless silence means open here
-                                // (`noresp_open_scan`, `:859-884`), as it does
-                                // exactly where no answer is not `filtered` for
-                                // the kinds here. (An SCTP COOKIE-ECHO kind would
-                                // break that: its default is open|filtered, but
-                                // 7.94 does not count it, `:880-882`.)
-                                let noresp_open = kind.default_final().0 != PortState::Filtered;
-                                let sched = &mut ctxs[idx].sched;
-                                if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {
-                                    sched.on_reply(probe, rtt, send_us, now);
-                                    group.on_reply(reply.tryno, rtt, send_us, now);
-                                } else {
-                                    sched.on_reply_untimed(probe, rtt, now);
-                                    group.on_reply_untimed(rtt, now);
-                                }
-                                // `adjust_ping` (`scan_engine.cc:2105-2151`,
-                                // `:2174-2184`).
-                                if sched.adjusts_ping(reply.state, noresp_open) {
-                                    sched.offer_ping(
-                                        reply.port,
-                                        kind.ping_score(reply.port, reply.state),
-                                    );
-                                }
-                                ctxs[idx].finals.push((reply.port, reply.state, reply.reason));
-                            }
-                        }
-                    }
-                }
-            }
-            // Expiries are swept at the top of the next pass.
-            () = tokio::time::sleep(sleep_dur) => {}
-        }
+        wait_for_replies(
+            kind,
+            &mut capture,
+            &mut capture_live,
+            eth_included,
+            &match_params,
+            &by_ip,
+            &mut ctxs,
+            &mut group,
+            &mut outstanding,
+            start,
+        )
+        .await?;
     }
 
     capture.stop();
@@ -694,6 +600,216 @@ where
         .into_iter()
         .map(|ctx| finish_host(ctx, proto, end))
         .collect())
+}
+
+/// One wait for replies (`waitForResponses`, `scan_engine.cc:2543-2571`):
+/// it begins by clearing the count of sends since the last, then takes
+/// replies, one a read, for as long as each read finds one and a probe is
+/// still in flight (`:2549-2567`). So the probes are expired, the hosts
+/// retired and the next sends offered once a wait, not once a frame
+/// (`raw-scan-work-per-frame`). A capture that ended in an error ends the
+/// scan with it; one that closed clears `capture_live`, and its waits sleep.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_replies<A: ScanFamily, K: RawScanKind>(
+    kind: &K,
+    capture: &mut AsyncCapture,
+    capture_live: &mut bool,
+    eth_included: bool,
+    match_params: &MatchParams<A::Octets>,
+    by_ip: &HashMap<A::Octets, usize>,
+    ctxs: &mut [HostCtx<A>],
+    group: &mut GroupScheduler,
+    outstanding: &mut HashMap<(usize, u16, u32), (i64, Sent)>,
+    start: Instant,
+) -> std::io::Result<()> {
+    group.wait_begins(now_us(start));
+    loop {
+        // Each read runs until a probe may go, were no reply to come
+        // (`UltraScanInfo::sendOK`, `:2552`, `:1026-1079`): at once when
+        // one may already, or a host waits to be retired, so the read
+        // only looks for replies already in.
+        let now = now_us(start);
+        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {
+            now
+        } else {
+            next_wake(ctxs, group, outstanding, now)
+                .unwrap_or_else(|| now.saturating_add(IDLE_WAIT_US))
+        };
+        // One read (`get_pcap_result`, `scan_engine_raw.cc:1630-2133`):
+        // frames that answer no probe are read past, until the time is up
+        // with none come, or one comes more than `LATE_FRAME_GRACE_US` past
+        // it (`:1637-1648`).
+        let mut answered = false;
+        loop {
+            let left =
+                micros_to_duration(until.saturating_sub(now_us(start))).max(MIN_CAPTURE_WAIT);
+            let frame = if *capture_live {
+                tokio::time::timeout(left, capture.recv()).await.ok()
+            } else {
+                // Polling an ended capture would spin; its time is slept.
+                tokio::time::sleep(left).await;
+                None
+            };
+            let Some(frame) = frame else {
+                // No frame in that time (`:1637-1641`).
+                if until < now_us(start) {
+                    break;
+                }
+                continue;
+            };
+            let Some(f) = frame else {
+                if let Some(e) = capture.error() {
+                    capture.stop();
+                    return Err(CaptureFailed(format!("during the scan: {e}")).into());
+                }
+                *capture_live = false;
+                nmap_core::debug!(1, "packet capture ended: closed");
+                continue;
+            };
+            let late = now_us(start).saturating_sub(until) > LATE_FRAME_GRACE_US;
+            answered = take_reply(
+                kind,
+                &f.data,
+                eth_included,
+                match_params,
+                by_ip,
+                ctxs,
+                group,
+                outstanding,
+                now_us(start),
+            );
+            if answered || late {
+                break;
+            }
+        }
+        if !(answered && group.in_flight() > 0) {
+            return Ok(());
+        }
+    }
+}
+
+/// How far past its time a read still takes frames while they keep coming
+/// (`get_pcap_result`, `scan_engine_raw.cc:1644-1648`): a fifth of a second.
+const LATE_FRAME_GRACE_US: i64 = 200_000;
+
+/// When a wait begun at `now` should end were no reply to come: the next
+/// probe timeout, or the moment a host's pacing (its send delay, or a
+/// rate-limit wait) lets it send again, whichever is first. Leaving the
+/// pacing out would sleep for `IDLE_WAIT_US` with work ready, making a paced
+/// scan slower than it was asked to be. A probe's timeout is its host's
+/// now, not when it was sent, as 7.94 judges each pass (`processData`,
+/// `scan_engine.cc:2620-2650`): one sent before the group learned its RTT
+/// times out by what it learned. And no wait runs past a host's deadline,
+/// so its work stops at its timeout (decision D4).
+fn next_wake<A>(
+    ctxs: &[HostCtx<A>],
+    group: &GroupScheduler,
+    outstanding: &HashMap<(usize, u16, u32), (i64, Sent)>,
+    now: i64,
+) -> Option<i64> {
+    let clock_now = crate::hostclock::now();
+    outstanding
+        .iter()
+        .map(|(&(i, _, _), &(sent, _))| expiry(ctxs, group, i, sent))
+        .chain(
+            ctxs.iter()
+                .filter(|c| !c.finished())
+                .filter_map(|c| c.sched.send_wait_until())
+                .filter(|&t| t > now),
+        )
+        .chain(
+            ctxs.iter()
+                .filter(|c| !c.finished())
+                .filter_map(move |c| c.clock.micros_until_timeout(clock_now))
+                .map(move |w| now.saturating_add(w)),
+        )
+        .min()
+}
+
+/// Whether a host done or out of time at `now_us` has yet to be retired,
+/// with the group's gate open: 7.94 then only looks for replies, as such a
+/// host's `sendOK` gives now for its time (`scan_engine.cc:546-550`) and
+/// the least of the hosts' times is the wait's (`:1049-1060`), so the next
+/// pass retires it at once and its clock stops (`:1202`). With the gate
+/// shut the wait is the probes' timeouts (`:1036-1047`).
+fn awaits_retiring<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, now_us: i64) -> bool {
+    // Such a host is still among 7.94's incomplete ones (`:391`).
+    let unretired = ctxs.iter().filter(|c| !c.noted).count();
+    if !raw_gate(group, unretired, now_us) {
+        return false;
+    }
+    let clock_now = crate::hostclock::now();
+    ctxs.iter()
+        .any(|c| !c.noted && (c.sched.is_done() || c.clock.timed_out(clock_now)))
+}
+
+/// Take one captured frame at `now`: whether it answered a probe in flight
+/// (`get_pcap_result`'s `goodone`). The answer updates its host and the
+/// group, and a port's result is kept; a timing ping's is timing only.
+#[allow(clippy::too_many_arguments)]
+fn take_reply<A: ScanFamily, K: RawScanKind>(
+    kind: &K,
+    data: &[u8],
+    eth_included: bool,
+    match_params: &MatchParams<A::Octets>,
+    by_ip: &HashMap<A::Octets, usize>,
+    ctxs: &mut [HostCtx<A>],
+    group: &mut GroupScheduler,
+    outstanding: &mut HashMap<(usize, u16, u32), (i64, Sent)>,
+    now: i64,
+) -> bool {
+    let Some(reply) = kind.match_reply(data, eth_included, match_params) else {
+        return false;
+    };
+    let Some(&idx) = by_ip.get(&reply.src_ip) else {
+        return false;
+    };
+    let Some((send_us, what)) = outstanding.remove(&(idx, reply.port, reply.tryno)) else {
+        return false;
+    };
+    let rtt = now.saturating_sub(send_us).max(1);
+    // A timing ping's answer, whatever it says, is timing only
+    // (`get_pcap_result`, `scan_engine_raw.cc:2140-2141`).
+    match what {
+        Sent::Ping => {
+            ctxs[idx].sched.on_ping_reply(rtt, send_us, now);
+            group.on_ping_reply(rtt, now);
+            return true;
+        }
+        Sent::GlobalPing => {
+            ctxs[idx].sched.on_global_ping_reply(rtt, now);
+            group.on_global_ping_reply(rtt, now);
+            return true;
+        }
+        Sent::Probe => {}
+    }
+    let probe = Probe {
+        port: reply.port,
+        tryno: reply.tryno,
+    };
+    // 7.94's `adjust_timing` (`scan_engine.cc:2107-2133`): a filtered answer
+    // to a retry, or a closed one under `--open`, leaves the windows and the
+    // try limit, unless silence means open here (`noresp_open_scan`,
+    // `:859-884`), as it does exactly where no answer is not `filtered` for
+    // the kinds here. (An SCTP COOKIE-ECHO kind would break that: its
+    // default is open|filtered, but 7.94 does not count it, `:880-882`.)
+    let noresp_open = kind.default_final().0 != PortState::Filtered;
+    let sched = &mut ctxs[idx].sched;
+    if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {
+        sched.on_reply(probe, rtt, send_us, now);
+        group.on_reply(reply.tryno, rtt, send_us, now);
+    } else {
+        sched.on_reply_untimed(probe, rtt, now);
+        group.on_reply_untimed(rtt, now);
+    }
+    // `adjust_ping` (`scan_engine.cc:2105-2151`, `:2174-2184`).
+    if sched.adjusts_ping(reply.state, noresp_open) {
+        sched.offer_ping(reply.port, kind.ping_score(reply.port, reply.state));
+    }
+    ctxs[idx]
+        .finals
+        .push((reply.port, reply.state, reply.reason));
+    true
 }
 
 /// The shortest a raw scan's wait reads its capture, as 7.94's
@@ -766,7 +882,9 @@ fn expire_due<A>(
 /// So a pass the 50-send cap stopped looks for replies already in and goes
 /// on, where one a window stopped waits for a reply or a timeout.
 fn may_send_at_once<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, now_us: i64) -> bool {
-    let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+    // A host done but not yet retired is still among 7.94's incomplete
+    // ones (`scan_engine.cc:391`).
+    let incomplete = ctxs.iter().filter(|c| !c.noted).count();
     if !raw_gate(group, incomplete, now_us) {
         return false;
     }
@@ -2564,6 +2682,88 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 100);
     }
 
+    /// One wait takes every reply ready, reading past a frame that answers
+    /// nothing, and ends when no probe is left in flight (`waitForResponses`,
+    /// `scan_engine.cc:2549-2567`; `get_pcap_result`,
+    /// `scan_engine_raw.cc:2133`): a host's three probes out, so that no
+    /// other may go and the wait is for their timeouts, their answers and a
+    /// stranger's frame captured, one wait resolves all three and reads no
+    /// further.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_wait_takes_every_reply_ready() {
+        let seqmask = 0x0BAD_F00D;
+        let base = 40000u16;
+        let host = Ipv4Addr::new(127, 0, 0, 2);
+        let kind = SynKind { seqmask };
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut ctxs = vec![HostCtx {
+            sched: HostScheduler::new(&[80, 81, 82], TimingTemplate::Normal),
+            target: host,
+            finals: Vec::new(),
+            clock: nmap_core::hosttimeout::HostClock::new(0),
+            timed_out: false,
+            noted: false,
+        }];
+        let start = Instant::now();
+        let mut outstanding = HashMap::new();
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let p = ctxs[0].sched.next_probe_forced(0, &group).expect("a probe");
+            group.on_send();
+            outstanding.insert((0, p.port, p.tryno), (now_us(start), Sent::Probe));
+            frames.push(tcp_reply(
+                seqmask,
+                host.octets(),
+                p.port,
+                base,
+                TH_RST | TH_ACK,
+                0,
+            ));
+        }
+        // A stranger's frame among them, and one after them all (the source
+        // hands over the last first).
+        let stranger = tcp_reply(seqmask, [127, 0, 0, 9], 80, base, TH_RST | TH_ACK, 0);
+        frames.insert(2, stranger.clone());
+        frames.insert(0, stranger);
+        let mut capture = AsyncCapture::spawn(
+            MockSource {
+                frames: Arc::new(Mutex::new(frames)),
+            },
+            CAPTURE_CAPACITY,
+        );
+        let by_ip: HashMap<[u8; 4], usize> = [(host.octets(), 0)].into_iter().collect();
+        let mut capture_live = true;
+        wait_for_replies(
+            &kind,
+            &mut capture,
+            &mut capture_live,
+            true,
+            &MatchParams {
+                our_ip: US,
+                base_port: base,
+                max_tryno: 10,
+            },
+            &by_ip,
+            &mut ctxs,
+            &mut group,
+            &mut outstanding,
+            start,
+        )
+        .await
+        .unwrap();
+        assert!(outstanding.is_empty(), "{outstanding:?}");
+        assert_eq!(ctxs[0].finals.len(), 3, "{:?}", ctxs[0].finals);
+        assert_eq!(group.in_flight(), 0);
+        // With nothing left in flight the wait read no further: the frame
+        // after the answers is still the capture's next.
+        let next = tokio::time::timeout(Duration::from_secs(5), capture.recv()).await;
+        assert!(matches!(next, Ok(Some(_))), "the wait read on");
+    }
+
     /// A host out of time keeps its expired probes for the retiring, which
     /// drops them uncounted, as 7.94 retires it before it expires anything
     /// (`processData`, `scan_engine.cc:2592`, `:1151`); another host's
@@ -2764,6 +2964,44 @@ mod tests {
         }
         group.wait_begins(0);
         assert!(!may_send_at_once(&ctxs, &group, 0));
+    }
+
+    /// A host done or out of time but not yet retired makes the wait only a look, so the
+    /// next pass retires it (`HostScanStats::sendOK`, `scan_engine.cc:546-550`;
+    /// `UltraScanInfo::sendOK`, `:1049-1060`); not once it is retired, and
+    /// not with the group's window full, when 7.94 waits for a reply or a
+    /// timeout (`:1036-1047`).
+    #[test]
+    fn a_host_awaiting_retiring_makes_the_wait_a_look() {
+        let mut ctxs: Vec<HostCtx<Ipv4Addr>> = [(2u8, &[][..]), (3, &[80u16, 81][..])]
+            .into_iter()
+            .map(|(last, ports)| HostCtx {
+                sched: HostScheduler::new(ports, TimingTemplate::Normal),
+                target: Ipv4Addr::new(127, 0, 0, last),
+                finals: Vec::new(),
+                clock: nmap_core::hosttimeout::HostClock::new(0),
+                timed_out: false,
+                noted: false,
+            })
+            .collect();
+        assert!(ctxs[0].sched.is_done());
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        group.wait_begins(0);
+        assert!(awaits_retiring(&ctxs, &group, 0));
+        ctxs[0].noted = true;
+        assert!(!awaits_retiring(&ctxs, &group, 0));
+        // So does one out of time, its ports unresolved.
+        // (Started before the process's clock began, so it is long past.)
+        ctxs[1].clock = nmap_core::hosttimeout::HostClock::new(1);
+        ctxs[1].clock.start(tv(-10));
+        assert!(awaits_retiring(&ctxs, &group, 0));
+        ctxs[1].clock = nmap_core::hosttimeout::HostClock::new(0);
+        ctxs[0].noted = false;
+        while group.may_admit(2) {
+            group.on_send();
+        }
+        group.wait_begins(0);
+        assert!(!awaits_retiring(&ctxs, &group, 0));
     }
 
     /// The raw gate: shut once the group has sent 50 since its last wait,

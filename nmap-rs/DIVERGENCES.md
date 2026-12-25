@@ -788,7 +788,7 @@ narrower *rendering* of the same result.
       retired in the same pass (`:2690`). (The port drops a retired host's
       probes at once, where 7.94 keeps them in flight for up to 120 s,
       `COMPL_HOST_LIFETIME_MS`, `:1120-1141`: `scan-engine-timed-out-ping-host`.) The port judges a reply late by
-      when it takes the frame, one a pass, not when the frame was
+      when it takes the frame, not when the frame was
       captured, and drops an expired probe at once, so a reply captured
       in time but queued behind a backlog longer than its timeout is
       ignored, where 7.94 reads every frame ready first and keeps an
@@ -812,12 +812,10 @@ narrower *rendering* of the same result.
       behind (`:1065-1070`), whatever its gate and the hosts' work, so with
       its sockets all in use or no host having work it looks again and
       again until a reply comes, where the port waits for one.
-      And each of the
-      port's waits takes one reply (a connect) or frame (a raw scan) and
-      goes back to sending, where 7.94 takes replies until none is ready;
-      and a raw wait ends at any frame, one matching no probe too, where
-      7.94's reads past it (`scan_engine_raw.cc:2133`), so on a busy link
-      the port's count of 50 is cleared at every frame.
+      And each of a
+      connect scan's waits takes one reply and goes back to sending,
+      where 7.94 takes replies until none is ready (a raw scan's waits
+      take them as 7.94's do: `raw-scan-work-per-frame`).
       And 7.94 counts the time since the last wait in its wall clock's
       milliseconds, truncating the microseconds of each second apart
       (`TIMEVAL_MSEC_SUBTRACT`, `nbase.h:191`), the port in whole
@@ -853,27 +851,66 @@ narrower *rendering* of the same result.
       (7.94 0.17 s); `-sS -p-` 88 s, now 0.60 s (7.94 0.33 s); `-sT -p-` on
       two hosts 0.75 s (7.94 0.72 s). The normal, XML and grepable output
       of the build before and after are the same at `-v`, `-vv`, `-d`,
-      `--open` and `-sS`. The raw scan's remaining gap is the work done a
-      pass: the port expires probes and finds its next deadline over every
-      probe in flight at each frame it takes, where 7.94 does so once a
-      wait, after taking every frame ready (`raw-scan-work-per-frame`).
+      `--open` and `-sS`. The raw scan's remaining gap was
+      `raw-scan-work-per-frame`'s.
       Pinned by
       `listing_many_ports_takes_time_linear_in_them` and sabotage entry
       184.
-- [ ] `raw-scan-work-per-frame` (`sys::group::group_scan`; ports
-      `waitForResponses`, `scan_engine.cc:2543-2571`, and `processData`,
-      `:2575-2700`) — **a raw scan of many ports takes up to twice 7.94's
-      time.** Each of the port's waits takes one frame, and each pass
-      after it expires probes and finds the next deadline over every
-      probe in flight, so the work grows with frames times probes in
-      flight; 7.94 takes every frame ready in one wait and walks its
-      probes once after it. *Measured* on loopback, `-sS -n -Pn
-      127.0.0.1`: 20000 ports 0.23 s (7.94 0.17 s), all 65535 0.60 s
-      (7.94 0.33 s), where profiling puts most of the port's time in
-      `expire_due` and the deadline. Taking every ready frame in one wait
-      would also close the one-frame-a-wait difference
-      `scan-engine-sends-between-waits` records. Found closing
-      `scan-thousands-of-ports-slow`. Open.
+- [x] `raw-scan-work-per-frame` (`sys::group::wait_for_replies`,
+      `sys::capture::pcap_source`; ports `waitForResponses`,
+      `scan_engine.cc:2543-2571`, `get_pcap_result`,
+      `scan_engine_raw.cc:1630-2133`, and `pcap_select`,
+      `libnetutil/netutil.cc:985-1031`, `:3342-3347`) — **a raw scan of
+      many ports took up to twice 7.94's time; two things were behind it,
+      and both now go as 7.94's.** Each of the port's waits took one
+      frame, then expired probes, retired hosts and found its next
+      deadline over every probe in flight; a wait now takes replies, one a
+      read, while each read finds one and a probe is in flight
+      (`:2550-2567`), so that work is done once a wait. A read goes past
+      frames that answer no probe until its time is up with none come, or
+      one comes more than a fifth of a second past it
+      (`scan_engine_raw.cc:1637-1648`), where any frame ended the port's
+      wait and cleared its count of 50 sends. A read's time is now when a
+      probe may go or, with the group's gate open, when a host done or
+      out of time waits to be retired (`HostScanStats::sendOK`,
+      `scan_engine.cc:546-550`, `:1049-1060`), so its clock stops at once.
+      That work was most of the port's time under a profiler (2.24 thousand
+      million instructions for `-sS -p-`, 0.61 after) but little of it
+      outside one: the time went to the capture thread, which slept 200 µs
+      whenever no packet was ready, so each batch of replies waited out a
+      sleep. It now waits on the capture's descriptor, as 7.94's
+      `pcap_select` does, where 7.94 trusts that (`pcap_selectable_fd_valid`:
+      not Windows, macOS, OpenBSD or Solaris with BPF; the port leaves out
+      iOS and all of Solaris and illumos too; there the sleep stays;
+      `rustix`'s safe `poll`, no first-party `unsafe`). *Measured* on
+      loopback, `-sS -n -Pn 127.0.0.1`, five runs each: all 65535 ports
+      0.39-0.43 s (7.94 0.37-0.41 s; the build before 0.54-0.63 s); 20000
+      ports 0.18-0.19 s (7.94 0.17-0.19 s; before 0.20-0.27 s). With
+      127.0.0.2's ports dropped by an `-o lo -d 127.0.0.2` rule (removed
+      after), `-sS -p1-300 --max-retries 0 --min-parallelism 200` took
+      2.06-2.07 s (7.94 2.08-2.11 s) and 100 ports at the defaults 21.10 s
+      (7.94 21.13 s). The output of the build before and after is the same
+      for `-sS`, `-sA`, `-sF` and `-sU`. Differences that remain: the port
+      takes a frame's time as when it reads it, not when it was captured;
+      7.94's `readip_pcap` gives up a call after 50 frames that are not IP
+      (`netutil.cc:3367-3368`), which the port does not count; 7.94 waits
+      on the descriptor for all the time its read has left, the port a
+      200 µs at a time, between reads that take what libpcap holds; and the
+      port's wait with the gate shut has no cap of a second
+      (`scan_engine.cc:326-327`), its probes' timeouts ending it. The
+      descriptor wait is not pinned by a test (it changes timing only);
+      the rest by `a_raw_wait_takes_every_reply_ready`,
+      `a_host_awaiting_retiring_makes_the_wait_a_look`,
+      `a_host_that_finishes_stops_its_clock`,
+      `probes_expire_on_a_busy_link` and sabotage entries 185-192.
+- [ ] `raw-scan-two-hosts-slower` (`sys::group::group_scan`) — **a raw
+      scan of every port of two hosts takes about a third longer than
+      7.94's.** *Measured* on loopback, `-sS -p- -n -Pn 127.0.0.2
+      127.0.0.3`, three runs: 0.72-0.75 s, 7.94 0.55-0.57 s (one host is
+      even: `raw-scan-work-per-frame`). The port spends more time in the
+      kernel (0.85 s system time over its two threads, 7.94 0.30 s) for
+      the same count of sends; the cause is not found. Found closing
+      `raw-scan-work-per-frame`. Open.
 - [ ] `output-script-lookup-quadratic` (`core::model::HostScripts::port`,
       `core::output`, `core::nse::engine`, `cli::main`) — **a host with
       thousands of ports that have script or version results is reported

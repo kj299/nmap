@@ -12,16 +12,60 @@
 //! Linux does **not** reliably honour a blocking read timeout when the link is idle —
 //! a blocking read there can hang until a packet arrives, which would deadlock the
 //! capture thread's `Drop`-time join. nmap sets the handle non-blocking and polls for
-//! the same reason; the small idle sleep below bounds CPU without adding latency on
-//! the hot (packet-present) path.
+//! the same reason; the short idle wait below bounds CPU, and, being a wait on the
+//! capture's descriptor where that works, ends as a packet comes
+//! (`raw-scan-work-per-frame`).
 
 use super::PacketSource;
 use std::io;
 use std::time::Duration;
 
-/// How long to sleep after a non-blocking read finds no packet, before looping. Small
+/// How long to wait after a non-blocking read finds no packet, before looping. Small
 /// enough that shutdown is prompt, large enough that an idle link doesn't busy-spin.
 const IDLE_POLL_SLEEP: Duration = Duration::from_micros(200);
+
+/// Whether a wait on the capture's descriptor wakes when a packet comes, as
+/// 7.94's `pcap_selectable_fd_valid` has it (`libnetutil/netutil.cc:985-1006`):
+/// not on Windows, nor where BPF's descriptor does not select properly
+/// (macOS, OpenBSD, Solaris with BPF). There the idle wait is a sleep.
+const SELECTABLE_FD: bool = cfg!(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "openbsd",
+        target_os = "solaris",
+        target_os = "illumos"
+    ))
+));
+
+/// Wait for a packet on `cap`, up to [`IDLE_POLL_SLEEP`]: on its descriptor
+/// where that wakes at a packet (`pcap_select`, `libnetutil/netutil.cc:1031`,
+/// as 7.94's read waits, `:3342-3347`), so a reply is taken as it comes, not
+/// at the end of a sleep; a sleep elsewhere, or if the wait fails.
+fn idle_wait(cap: &pcap::Capture<pcap::Active>) {
+    #[cfg(unix)]
+    if SELECTABLE_FD {
+        use std::os::fd::AsFd;
+        let fd = cap.as_fd();
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        // Only a packet ends the wait early: any other answer (an error on
+        // the descriptor, a wait that failed) sleeps below, so nothing spins.
+        if let Ok(timeout) = rustix::event::Timespec::try_from(IDLE_POLL_SLEEP) {
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => return,
+                Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::IN) => return,
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cap;
+    std::thread::sleep(IDLE_POLL_SLEEP);
+}
 
 /// A live capture on a named interface, optionally filtered by a BPF program.
 pub struct PcapSource {
@@ -113,10 +157,10 @@ impl PacketSource for PcapSource {
             Ok(pkt) => Ok(Some(
                 pkt.data.get(self.strip..).unwrap_or_default().to_vec(),
             )),
-            // No packet ready (non-blocking): sleep briefly so an idle link neither
-            // busy-spins nor hangs, then report "no frame this round".
+            // No packet ready (non-blocking): wait briefly for one, so an idle link
+            // neither busy-spins nor hangs, then report "no frame this round".
             Err(pcap::Error::TimeoutExpired) => {
-                std::thread::sleep(IDLE_POLL_SLEEP);
+                idle_wait(&self.cap);
                 Ok(None)
             }
             Err(e) => Err(to_io(e)),

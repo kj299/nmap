@@ -21,8 +21,10 @@ use nmap_core::model::{PortState, Reason};
 pub struct ConnectResult {
     pub state: PortState,
     pub reason: Reason,
-    /// Measured round-trip time when the probe resolved to open or closed
-    /// (`None` for a filtered/timed-out probe, which has no meaningful RTT).
+    /// Measured round-trip time when something came back (`None` for a
+    /// timed-out probe, which has no meaningful RTT). With `no-response` it
+    /// is a self-connect's: no answer to a probe, but one to a timing ping
+    /// ([`ConnectFailure::SelfConnect`]).
     pub rtt: Option<Duration>,
 }
 
@@ -50,6 +52,12 @@ enum ConnectFailure {
         allow(dead_code, reason = "ENONET is Linux's; elsewhere nothing maps to it")
     )]
     DestUnreach,
+    /// The connect reached itself, not a listener: a local port in the
+    /// ephemeral range, given to the connect as its source too. 7.94 calls
+    /// the probe timed out, to be tried again
+    /// (`scan_engine_connect.cc:338-360`), but a timing ping answered, as it
+    /// sees to pings before it looks (`:324-325`).
+    SelfConnect,
     /// Anything else, `EPERM` among them. 7.94 calls an error it does not
     /// name "Strange" and leaves the port as it was; some it treats apart
     /// (`ENETDOWN`, `ENETRESET` and `ECONNABORTED` end the scan, `EAGAIN`
@@ -126,6 +134,7 @@ fn verdict(connect: Option<Result<(), ConnectFailure>>, elapsed: Duration) -> Co
         Some(Err(ConnectFailure::DestUnreach)) => {
             answered(PortState::Filtered, Reason::DestUnreach)
         }
+        Some(Err(ConnectFailure::SelfConnect)) => answered(PortState::Filtered, Reason::NoResponse),
         // Timeout, `ETIMEDOUT`/`EHOSTDOWN`, or an error 7.94 does not name →
         // no useful answer → filtered, and the probe times out.
         None | Some(Err(ConnectFailure::NoResponse | ConnectFailure::Other)) => ConnectResult {
@@ -136,6 +145,17 @@ fn verdict(connect: Option<Result<(), ConnectFailure>>, elapsed: Duration) -> Co
     }
 }
 
+/// What a completed handshake to `addr` stands for: a listener, or the
+/// connect itself, its own address the one it went to
+/// (`scan_engine_connect.cc:341-360`). Should the socket not say its
+/// address, the handshake stands.
+fn handshake(local: io::Result<SocketAddr>, addr: SocketAddr) -> Result<(), ConnectFailure> {
+    match local {
+        Ok(l) if l.ip() == addr.ip() && l.port() == addr.port() => Err(ConnectFailure::SelfConnect),
+        _ => Ok(()),
+    }
+}
+
 /// Probe one TCP port by attempting a full connect, bounded by `timeout`.
 ///
 /// - Handshake completes → **open** (`syn-ack`); the socket is dropped
@@ -143,6 +163,8 @@ fn verdict(connect: Option<Result<(), ConnectFailure>>, elapsed: Duration) -> Co
 ///   linger so the drop is a RST, as nmap's `init_socket` sets it
 ///   (`scan_engine_connect.cc:379-392`): the service sees the scan end as
 ///   nmap's ends, not as a graceful close.
+/// - It completes with the connect itself ([`handshake`]) → `no-response`, to
+///   be tried again, with the RTT.
 /// - `ConnectionRefused` → **closed** (`conn-refused`).
 /// - An ICMP-reported failure → **filtered**, with its reason
 ///   (`host-unreach`, `net-unreach`, `admin-prohibited`, `proto-unreach`,
@@ -151,11 +173,21 @@ fn verdict(connect: Option<Result<(), ConnectFailure>>, elapsed: Duration) -> Co
 ///
 /// Never panics; all outcomes map to a [`ConnectResult`].
 pub async fn tcp_connect(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+    judge(tokio::net::TcpStream::connect(addr), addr, timeout).await
+}
+
+/// [`tcp_connect`] with the connect to `addr` given, for a test to make one
+/// from a socket of its own.
+async fn judge(
+    connecting: impl std::future::Future<Output = io::Result<tokio::net::TcpStream>>,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> ConnectResult {
     let start = Instant::now();
-    let connect = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+    let connect = match tokio::time::timeout(timeout, connecting).await {
         Ok(Ok(stream)) => {
             let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
-            Some(Ok(()))
+            Some(handshake(stream.local_addr(), addr))
         }
         Ok(Err(e)) => Some(Err(ConnectFailure::of(&e))),
         Err(_elapsed) => None,
@@ -314,6 +346,33 @@ mod tests {
         }
     }
 
+    /// A connect that reached itself is no open port: it goes unanswered,
+    /// with an RTT (`scan_engine_connect.cc:338-360`). The same address with
+    /// another port, or port with another address, is a listener's.
+    #[test]
+    fn a_self_connect_is_not_an_open_port() {
+        let at = |ip: [u8; 4], port| SocketAddr::from((ip, port));
+        let target = at([127, 0, 0, 1], 40000);
+        assert_eq!(
+            handshake(Ok(target), target),
+            Err(ConnectFailure::SelfConnect)
+        );
+        for local in [at([127, 0, 0, 1], 40001), at([127, 0, 0, 2], 40000)] {
+            assert_eq!(handshake(Ok(local), target), Ok(()));
+        }
+        let gone = io::Error::from(io::ErrorKind::InvalidInput);
+        assert_eq!(handshake(Err(gone), target), Ok(()));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 40000));
+        assert_eq!(handshake(Ok(v6), v6), Err(ConnectFailure::SelfConnect));
+
+        let rtt = Duration::from_millis(5);
+        let r = verdict(Some(Err(ConnectFailure::SelfConnect)), rtt);
+        assert_eq!(
+            (r.state, r.reason, r.rtt),
+            (PortState::Filtered, Reason::NoResponse, Some(rtt))
+        );
+    }
+
     /// Connect errors as 7.94 tells them apart (`scan_engine_connect.cc:243-319`).
     #[test]
     fn connect_errors_are_told_apart_as_7_94_does() {
@@ -359,6 +418,23 @@ mod tests {
             of(io::Error::from_raw_os_error(libc::ENONET)),
             ConnectFailure::DestUnreach
         );
+    }
+
+    /// A real one: a socket given a closed port as its own, connecting to it,
+    /// as the system does by chance to a scan of the ephemeral range.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
+    #[tokio::test]
+    async fn a_socket_connected_to_itself_is_told() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let r = judge(socket.connect(addr), addr, Duration::from_secs(5)).await;
+        assert_eq!(
+            (r.state, r.reason),
+            (PortState::Filtered, Reason::NoResponse)
+        );
+        assert!(r.rtt.is_some(), "it connected, to itself");
     }
 
     #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]

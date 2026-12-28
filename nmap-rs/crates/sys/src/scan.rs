@@ -454,8 +454,10 @@ fn take_result(
         // may end the host: with the ping the last thing in flight, the
         // ports benched at the try limit are given up. A global ping goes to
         // the group and to its host's timeout estimate, its host finished.
+        // A ping that reached itself counts as answered, as 7.94 sees to
+        // pings before it looks for that (`ConnectFailure::SelfConnect`).
         Sent::Ping => {
-            if answered {
+            if answered || res.rtt.is_some() {
                 ctx.sched.on_ping_reply(rtt_micros(res), sent_us, now);
                 group.on_ping_reply(rtt_micros(res), now);
             } else {
@@ -467,7 +469,7 @@ fn take_result(
             return;
         }
         Sent::GlobalPing => {
-            if answered {
+            if answered || res.rtt.is_some() {
                 ctx.sched.on_global_ping_reply(rtt_micros(res), now);
                 group.on_global_ping_reply(rtt_micros(res), now);
             } else {
@@ -500,6 +502,9 @@ fn take_result(
             ctx.host.state = HostState::Up;
         }
     } else {
+        if res.rtt.is_some() {
+            nmap_core::debug!(1, "Detected likely self-connect on port {}", probe.port);
+        }
         ctx.sched.on_timeout(probe);
         group.on_timeout();
     }
@@ -1565,6 +1570,64 @@ mod tests {
         }
         let after = ctxs[0].sched.probe_timeout_us(&g);
         assert!(after > before, "{before} -> {after}");
+    }
+
+    /// What `tcp_connect` gives for a connect that reached itself.
+    const SELF_CONNECT: ConnectResult = ConnectResult {
+        state: PortState::Filtered,
+        reason: Reason::NoResponse,
+        rtt: Some(Duration::from_millis(400)),
+    };
+
+    /// A port whose first connect reached itself is tried again, and is as
+    /// the second finds it: closed, not open
+    /// (`scan_engine_connect.cc:338-360`).
+    #[tokio::test]
+    async fn a_self_connected_port_is_tried_again() {
+        static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        async fn itself_then_refused(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+            if PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                SELF_CONNECT
+            } else {
+                refused(addr, timeout).await
+            }
+        }
+        let host = [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+        let results = connect_scan_with(&host, &cfg(vec![40000]), itself_then_refused).await;
+        let ports = &results.hosts[0].ports;
+        assert_eq!(ports.len(), 1);
+        assert_eq!(
+            (ports[0].state, ports[0].reason),
+            (PortState::Closed, Reason::ConnRefused)
+        );
+        assert_eq!(PROBES.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A timing ping that reached itself is answered, its RTT learned, as
+    /// 7.94 sees to a ping before it looks for a self-connect
+    /// (`scan_engine_connect.cc:324-325`).
+    #[test]
+    fn a_self_connected_ping_is_answered() {
+        for ping in [Sent::Ping, Sent::GlobalPing] {
+            let mut ctxs = vec![ctx(Ipv4Addr::new(127, 0, 0, 2), &[1, 2], 0, 0)];
+            let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+            // The second port's probe stands in for the ping's slot.
+            for port in [1, 2] {
+                assert_eq!(ctxs[0].sched.next_probe(0, &g).unwrap().port, port);
+                g.on_send();
+            }
+            let first = Probe { port: 1, tryno: 0 };
+            let fast = ConnectResult {
+                state: PortState::Closed,
+                reason: Reason::ConnRefused,
+                rtt: Some(Duration::from_millis(1)),
+            };
+            take_result(&mut ctxs, &mut g, 0, Sent::Probe(first), 0, &fast, 1_000);
+            let before = ctxs[0].sched.probe_timeout_us(&g);
+            take_result(&mut ctxs, &mut g, 0, ping, 0, &SELF_CONNECT, 400_000);
+            let after = ctxs[0].sched.probe_timeout_us(&g);
+            assert!(after > before, "{ping:?}: {before} -> {after}");
+        }
     }
 
     /// A pass the group's gate keeps shut still moves the round: each kind

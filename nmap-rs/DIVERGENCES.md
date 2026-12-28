@@ -940,16 +940,28 @@ narrower *rendering* of the same result.
       `a_host_finishing_makes_the_wait_a_look` and sabotage entries
       193-197; the single listing of interfaces, the count and the order
       of a raw read change timing only and are not pinned.
-- [ ] `connect-scan-self-connect` (`sys::scan`, `sys::net::tcp_connect`) —
-      **a connect scan of this machine can report a port open that is
-      not.** A connect to a closed local port in the ephemeral range can be
-      given that same port as its source, and so connects to itself. 7.94
-      checks each open port's socket for this and tries the port again
-      (`scan_engine_connect.cc:338-360`); the port does not. *Measured*,
-      `-sT --open -p1-65535 127.0.0.1`, six runs each: 7.94 listed the same
-      three ports every time; the port one to three more in most runs, never
-      the same ones, before and after `scan-many-hosts-slow`. Only scans of
-      the machine's own addresses are affected. Open.
+- [x] `connect-scan-self-connect` (`sys::net::handshake`,
+      `sys::scan::take_result`) — **a connect scan of this machine could
+      report a port open that is not.** A connect to a closed local port in
+      the ephemeral range can be given that same port as its source, and so
+      connects to itself. 7.94 checks each open port's socket for this and
+      calls the probe timed out, so the port is tried again
+      (`scan_engine_connect.cc:338-360`); the port now does too, and says so
+      in 7.94's words at `-d` (as a debug line of the port's, on standard
+      error). A timing ping that reaches itself is an answer,
+      as in 7.94, which sees to pings first (`:324-325`). *Measured*,
+      `-sT --open -p1-65535 127.0.0.1`, twenty runs each: 7.94 listed the
+      same three ports every time, and so does the port; the build before
+      added one or two more, never the same ones, in twelve. A scan in which
+      it happens takes a second longer for the retry, as 7.94's does (1.3-1.6
+      s, 7.94 1.4-1.5 s). A difference that remains: should the socket not
+      tell its own address, 7.94 leaves the probe to time out, where the port
+      takes the finished handshake as open. IPv6 goes by the same code but
+      was not measured (no IPv6 sockets where this ran). Pinned by
+      `a_self_connect_is_not_an_open_port`,
+      `a_socket_connected_to_itself_is_told`,
+      `a_self_connected_port_is_tried_again`,
+      `a_self_connected_ping_is_answered` and sabotage entries 198-203.
 - [ ] `raw-scan-two-hosts-slower` (`sys::group::group_scan`) — **a raw
       scan of every port of two hosts takes about a third longer than
       7.94's.** *Measured* on loopback, `-sS -p- -n -Pn 127.0.0.2

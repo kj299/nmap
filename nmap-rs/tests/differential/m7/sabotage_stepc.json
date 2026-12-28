@@ -3833,5 +3833,119 @@
     "expect": [
       "scan::tests::a_host_finishing_makes_the_wait_a_look"
     ]
+  },
+  {
+    "name": "self-connect: not looked for",
+    "file": "crates/sys/src/net.rs",
+    "old": "l.port() == addr.port() =>",
+    "new": "l.port() == addr.port() && l.port() == 0 =>",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests::a_socket_connected_to_itself_is_told"
+    ],
+    "expect": [
+      "net::tests::a_socket_connected_to_itself_is_told"
+    ]
+  },
+  {
+    "name": "self-connect: told by the port alone",
+    "file": "crates/sys/src/net.rs",
+    "old": "l.ip() == addr.ip() && l.port()",
+    "new": "l.port()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests::a_self_connect_is_not_an_open_port"
+    ],
+    "expect": [
+      "net::tests::a_self_connect_is_not_an_open_port"
+    ]
+  },
+  {
+    "name": "self-connect: a ping's counts as silence",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        Sent::Ping => {\n            if answered || res.rtt.is_some() {",
+    "new": "        Sent::Ping => {\n            if answered {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_self_connected_ping_is_answered"
+    ],
+    "expect": [
+      "scan::tests::a_self_connected_ping_is_answered"
+    ]
+  },
+  {
+    "name": "self-connect: a global ping's counts as silence",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        Sent::GlobalPing => {\n            if answered || res.rtt.is_some() {",
+    "new": "        Sent::GlobalPing => {\n            if answered {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_self_connected_ping_is_answered"
+    ],
+    "expect": [
+      "scan::tests::a_self_connected_ping_is_answered"
+    ]
+  },
+  {
+    "name": "self-connect: a self-connected port's answer is taken",
+    "file": "crates/sys/src/scan.rs",
+    "old": "&& res.reason != Reason::NoResponse);",
+    "new": "&& (res.reason != Reason::NoResponse || res.rtt.is_some()));",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_self_connected_port_is_tried_again"
+    ],
+    "expect": [
+      "scan::tests::a_self_connected_port_is_tried_again"
+    ]
+  },
+  {
+    "name": "self-connect: the connect does not ask",
+    "file": "crates/sys/src/net.rs",
+    "old": "Some(handshake(stream.local_addr(), addr))",
+    "new": "Some(handshake(stream.local_addr(), addr).or(Ok(())))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "net::tests::a_socket_connected_to_itself_is_told"
+    ],
+    "expect": [
+      "net::tests::a_socket_connected_to_itself_is_told"
+    ]
   }
 ]

@@ -485,8 +485,8 @@
   {
     "name": "the connect engine's waits are not bounded by a host's deadline",
     "file": "crates/sys/src/scan.rs",
-    "old": "            earliest_deadline(ctxs),\n            earliest_expiry(",
-    "new": "            None::<i64>,\n            earliest_expiry(",
+    "old": "        earliest_deadline(ctxs),\n        earliest_expiry(",
+    "new": "        None::<i64>,\n        earliest_expiry(",
     "cmd": [
       "cargo",
       "test",
@@ -505,8 +505,8 @@
   {
     "name": "the connect engine waits out a probe in flight past its host's deadline",
     "file": "crates/sys/src/scan.rs",
-    "old": "        let joined = match deadline {",
-    "new": "        let joined = match None::<i64> {",
+    "old": "        let mut joined = match deadline {",
+    "new": "        let mut joined = match None::<i64> {",
     "cmd": [
       "cargo",
       "test",
@@ -2058,8 +2058,8 @@
   {
     "name": "the connect driver does not wake for --min-rate",
     "file": "crates/sys/src/scan.rs",
-    "old": "            pacing_wait(ctxs, now),\n            min_rate_wait,\n",
-    "new": "            pacing_wait(ctxs, now),\n            None::<i64>,\n",
+    "old": "        pacing_wait(ctxs, now),\n        min_rate_wait,\n",
+    "new": "        pacing_wait(ctxs, now),\n        None::<i64>,\n",
     "cmd": [
       "cargo",
       "test",
@@ -3431,7 +3431,7 @@
   {
     "name": "sends-between-waits: the raw send loop keeps only the window",
     "file": "crates/sys/src/group.rs",
-    "old": "            if !raw_gate(&group, incomplete, now_us(start)) {\n                order.close_phase();",
+    "old": "            if !raw_gate(&group, incomplete, now_launch) {\n                order.close_phase();",
     "new": "            if !group.may_admit(incomplete) {\n                order.close_phase();",
     "cmd": [
       "cargo",
@@ -3619,10 +3619,10 @@
       "--lib",
       "--no-fail-fast",
       "--",
-      "group::tests::a_raw_wait_takes_every_reply_ready"
+      "group::tests::a_raw_wait_takes_every_reply_that_comes"
     ],
     "expect": [
-      "group::tests::a_raw_wait_takes_every_reply_ready"
+      "group::tests::a_raw_wait_takes_every_reply_that_comes"
     ]
   },
   {
@@ -3638,10 +3638,10 @@
       "--lib",
       "--no-fail-fast",
       "--",
-      "group::tests::a_raw_wait_takes_every_reply_ready"
+      "group::tests::a_raw_wait_takes_every_reply_that_comes"
     ],
     "expect": [
-      "group::tests::a_raw_wait_takes_every_reply_ready"
+      "group::tests::a_raw_wait_takes_every_reply_that_comes"
     ]
   },
   {
@@ -3737,6 +3737,101 @@
     ],
     "expect": [
       "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ]
+  },
+  {
+    "name": "many-hosts: the next host searched for from the first",
+    "file": "crates/core/src/engine.rs",
+    "old": "let at = self.incomplete.partition_point(|&i| i < start);",
+    "new": "let at = self\n            .incomplete\n            .iter()\n            .position(|&i| i >= start)\n            .unwrap_or(self.incomplete.len());",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_pass_takes_time_linear_in_the_hosts"
+    ],
+    "expect": [
+      "engine::tests::a_pass_takes_time_linear_in_the_hosts"
+    ]
+  },
+  {
+    "name": "many-hosts: a connect wait ends at its first round",
+    "file": "crates/sys/src/scan.rs",
+    "old": "        if !took || in_flight.is_empty() || all_done(ctxs) {\n            return;",
+    "new": "        if took || in_flight.is_empty() || all_done(ctxs) {\n            return;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::one_wait_takes_every_connect_that_is_done"
+    ],
+    "expect": [
+      "scan::tests::one_wait_takes_every_connect_that_is_done"
+    ]
+  },
+  {
+    "name": "many-hosts: the pass clock read once a pass",
+    "file": "crates/sys/src/hostclock.rs",
+    "old": "            self.kind = Some(kind);\n            self.read();",
+    "new": "            self.kind = Some(kind);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "hostclock::tests::a_pass_reads_its_clock_at_each_turn_and_send"
+    ],
+    "expect": [
+      "hostclock::tests::a_pass_reads_its_clock_at_each_turn_and_send"
+    ]
+  },
+  {
+    "name": "many-hosts: a raw wait ends at the first reply already in",
+    "file": "crates/sys/src/group.rs",
+    "old": "        if took {\n            if group.in_flight() > 0 {",
+    "new": "        if took {\n            if group.in_flight() > 1_000_000 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ],
+    "expect": [
+      "group::tests::a_raw_wait_takes_every_reply_ready"
+    ]
+  },
+  {
+    "name": "many-hosts: a finished host does not end a connect wait",
+    "file": "crates/sys/src/scan.rs",
+    "old": ".count() < began_with\n",
+    "new": ".count() > began_with\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "scan::tests::a_host_finishing_makes_the_wait_a_look"
+    ],
+    "expect": [
+      "scan::tests::a_host_finishing_makes_the_wait_a_look"
     ]
   }
 ]

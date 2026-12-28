@@ -165,6 +165,11 @@ impl AsyncCapture {
         self.rx.recv().await
     }
 
+    /// The next captured frame if one is already in, without waiting.
+    pub fn try_recv(&mut self) -> Option<CapturedFrame> {
+        self.rx.try_recv().ok()
+    }
+
     /// Signal the capture thread to stop. Delivery of already-queued frames still
     /// works until the channel drains. Idempotent; also done on drop.
     pub fn stop(&mut self) {

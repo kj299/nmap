@@ -213,11 +213,14 @@ impl SendOrder {
             return None;
         }
         let start = self.cursor.checked_rem(self.hosts).unwrap_or(0);
+        // The places ascend, so this is a binary search: from the front it
+        // made a pass over many hosts take time growing with their square
+        // (`scan-many-hosts-slow`).
+        let at = self.incomplete.partition_point(|&i| i < start);
         let idx = self
             .incomplete
-            .iter()
+            .get(at)
             .copied()
-            .find(|&i| i >= start)
             .unwrap_or(self.incomplete[0]);
         self.cursor = idx.saturating_add(1).checked_rem(self.hosts).unwrap_or(0);
         Some(idx)
@@ -2696,5 +2699,25 @@ mod tests {
         assert_eq!(rate_interval_us(Some(1000.0)), 1000);
         // Absurdly high rate → sub-µs spacing floored to 1 µs, never 0.
         assert_eq!(rate_interval_us(Some(1e12)), 1);
+    }
+
+    /// A pass finds each next host without searching from the first: one
+    /// over 60000 hosts that send nothing takes moments, where the search
+    /// took time growing with their square (`scan-many-hosts-slow`). Every
+    /// host is offered each kind once.
+    #[test]
+    fn a_pass_takes_time_linear_in_the_hosts() {
+        // Miri, far slower, checks the offers over fewer hosts.
+        let hosts = if cfg!(miri) { 200 } else { 60000 };
+        let began = std::time::Instant::now();
+        let mut order = SendOrder::new((0..hosts).collect(), hosts, 0);
+        let mut offers = 0;
+        while order.next_offer().is_some() {
+            offers += 1;
+            order.sent(false);
+        }
+        let took = began.elapsed();
+        assert_eq!(offers, 3 * hosts);
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     }
 }

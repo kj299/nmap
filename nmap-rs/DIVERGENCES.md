@@ -866,7 +866,9 @@ narrower *rendering* of the same result.
       frame, then expired probes, retired hosts and found its next
       deadline over every probe in flight; a wait now takes replies, one a
       read, while each read finds one and a probe is in flight
-      (`:2550-2567`), so that work is done once a wait. A read goes past
+      (`:2550-2567`), so probes are expired and hosts retired once a
+      wait (the next deadline is found once a read, and since
+      `scan-many-hosts-slow` only when no reply is already in). A read goes past
       frames that answer no probe until its time is up with none come, or
       one comes more than a fifth of a second past it
       (`scan_engine_raw.cc:1637-1648`), where any frame ended the port's
@@ -900,9 +902,54 @@ narrower *rendering* of the same result.
       (`scan_engine.cc:326-327`), its probes' timeouts ending it. The
       descriptor wait is not pinned by a test (it changes timing only);
       the rest by `a_raw_wait_takes_every_reply_ready`,
+      `a_raw_wait_takes_every_reply_that_comes`,
       `a_host_awaiting_retiring_makes_the_wait_a_look`,
       `a_host_that_finishes_stops_its_clock`,
       `probes_expire_on_a_busy_link` and sabotage entries 185-192.
+- [x] `scan-many-hosts-slow` (`core::engine::SendOrder`,
+      `sys::scan::wait_for_connects`, `sys::group::group_scan`,
+      `sys::hostclock::PassClock`) — **a scan of many hosts in one group was
+      far slower than 7.94's, in time growing with the square of the
+      hosts.** Five things, each now as 7.94's or cheaper: the next host
+      in the round was searched for from the first (now by halves; 7.94
+      steps an iterator, `nextIncompleteHost`, `scan_engine.cc:760-776`);
+      the raw driver counted the unfinished hosts for each host offered a
+      send (now once a pass); the connect driver went over every host after
+      each connect done (a wait now takes all that are, in rounds, as
+      `do_one_select_round` and `waitForResponses` do,
+      `scan_engine_connect.cc:575-612`, `scan_engine.cc:2549-2567`, and
+      only looks once a host finishes, `:546-550`); both
+      read the clock three times for each host offered (now when a kind of
+      send begins its turn and after each send, as `USI->now`,
+      `scan_engine.cc:2238`, `:2262`, `:2419`); and the raw scan listed
+      the interfaces again for each target (now once a scan;
+      `getinterfaces` keeps its list, `libnetutil/netutil.cc:1717-1729`).
+      A raw read also takes a reply already in before working out how long
+      it may wait, which it does not depend on. *Measured* on loopback,
+      all ports closed, `-n -Pn --min-hostgroup 4096 --max-hostgroup
+      4096`, two runs each: 4096 hosts, 12 ports, `-sS` 52 s, now
+      0.79-0.87 s (7.94 0.70-0.73 s), `-sT` 0.88-0.95 s (7.94 0.82-0.85
+      s); 1024 hosts, 50 ports, `-sS` 3.9-4.5 s, now 0.40-0.41 s (7.94
+      0.32-0.33 s), `-sT` over 20 s, now 0.31-0.32 s (7.94 0.38 s); 256
+      hosts, 200 ports, `-sS` 0.86 s, now 0.28-0.33 s (7.94 0.27-0.31 s).
+      One and two hosts take no longer than before. Work for each pass and
+      each wait still goes over every host, as 7.94's does. Pinned by
+      `a_pass_takes_time_linear_in_the_hosts`,
+      `one_wait_takes_every_connect_that_is_done`,
+      `a_pass_reads_its_clock_at_each_turn_and_send`,
+      `a_host_finishing_makes_the_wait_a_look` and sabotage entries
+      193-197; the single listing of interfaces, the count and the order
+      of a raw read change timing only and are not pinned.
+- [ ] `connect-scan-self-connect` (`sys::scan`, `sys::net::tcp_connect`) —
+      **a connect scan of this machine can report a port open that is
+      not.** A connect to a closed local port in the ephemeral range can be
+      given that same port as its source, and so connects to itself. 7.94
+      checks each open port's socket for this and tries the port again
+      (`scan_engine_connect.cc:338-360`); the port does not. *Measured*,
+      `-sT --open -p1-65535 127.0.0.1`, six runs each: 7.94 listed the same
+      three ports every time; the port one to three more in most runs, never
+      the same ones, before and after `scan-many-hosts-slow`. Only scans of
+      the machine's own addresses are affected. Open.
 - [ ] `raw-scan-two-hosts-slower` (`sys::group::group_scan`) — **a raw
       scan of every port of two hosts takes about a third longer than
       7.94's.** *Measured* on loopback, `-sS -p- -n -Pn 127.0.0.2

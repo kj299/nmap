@@ -28,7 +28,7 @@ use nmap_core::model::{Host, HostState, Port, PortState, Protocol, Reason, ScanR
 use nmap_core::timing::{TimingParams, TimingTemplate};
 use tokio::task::{AbortHandle, Id, JoinSet};
 
-use crate::hostclock;
+use crate::hostclock::{self, PassClock};
 
 use crate::net::{tcp_connect, ConnectResult};
 
@@ -252,25 +252,7 @@ async fn run_group<C, F>(
         // pass whose gate was shut: then the second pass marks the wait and
         // the retransmission waits for that event; see
         // `connect-scan-host-order`.)
-        let now = now_us(start);
-        let min_rate_wait = rate
-            .must_send_at()
-            .map(|t| t.saturating_sub(now))
-            .filter(|w| *w > 0);
-        let max_rate_wait = match rate.verdict(now) {
-            RateVerdict::TooEarly(t) => Some(t.saturating_sub(now)).filter(|w| *w > 0),
-            _ => None,
-        };
-        let deadline = [
-            earliest_deadline(ctxs),
-            earliest_expiry(ctxs, group, &in_flight, now),
-            pacing_wait(ctxs, now),
-            min_rate_wait,
-            max_rate_wait,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let deadline = wait_deadline(ctxs, group, rate, &in_flight, now_us(start));
         // The wait below begins (`waitForResponses`, `scan_engine.cc:2546`),
         // and only looks for replies already in when a probe may go at once:
         // it takes one that has come, if any, as 7.94's `select` with a zero
@@ -323,34 +305,131 @@ async fn run_group<C, F>(
             continue;
         }
 
-        let joined = match deadline {
+        wait_for_connects(
+            ctxs,
+            group,
+            rate,
+            &mut set,
+            &mut in_flight,
+            start,
+            deadline,
+            look,
+        )
+        .await;
+    }
+}
+
+/// The time to the first moment something is due with no connect done, in
+/// microseconds at `now`: a host's deadline, a connect's expiry, a host's
+/// pacing, or `--min-rate`'s or `--max-rate`'s next send.
+fn wait_deadline(
+    ctxs: &[HostCtx],
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    in_flight: &InFlight,
+    now: i64,
+) -> Option<i64> {
+    let min_rate_wait = rate
+        .must_send_at()
+        .map(|t| t.saturating_sub(now))
+        .filter(|w| *w > 0);
+    let max_rate_wait = match rate.verdict(now) {
+        RateVerdict::TooEarly(t) => Some(t.saturating_sub(now)).filter(|w| *w > 0),
+        _ => None,
+    };
+    [
+        earliest_deadline(ctxs),
+        earliest_expiry(ctxs, group, in_flight, now),
+        pacing_wait(ctxs, now),
+        min_rate_wait,
+        max_rate_wait,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// One wait for connects in flight, begun with `deadline` and `look` as
+/// [`wait_deadline`] and [`may_send_at_once`] give them (`waitForResponses`,
+/// `scan_engine.cc:2543-2571`): rounds, each taking every connect that is
+/// done, as one `select` serves every socket ready
+/// (`do_one_select_round`, `scan_engine_connect.cc:575-600`), for as long as
+/// a round finds one and one is still in flight. So the pass over the hosts
+/// is made once a wait, not once a connect (`scan-many-hosts-slow`). With
+/// every host finished only a global ping can be left, and it is not waited
+/// for.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_connects(
+    ctxs: &mut [HostCtx],
+    group: &mut GroupScheduler,
+    rate: &RateLimiter,
+    set: &mut JoinSet<Done>,
+    in_flight: &mut InFlight,
+    start: Instant,
+    mut deadline: Option<i64>,
+    mut look: bool,
+) {
+    let began_with = ctxs.iter().filter(|c| !c.finished()).count();
+    loop {
+        let mut joined = match deadline {
             _ if look => {
-                let Some(j) = set.try_join_next_with_id() else {
+                let ready = set.try_join_next_with_id();
+                if ready.is_none() {
                     tokio::task::yield_now().await;
-                    continue;
-                };
-                Some(j)
+                }
+                ready
             }
             Some(w) => {
                 tokio::select! {
                     j = set.join_next_with_id() => j,
-                    () = tokio::time::sleep(micros_to_duration(w)) => continue,
+                    // One done in the same moment still counts, as `select`
+                    // gives every socket ready before any probe expires.
+                    () = tokio::time::sleep(micros_to_duration(w)) => {
+                        set.try_join_next_with_id()
+                    }
                 }
             }
             None => set.join_next_with_id().await,
         };
-        let Some(Ok((id, (idx, sent, sent_us, res)))) = joined else {
-            // A cancelled probe: its slot was freed when its host timed out,
-            // or it timed out first.
-            continue;
-        };
-        // A probe whose host has timed out was cancelled and its slot freed;
-        // one that finished in the race is dropped like the rest.
-        if in_flight.remove(&id).is_none() {
-            continue;
+        let mut took = false;
+        while let Some(done) = joined {
+            // A cancelled probe's slot was freed when its host timed out, or
+            // it timed out first; one that finished in the race with that is
+            // dropped like the rest.
+            if let Ok((id, (idx, sent, sent_us, res))) = done {
+                if in_flight.remove(&id).is_some() {
+                    take_result(ctxs, group, idx, sent, sent_us, &res, now_us(start));
+                    took = true;
+                }
+            }
+            joined = set.try_join_next_with_id();
         }
-        take_result(ctxs, group, idx, sent, sent_us, &res, now_us(start));
+        if !took || in_flight.is_empty() || all_done(ctxs) {
+            return;
+        }
+        let now = now_us(start);
+        deadline = wait_deadline(ctxs, group, rate, in_flight, now);
+        look = may_send_at_once(ctxs, group, rate, in_flight.len(), now)
+            || retires_a_host(ctxs, group, rate, began_with, in_flight.len(), now);
     }
+}
+
+/// Whether a host has finished since a wait began with `began_with`
+/// unfinished, with the group's gate open: 7.94 has yet to retire it, and
+/// its `sendOK` gives now for its time (`scan_engine.cc:546-550`,
+/// `:1049-1060`), so the wait only looks for replies already in and the next
+/// pass goes on, with the timing pings due. Until retired it is still among
+/// 7.94's incomplete hosts (`:391`).
+fn retires_a_host(
+    ctxs: &[HostCtx],
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    began_with: usize,
+    open: usize,
+    now_us: i64,
+) -> bool {
+    ctxs.iter().filter(|c| !c.finished()).count() < began_with
+        && group_gate(group, rate, began_with, open, now_us).is_some()
 }
 
 /// Take what became of one connect, of what `sent` says, sent to host `idx`
@@ -576,14 +655,15 @@ fn launch_ready<C, F>(
     for _ in 0..2 {
         let mut order = round.pass(|i| ctxs[i].finished());
         let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+        let mut clock = PassClock::new(start);
         while let Some((idx, kind)) = order.next_offer() {
-            let gate = group_gate(group, rate, incomplete, in_flight.len(), now_us(start));
+            clock.turn(kind);
+            let (now, clock_now) = (clock.us, clock.host);
+            let gate = group_gate(group, rate, incomplete, in_flight.len(), now);
             let Some(forced) = gate else {
                 order.close_phase();
                 continue;
             };
-            let now = now_us(start);
-            let clock_now = hostclock::now();
             let ctx = &mut ctxs[idx];
             // A host out of time sends nothing more (`sendOK`,
             // `scan_engine.cc:546`); the next pass retires it. `take` applies
@@ -615,6 +695,7 @@ fn launch_ready<C, F>(
                 timeout,
                 start,
             );
+            clock.read();
             order.sent(true);
         }
         round.end(&order);
@@ -1634,22 +1715,24 @@ mod tests {
     /// Two hosts of 60 ports each whose windows, and the group's, are held
     /// open to 100, for the gates between waits to show.
     fn wide_open() -> (Vec<HostCtx>, GroupScheduler) {
+        wide_open_with(TimingParams::default())
+    }
+
+    fn wide_open_with(params: TimingParams) -> (Vec<HostCtx>, GroupScheduler) {
         let ports: Vec<u16> = (1..=60).collect();
         let ctxs = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)]
             .into_iter()
             .map(|ip| {
                 let mut c = ctx(ip, &ports, 0, 0);
-                c.sched = HostScheduler::with_params(
-                    &ports,
-                    TimingTemplate::Normal,
-                    TimingParams::default(),
-                    100,
-                    0,
-                );
+                c.sched =
+                    HostScheduler::with_params(&ports, TimingTemplate::Normal, params, 100, 0);
                 c
             })
             .collect();
-        (ctxs, GroupScheduler::new(TimingTemplate::Normal, 100, 0))
+        (
+            ctxs,
+            GroupScheduler::with_params(TimingTemplate::Normal, params, 100, 0),
+        )
     }
 
     /// Run one [`launch_ready`] over `ctxs` started at `start`, returning
@@ -1689,6 +1772,89 @@ mod tests {
         group.wait_begins(now_us(start));
         group.wait_ends(now_us(start));
         assert_eq!(one_launch(&mut ctxs, &mut group, &mut rate, start), 100);
+    }
+
+    /// One wait takes the connects done as they come, 50 of them a
+    /// millisecond apart here, for as long as one is in flight, so the pass
+    /// over the hosts is made once for them all (`waitForResponses`,
+    /// `scan_engine.cc:2549-2567`).
+    #[tokio::test]
+    async fn one_wait_takes_every_connect_that_is_done() {
+        async fn staggered(addr: SocketAddr, timeout: Duration) -> ConnectResult {
+            tokio::time::sleep(Duration::from_millis(u64::from(addr.port()))).await;
+            refused(addr, timeout).await
+        }
+        // No probe times out, however slow the machine.
+        let (mut ctxs, mut group) = wide_open_with(TimingParams {
+            min_rtt_timeout_ms: 60_000,
+            max_rtt_timeout_ms: 60_000,
+            initial_rtt_timeout_ms: 60_000,
+            ..TimingParams::default()
+        });
+        let mut rate = RateLimiter::new(None, None);
+        let start = Instant::now();
+        let mut set: JoinSet<Done> = JoinSet::new();
+        let mut in_flight: InFlight = HashMap::new();
+        let mut round = round_of(&ctxs);
+        // A slow launch stops for a wait before its 50; go on until then.
+        while in_flight.len() < 50 {
+            group.wait_begins(now_us(start));
+            group.wait_ends(now_us(start));
+            launch_ready(
+                &mut ctxs,
+                &mut group,
+                &mut rate,
+                start,
+                &mut set,
+                &mut in_flight,
+                &mut round,
+                staggered,
+            );
+        }
+        let sent = in_flight.len();
+        wait_for_connects(
+            &mut ctxs,
+            &mut group,
+            &rate,
+            &mut set,
+            &mut in_flight,
+            start,
+            None,
+            false,
+        )
+        .await;
+        assert!(in_flight.is_empty(), "{} left", in_flight.len());
+        assert_eq!(ctxs.iter().map(|c| c.finals.len()).sum::<usize>(), sent);
+    }
+
+    /// A wait in which a host finishes only looks from then on, with the
+    /// group's gate open, so the next pass comes at once, as 7.94's does to
+    /// retire it (`scan_engine.cc:546-550`, `:1049-1060`); with the gate
+    /// shut it goes on.
+    #[test]
+    fn a_host_finishing_makes_the_wait_a_look() {
+        let mut ctxs = vec![
+            ctx(Ipv4Addr::new(127, 0, 0, 2), &[80], 0, 0),
+            ctx(Ipv4Addr::new(127, 0, 0, 3), &[80], 0, 0),
+        ];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 100, 0);
+        let rate = RateLimiter::new(None, None);
+        assert!(!retires_a_host(&ctxs, &group, &rate, 2, 1, 0));
+        let probe = ctxs[0].sched.next_probe_forced(0, &group).expect("a probe");
+        ctxs[0].sched.on_reply(probe, 1000, 0, 1000);
+        assert!(ctxs[0].finished());
+        assert!(retires_a_host(&ctxs, &group, &rate, 2, 1, 0));
+        assert!(
+            !retires_a_host(&ctxs, &group, &rate, 1, 1, 0),
+            "an earlier wait's"
+        );
+        for _ in 0..50 {
+            group.on_send();
+        }
+        assert!(
+            !retires_a_host(&ctxs, &group, &rate, 2, 1, 0),
+            "the gate shut"
+        );
     }
 
     /// Every connect refused at once.

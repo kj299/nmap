@@ -41,6 +41,7 @@ use nmap_core::timing::{TimingParams, TimingTemplate};
 use nmap_core::udpscan::{build_udp_probe_with, match_udp_response, UdpMatchCtx};
 
 use crate::capture::{AsyncCapture, CaptureFailed, PacketSource};
+use crate::hostclock::PassClock;
 use crate::rawio::RawSender;
 
 const DEFAULT_TTL: u8 = 64;
@@ -507,15 +508,19 @@ where
         // fresh probes going round the hosts from where the last pass left
         // off, the hosts in address order ([`HostRound`]). A shut group
         // gate ([`raw_gate`]) ends that kind's turn.
+        // The unfinished hosts are counted once a pass, not for each host
+        // offered (`scan-many-hosts-slow`): 7.94's count changes only when
+        // hosts are retired, between passes (`numIncompleteHosts`).
         let mut order = round.pass(|i| ctxs[i].finished());
+        let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+        let mut clock = PassClock::new(start);
         while let Some((idx, send_kind)) = order.next_offer() {
-            let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-            if !raw_gate(&group, incomplete, now_us(start)) {
+            clock.turn(send_kind);
+            let (now_launch, clock_now) = (clock.us, clock.host);
+            if !raw_gate(&group, incomplete, now_launch) {
                 order.close_phase();
                 continue;
             }
-            let now_launch = now_us(start);
-            let clock_now = crate::hostclock::now();
             let ctx = &mut ctxs[idx];
             // A host out of time sends nothing more (`sendOK`,
             // `scan_engine.cc:546`); the next pass retires it. `take` applies
@@ -556,6 +561,7 @@ where
                     ctx.sched.on_timeout(probe);
                 }
             }
+            clock.read();
             order.sent(true);
         }
         round.end(&order);
@@ -624,6 +630,32 @@ async fn wait_for_replies<A: ScanFamily, K: RawScanKind>(
 ) -> std::io::Result<()> {
     group.wait_begins(now_us(start));
     loop {
+        // A reply already in is taken whatever time its read has, so that
+        // time, which every host has a say in, is worked out only when
+        // there is none (`scan-many-hosts-slow`). A frame that answers
+        // nothing goes no further here: the read below has a time to end at.
+        let took = capture_live
+            .then(|| capture.try_recv())
+            .flatten()
+            .is_some_and(|f| {
+                take_reply(
+                    kind,
+                    &f.data,
+                    eth_included,
+                    match_params,
+                    by_ip,
+                    ctxs,
+                    group,
+                    outstanding,
+                    now_us(start),
+                )
+            });
+        if took {
+            if group.in_flight() > 0 {
+                continue;
+            }
+            return Ok(());
+        }
         // Each read runs until a probe may go, were no reply to come
         // (`UltraScanInfo::sendOK`, `:2552`, `:1026-1079`): at once when
         // one may already, or a host waits to be retired, so the read
@@ -1218,10 +1250,20 @@ pub async fn group_scan_targets<K: RawScanKind>(
     max_parallelism: usize,
     overrides: PacketOverrides,
 ) -> std::io::Result<nmap_core::model::ScanResults> {
-    use crate::route::{route_for, route_for6};
+    use crate::route::{choose_route, choose_route6};
     let timing = (template, params, max_parallelism);
+    // The interfaces are listed once, not again for each target
+    // (`scan-many-hosts-slow`), as 7.94's `getinterfaces` keeps its list
+    // (`libnetutil/netutil.cc`).
+    let ifaces = crate::netif::interfaces()?;
     group_scan_targets_routed(
-        kind, targets, ports, timing, overrides, route_for, route_for6,
+        kind,
+        targets,
+        ports,
+        timing,
+        overrides,
+        |t| Ok(choose_route(&ifaces, t)),
+        |t| Ok(choose_route6(&ifaces, t)),
     )
     .await
 }
@@ -2695,6 +2737,21 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_raw_wait_takes_every_reply_ready() {
+        one_wait_takes_three_answers(false).await;
+    }
+
+    /// The same with the frames coming one by one once the wait has begun,
+    /// so each is waited for and none is found ready.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_wait_takes_every_reply_that_comes() {
+        one_wait_takes_three_answers(true).await;
+    }
+
+    async fn one_wait_takes_three_answers(come_later: bool) {
         let seqmask = 0x0BAD_F00D;
         let base = 40000u16;
         let host = Ipv4Addr::new(127, 0, 0, 2);
@@ -2729,12 +2786,30 @@ mod tests {
         let stranger = tcp_reply(seqmask, [127, 0, 0, 9], 80, base, TH_RST | TH_ACK, 0);
         frames.insert(2, stranger.clone());
         frames.insert(0, stranger);
+        let source = Arc::new(Mutex::new(Vec::new()));
         let mut capture = AsyncCapture::spawn(
             MockSource {
-                frames: Arc::new(Mutex::new(frames)),
+                frames: Arc::clone(&source),
             },
             CAPTURE_CAPACITY,
         );
+        if come_later {
+            tokio::spawn(async move {
+                // The last answer and the stranger's after it come together.
+                let last = frames.drain(..2).collect::<Vec<_>>();
+                while let Some(frame) = frames.pop() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    source.lock().unwrap().push(frame);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                source.lock().unwrap().extend(last);
+            });
+        } else {
+            *source.lock().unwrap() = frames;
+            while !source.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         let by_ip: HashMap<[u8; 4], usize> = [(host.octets(), 0)].into_iter().collect();
         let mut capture_live = true;
         wait_for_replies(

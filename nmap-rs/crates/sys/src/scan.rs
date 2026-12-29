@@ -106,7 +106,8 @@ const CONNECT_PING_SCORE: u32 = 10;
 /// single congestion-controlled host group, returning the populated
 /// [`ScanResults`] in target order.
 pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> ScanResults {
-    connect_scan_with(targets, config, tcp_connect).await
+    let sockets = max_sockets_allowed(config.max_parallelism);
+    connect_scan_with(targets, config, sockets, tcp_connect).await
 }
 
 /// [`connect_scan`] with the connect each probe makes given: `tcp_connect`, or in
@@ -115,6 +116,7 @@ pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> Sca
 async fn connect_scan_with<C, F>(
     targets: &[IpAddr],
     config: &ConnectScanConfig,
+    max_sockets: usize,
     connect: C,
 ) -> ScanResults
 where
@@ -147,7 +149,7 @@ where
         .collect();
 
     let mut group = GroupScheduler::with_params(config.template, config.params, min_par, max_par)
-        .with_socket_cap(max_sockets_allowed(config.max_parallelism));
+        .with_socket_cap(max_sockets);
     let mut rate = RateLimiter::new(config.min_rate, config.max_rate);
 
     run_group(&mut ctxs, &mut group, &mut rate, connect).await;
@@ -204,7 +206,20 @@ async fn run_group<C, F>(
     C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
     F: Future<Output = ConnectResult> + Send + 'static,
 {
-    let start = Instant::now();
+    run_group_from(ctxs, group, rate, Instant::now(), connect).await;
+}
+
+/// [`run_group`] with its times told from `start`.
+async fn run_group_from<C, F>(
+    ctxs: &mut [HostCtx],
+    group: &mut GroupScheduler,
+    rate: &mut RateLimiter,
+    start: Instant,
+    connect: C,
+) where
+    C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+    F: Future<Output = ConnectResult> + Send + 'static,
+{
     let mut set: JoinSet<Done> = JoinSet::new();
     let mut in_flight: InFlight = HashMap::new();
     // The hosts in 7.94's order, and where their round resumes
@@ -732,15 +747,20 @@ const FD_SETSIZE_ROOM: usize = 1024 - 10;
 /// open-file limit, raised to its hard limit first, less 10 for the files
 /// the scan keeps open, and at least 5.
 fn max_sockets_allowed(max_parallelism: usize) -> usize {
+    #[cfg(unix)]
+    let files = open_file_room(max_sd());
+    #[cfg(not(unix))]
+    let files = usize::MAX;
+    socket_cap(max_parallelism, files)
+}
+
+/// [`max_sockets_allowed`] with room for `files` more open files.
+fn socket_cap(max_parallelism: usize, files: usize) -> usize {
     let mut cap = FD_SETSIZE_ROOM;
     if max_parallelism > 0 && max_parallelism < cap {
         cap = max_parallelism;
     }
-    #[cfg(unix)]
-    {
-        cap = cap.min(open_file_room(max_sd()));
-    }
-    cap
+    cap.min(files)
 }
 
 /// The sockets an open-file limit of `max_sd` leaves the scan: 10 fewer,
@@ -975,6 +995,33 @@ fn rtt_micros(res: &ConnectResult) -> i64 {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// A scan's start that keeps its clock at 0: an hour from now, as
+    /// [`now_us`] gives 0 until then. Nothing times out, and no pass goes on
+    /// too long since a wait, however slow the machine, or Miri, whose clock
+    /// goes by the code run.
+    fn stopped_clock() -> Instant {
+        Instant::now()
+            .checked_add(Duration::from_secs(3600))
+            .expect("an hour from now")
+    }
+
+    /// Long enough for a scan that does not stall, by Miri's clock too.
+    const NO_STALL: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 10 });
+
+    /// [`connect_scan_with`] with room for as many sockets as `select`
+    /// watches, not what the system allows, which Miri cannot ask it.
+    async fn scan_with<C, F>(
+        targets: &[IpAddr],
+        config: &ConnectScanConfig,
+        connect: C,
+    ) -> ScanResults
+    where
+        C: Fn(SocketAddr, Duration) -> F + Copy + Send + 'static,
+        F: Future<Output = ConnectResult> + Send + 'static,
+    {
+        connect_scan_with(targets, config, FD_SETSIZE_ROOM, connect).await
+    }
 
     fn cfg(ports: Vec<u16>) -> ConnectScanConfig {
         ConnectScanConfig {
@@ -1313,31 +1360,33 @@ mod tests {
         assert!(ctxs[1].host.timed_out, "the slow host ran out");
     }
 
-    /// A host's clock starts at its own first probe (`scan_engine.cc:2247`),
-    /// not when its group does. One probe in flight at a time, the first host
-    /// sends all its ports before the second sends any, so the second has
-    /// used a moment, not the first host's whole scan. (Milliseconds, as
-    /// `start_time` is whole seconds, like 7.94's `StartTime`.)
-    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
+    /// A host's clock starts at its own first probe
+    /// (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`), not with the
+    /// group: with room for one socket, and nothing answering for an hour,
+    /// one host's probe goes and the other waits, its time not yet running.
     #[tokio::test]
     async fn a_host_clock_starts_at_its_first_probe() {
-        let mut ctxs = vec![
-            ctx(Ipv4Addr::LOCALHOST, &(1..=2000).collect::<Vec<_>>(), 0, 1),
-            ctx(Ipv4Addr::new(127, 0, 0, 2), &[1], 0, 1),
-        ];
-        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 1);
+        let (mut ctxs, group) = wide_open_with(TimingParams {
+            min_rtt_timeout_ms: 3_600_000,
+            max_rtt_timeout_ms: 3_600_000,
+            initial_rtt_timeout_ms: 3_600_000,
+            ..TimingParams::default()
+        });
+        let mut group = group.with_socket_cap(1);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, tcp_connect).await;
+        let scan = run_group(&mut ctxs, &mut group, &mut rate, silent);
+        let ended = tokio::time::timeout(Duration::from_millis(100), scan).await;
+        assert!(ended.is_err(), "nothing answered, yet it ended");
         let now = hostclock::now();
-        let (first, second) = (
-            ctxs[0].host.clock.used_ms(now),
-            ctxs[1].host.clock.used_ms(now),
-        );
-        assert!(first >= 10, "the first host's scan took {first} ms");
-        assert!(
-            second.saturating_mul(4) < first,
-            "second used {second} ms, first {first} ms"
-        );
+        for c in &ctxs {
+            let used = c.host.clock.used_ms(now);
+            match c.sched.in_flight() {
+                0 => assert_eq!(used, 0, "{}: not probed", c.host.address),
+                _ => assert!(used > 0, "{}: probed", c.host.address),
+            }
+        }
+        let probed = ctxs.iter().filter(|c| c.sched.in_flight() > 0).count();
+        assert_eq!(probed, 1);
     }
 
     /// Retiring a host out of time cancels its probes in flight and frees the
@@ -1525,7 +1574,11 @@ mod tests {
         assert_eq!(ctxs[0].finals.len(), 5);
         assert!(ctxs[0].finals.iter().all(|f| f.1 == PortState::Filtered));
         assert_eq!(ctxs[1].finals.len(), 40);
-        assert!(took < Duration::from_millis(1600), "took {took:?}");
+        // (Miri's clock goes by the code run, so it times nothing.)
+        assert!(
+            took < Duration::from_millis(1600) || cfg!(miri),
+            "took {took:?}"
+        );
     }
 
     /// 127.0.0.2 refuses every connect at once; any other host is silent.
@@ -1593,7 +1646,7 @@ mod tests {
             }
         }
         let host = [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
-        let results = connect_scan_with(&host, &cfg(vec![40000]), itself_then_refused).await;
+        let results = scan_with(&host, &cfg(vec![40000]), itself_then_refused).await;
         let ports = &results.hosts[0].ports;
         assert_eq!(ports.len(), 1);
         assert_eq!(
@@ -1830,7 +1883,7 @@ mod tests {
     async fn a_pass_sends_fifty_between_waits() {
         let (mut ctxs, mut group) = wide_open();
         let mut rate = RateLimiter::new(None, None);
-        let start = Instant::now();
+        let start = stopped_clock();
         assert_eq!(one_launch(&mut ctxs, &mut group, &mut rate, start), 50);
         group.wait_begins(now_us(start));
         group.wait_ends(now_us(start));
@@ -1939,10 +1992,10 @@ mod tests {
         let scan = tokio::spawn(async {
             let (mut ctxs, mut group) = wide_open();
             let mut rate = RateLimiter::new(None, None);
-            run_group(&mut ctxs, &mut group, &mut rate, refused).await;
+            run_group_from(&mut ctxs, &mut group, &mut rate, stopped_clock(), refused).await;
             ctxs
         });
-        let ctxs = tokio::time::timeout(Duration::from_secs(10), scan)
+        let ctxs = tokio::time::timeout(NO_STALL, scan)
             .await
             .expect("the scan finished")
             .expect("the scan did not panic");
@@ -1961,9 +2014,9 @@ mod tests {
     /// A wait the 50-send cap brings looks for replies already in and goes
     /// on, as 7.94's clears the count and waits only until a probe may go
     /// (`waitForResponses`, `scan_engine.cc:2546-2552`): with nothing
-    /// answering, the scan's first 300 ms, before any probe times out, fill
-    /// the windows, held open to 100, rather than stopping at 50 until a
-    /// timeout. One with every socket in use waits.
+    /// answering, and the clock stopped so that no probe times out, it fills
+    /// the windows, held open to 100, at once, rather than stopping at 50.
+    /// One with every socket in use waits.
     #[tokio::test]
     async fn a_wait_after_fifty_sends_goes_on() {
         static CONNECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1972,13 +2025,33 @@ mod tests {
             silent(addr, timeout).await
         }
         let scan = tokio::spawn(async {
-            let (mut ctxs, mut group) = wide_open();
+            // Timeouts of an hour: a wait for one would be a stall.
+            let (mut ctxs, mut group) = wide_open_with(TimingParams {
+                min_rtt_timeout_ms: 3_600_000,
+                max_rtt_timeout_ms: 3_600_000,
+                initial_rtt_timeout_ms: 3_600_000,
+                ..TimingParams::default()
+            });
             let mut rate = RateLimiter::new(None, None);
-            run_group(&mut ctxs, &mut group, &mut rate, counted).await;
+            run_group_from(&mut ctxs, &mut group, &mut rate, stopped_clock(), counted).await;
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = || CONNECTS.load(std::sync::atomic::Ordering::SeqCst);
+        let began = Instant::now();
+        let filled = tokio::time::timeout(NO_STALL, async {
+            while sent() < 100 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert!(filled.await.is_ok(), "stopped at {}", sent());
+        let took = began.elapsed();
+        // And soon. (Miri's clock goes by the code run, so it times nothing.)
+        assert!(
+            took < Duration::from_millis(350) || cfg!(miri),
+            "took {took:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
         scan.abort();
-        assert_eq!(CONNECTS.load(std::sync::atomic::Ordering::SeqCst), 100);
+        assert_eq!(sent(), 100);
 
         let (ctxs, mut group) = wide_open();
         let rate = RateLimiter::new(None, None);
@@ -2043,7 +2116,15 @@ mod tests {
             let (mut ctxs, group) = wide_open();
             let mut group = group.with_socket_cap(3);
             let mut rate = RateLimiter::new(min_rate, None);
-            let start = Instant::now();
+            // A second in, `--min-rate` is far behind and forces every send.
+            let start = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("a second ago");
+            // An answer a minute coming lets the pass go on for as long,
+            // however slow the machine.
+            group.on_send();
+            group.on_reply(0, 60_000_000, 0, 60_000_000);
+            group.wait_ends(now_us(start));
             assert_eq!(
                 one_launch(&mut ctxs, &mut group, &mut rate, start),
                 3,
@@ -2057,9 +2138,14 @@ mod tests {
     /// (`scan_engine_connect.cc:91-127`).
     #[test]
     fn the_socket_cap_follows_7_94() {
-        assert_eq!(max_sockets_allowed(4), 4);
-        assert!(max_sockets_allowed(0) <= FD_SETSIZE_ROOM);
-        assert!(max_sockets_allowed(100_000) <= FD_SETSIZE_ROOM);
+        assert_eq!(socket_cap(4, usize::MAX), 4);
+        if !cfg!(miri) {
+            assert_eq!(max_sockets_allowed(4), 4);
+        }
+        assert_eq!(socket_cap(0, usize::MAX), FD_SETSIZE_ROOM);
+        assert_eq!(socket_cap(100_000, usize::MAX), FD_SETSIZE_ROOM);
+        assert_eq!(socket_cap(0, 7), 7);
+        assert_eq!(socket_cap(8, 7), 7);
         #[cfg(windows)]
         assert_eq!(FD_SETSIZE_ROOM, 63);
         #[cfg(unix)]
@@ -2099,6 +2185,11 @@ mod tests {
         if now.current.is_some() {
             assert_eq!(now.current, now.maximum);
         }
+        // The scan's cap is no more than it leaves (which bounds the cap only
+        // where the hard limit is below `select`'s room).
+        let room = open_file_room(now.current);
+        assert_eq!(max_sockets_allowed(0), FD_SETSIZE_ROOM.min(room));
+        assert_eq!(max_sockets_allowed(4), 4);
     }
 
     /// The round goes by address, as 7.94's host set does (`HssPredicate`,
@@ -2154,7 +2245,7 @@ mod tests {
             &mut ctxs,
             &mut group,
             &mut rate,
-            Instant::now(),
+            stopped_clock(),
             &mut set,
             &mut in_flight,
             &mut round,
@@ -2231,8 +2322,7 @@ mod tests {
     #[tokio::test]
     async fn an_icmp_rejected_connect_is_an_answer_not_a_timeout() {
         let c = cfg(vec![80, 81]);
-        let results =
-            connect_scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, rejected).await;
+        let results = scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, rejected).await;
         let h = &results.hosts[0];
         assert_eq!(h.ports.len(), 2, "{h:?}");
         for p in &h.ports {
@@ -2269,8 +2359,7 @@ mod tests {
     #[tokio::test]
     async fn a_silent_port_is_tried_twice() {
         let c = cfg(vec![80, 81, 82]);
-        let results =
-            connect_scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, unanswered).await;
+        let results = scan_with(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))], &c, unanswered).await;
         let h = &results.hosts[0];
         assert_eq!(h.ports.len(), 3, "{h:?}");
         for p in &h.ports {
@@ -2310,7 +2399,7 @@ mod tests {
     #[tokio::test]
     async fn a_quiet_host_is_pinged() {
         let c = cfg((1..=40).collect());
-        let results = connect_scan_with(
+        let results = scan_with(
             &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
             &c,
             port_one_answers,
@@ -2357,7 +2446,7 @@ mod tests {
     async fn a_silent_host_learns_from_the_group() {
         let c = cfg((1..=40).collect());
         let began = Instant::now();
-        let results = connect_scan_with(
+        let results = scan_with(
             &[
                 IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
                 IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)),
@@ -2370,7 +2459,7 @@ mod tests {
         assert_eq!(results.hosts[1].ports.len(), 40);
         let took = began.elapsed();
         assert!(
-            took < Duration::from_secs(4),
+            took < Duration::from_secs(4) || cfg!(miri),
             "the group's timeout: {took:?}"
         );
         assert!(
@@ -2414,7 +2503,7 @@ mod tests {
     async fn under_open_a_refused_retry_leaves_the_try_limit() {
         let mut c = cfg(vec![80, 81]);
         c.params.defeat_rst_ratelimit = true;
-        let results = connect_scan_with(
+        let results = scan_with(
             &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
             &c,
             closed_on_retry,
@@ -2499,7 +2588,7 @@ mod tests {
         c.params.max_rtt_timeout_ms = 10_000;
         c.params.host_timeout_ms = 200;
         let started = Instant::now();
-        let results = connect_scan_with(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c, silent).await;
+        let results = scan_with(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c, silent).await;
         let took = started.elapsed();
         let h = &results.hosts[0];
         assert!(h.timed_out, "{h:?}");

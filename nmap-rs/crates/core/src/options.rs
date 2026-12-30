@@ -680,8 +680,8 @@ fn long_opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
 ///
 /// Reproduced because an operator who hits one of the messages that uses it
 /// will be searching for C's exact wording, numbers included — the "since April
-/// 2010" time guards and the two `gettoppts` refusals both print a `double`
-/// this way.
+/// 2010" time guards, the two `gettoppts` refusals and the crossed rates all
+/// print a number this way.
 pub fn g6(v: f64) -> String {
     crate::nse::stdlib::strformat::c_g(v, 6)
 }

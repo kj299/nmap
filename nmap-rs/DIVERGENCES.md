@@ -1021,14 +1021,19 @@ narrower *rendering* of the same result.
       `NmapOps.cc:522-524`) — **A bad `--min-rate` or `--max-rate` was
       dropped, not refused**, so `--max-rate abc`, or one with no value after
       it, scanned with no limit at all, and a `--min-rate` above `--max-rate`
-      kept to the lower. Each now stops the run with 7.94's message. A rate is
+      kept to the lower. Each now stops the run with 7.94's message (after
+      `-h` and `--version`, which the port answers first). A rate is
       read as `sscanf` reads a `float`: the number at the head of a longer
       word (`100/s` is 100, `1O0` is 1), hexadecimal, and `inf`, which was
       dropped and is now a probe a microsecond. The two are compared as
       floats, and printed as `%g` prints them: `g6` wrote 1.23457e6 for
       1.23457e+06. *Measured* the same as 7.94 for each value in the tests
-      but one: 7.94 takes `nan`, whose interval is then undefined
-      (`scan_engine.cc:297-300`), and the port refuses it, on purpose.
+      but `nan` and `nan(1`: 7.94 takes them, though the interval is then
+      undefined (`scan_engine.cc:297-300`), and the port refuses them, on
+      purpose. That conversion also overflows for a rate as small as 1e-13,
+      where 7.94 scans at once and the port keeps the limit. A value within
+      a `double`'s error of halfway between two floats may round to the
+      other one, as the port rounds twice.
       Tests: `a_rate_is_read_as_sscanf_reads_it`, `a_bad_rate_is_refused`,
       `a_min_rate_above_max_rate_is_refused`, `a_bad_rate_refuses_to_scan`.
 - [ ] `missing-option-value-not-refused` (`core::options`; ports `nmap.cc:653`,
@@ -1036,7 +1041,7 @@ narrower *rendering* of the same result.
       taken with an empty one, and the scan runs.** 7.94 says "option
       '--max-retries' requires an argument" and quits. *Measured* on the
       port: `--max-retries` (then 0), `--min-hostgroup`, `--datadir`, `-oN`,
-      `-oG`, `-oA` (then files named `.nmap`, `.gnmap` and `.xml`),
+      `-oX`, `-oG`, `-oA` (then files named `.nmap`, `.gnmap` and `.xml`),
       `--script`, `--script-args` and `--script-args-file`. The others that
       take a value refuse the empty one, or are not known. Found while
       closing `rate-options-not-refused`. Open.

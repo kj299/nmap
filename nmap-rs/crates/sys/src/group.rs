@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use nmap_core::build::{BuildError, Ipv4Spec, Ipv6Spec, PacketOverrides, ProbeSpec};
 use nmap_core::classify::{default_port_state, ScanType};
-use nmap_core::engine::{GroupScheduler, HostRound, HostScheduler, Probe};
+use nmap_core::engine::{
+    GroupScheduler, HostRound, HostScheduler, Probe, RateLimiter, RateVerdict,
+};
 use nmap_core::flagscan::{build_flag_probe, flags_for, match_flag_response, FlagMatchCtx};
 use nmap_core::hosttimeout::Timeval;
 use nmap_core::ipfamily::IpFamily;
@@ -311,7 +313,7 @@ pub async fn group_scan<A, K, S, P>(
     src: A,
     targets: &[A],
     ports: &[u16],
-    mut sender: S,
+    sender: S,
     source: P,
     kind: &K,
     template: TimingTemplate,
@@ -363,11 +365,19 @@ where
         .collect();
 
     let mut group = GroupScheduler::with_params(template, params, min_par, max_par);
+    let mut rate = RateLimiter::new(params.min_rate, params.max_rate);
     let mut capture = AsyncCapture::spawn(source, CAPTURE_CAPACITY);
     let start = Instant::now();
     // (host_idx, port, tryno) -> (send_us, deadline_us, what was sent).
     let mut outstanding: HashMap<(usize, u16, u32), (i64, Sent)> = HashMap::new();
-    let mut ipid: u16 = base_port;
+    let mut wire = Wire {
+        kind,
+        sender,
+        src,
+        base_port,
+        ipid: base_port,
+        overrides,
+    };
     // The next timing ping's sequence number, its try number's offset.
     let mut ping_seq: u32 = 0;
     // The hosts in 7.94's order, and where their round resumes
@@ -431,76 +441,18 @@ where
             }
         }
 
-        // The timing pings due go first, as in 7.94's main loop (`doAnyPings`,
-        // `scan_engine.cc:2333-2365`, `:2789`): each unfinished host's, then
-        // the group's global ping to its ping host, each past the group
-        // window first, and only while a host is unfinished, as 7.94 pings
-        // only in its loop over them (`ultra_scan`, `:2783-2789`). (The raw
-        // scans keep no rate: `raw-scan-ignores-rate`.)
-        let mut pings: Vec<(usize, u16, u32, Sent)> = Vec::new();
-        let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
-        if incomplete > 0 {
-            let now_ping = now_us(start);
-            let clock_now = crate::hostclock::now();
-            for (idx, ctx) in ctxs.iter_mut().enumerate() {
-                if !raw_gate(&group, incomplete, now_us(start)) {
-                    break;
-                }
-                if ctx.finished() || ctx.clock.timed_out(clock_now) {
-                    continue;
-                }
-                let Some(port) = ctx.sched.ping_port() else {
-                    continue;
-                };
-                let Some(code) = free_ping_code(&outstanding, max_tryno, &mut ping_seq, idx, port)
-                else {
-                    continue;
-                };
-                if ctx.sched.take_ping(now_ping, &group, false).is_some() {
-                    group.on_send();
-                    pings.push((idx, port, code, Sent::Ping));
-                    // Held in the table at once, so the next code is free.
-                    outstanding.insert((idx, port, code), (now_ping, Sent::Ping));
-                }
-            }
-            if raw_gate(&group, incomplete, now_us(start)) {
-                if let Some((idx, port)) = group
-                    .pinghost()
-                    .and_then(|i| ctxs[i].sched.ping_port().map(|p| (i, p)))
-                {
-                    if let Some(code) =
-                        free_ping_code(&outstanding, max_tryno, &mut ping_seq, idx, port)
-                    {
-                        if group.take_global_ping(now_ping).is_some() {
-                            pings.push((idx, port, code, Sent::GlobalPing));
-                        }
-                    }
-                }
-            }
-        }
-        for (idx, port, code, what) in pings {
-            ipid = ipid.wrapping_add(1);
-            let spec = A::probe_spec(src, ctxs[idx].target, ipid, overrides);
-            let now = now_us(start);
-            match kind.build_probes(&spec, base_port, port, code) {
-                Ok(pkts) if !pkts.is_empty() => {
-                    for pkt in &pkts {
-                        let _ = sender.send(pkt);
-                    }
-                    outstanding.insert((idx, port, code), (now, what));
-                }
-                // A ping that cannot be built goes unanswered.
-                Ok(_) | Err(_) => {
-                    outstanding.remove(&(idx, port, code));
-                    if what == Sent::Ping {
-                        ctxs[idx].sched.on_ping_timeout(now, now);
-                        group.on_ping_timeout(now, now);
-                    } else {
-                        group.on_global_ping_timeout(now, now);
-                    }
-                }
-            }
-        }
+        // The timing pings due go first, as in 7.94's main loop
+        // (`scan_engine.cc:2789`).
+        send_pings(
+            &mut wire,
+            &mut ctxs,
+            &mut group,
+            &mut rate,
+            &mut outstanding,
+            &mut ping_seq,
+            max_tryno,
+            start,
+        );
 
         // Launch every probe the group window + each host's own window
         // permit, offered to the hosts in 7.94's order (`SendOrder`):
@@ -517,10 +469,10 @@ where
         while let Some((idx, send_kind)) = order.next_offer() {
             clock.turn(send_kind);
             let (now_launch, clock_now) = (clock.us, clock.host);
-            if !raw_gate(&group, incomplete, now_launch) {
+            let Some(forced) = raw_gate(&group, &rate, incomplete, now_launch) else {
                 order.close_phase();
                 continue;
-            }
+            };
             let ctx = &mut ctxs[idx];
             // A host out of time sends nothing more (`sendOK`,
             // `scan_engine.cc:546`); the next pass retires it. `take` applies
@@ -529,37 +481,26 @@ where
             let taken = if ctx.finished() || ctx.clock.timed_out(clock_now) {
                 None
             } else {
-                ctx.sched.take(send_kind, now_launch, false, &group)
+                ctx.sched.take(send_kind, now_launch, forced, &group)
             };
             let Some(probe) = taken else {
                 order.sent(false);
                 continue;
             };
-            ipid = ipid.wrapping_add(1);
-            // The one site where --ttl / --badsum / -S take effect. A default
-            // `overrides` leaves these bytes exactly as before the options
-            // existed, which is what makes the wiring safe to review.
-            let spec = A::probe_spec(src, ctx.target, ipid, overrides);
-            match kind.build_probes(&spec, base_port, probe.port, probe.tryno) {
-                // One logical probe, one outstanding entry, however many datagrams
-                // it takes — a reply is matched by (port, tryno), and for UDP we
-                // cannot tell which payload provoked it anyway.
-                Ok(pkts) if !pkts.is_empty() => {
-                    // The host's clock starts with its first probe
-                    // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
-                    ctx.clock.start(clock_now);
-                    for pkt in &pkts {
-                        let _ = sender.send(pkt);
-                    }
-                    group.on_send();
-                    let now = now_us(start);
-                    outstanding.insert((idx, probe.port, probe.tryno), (now, Sent::Probe));
-                }
+            // One logical probe, one outstanding entry, however many datagrams
+            // it takes — a reply is matched by (port, tryno), and for UDP we
+            // cannot tell which payload provoked it anyway.
+            if wire.send(ctx.target, probe.port, probe.tryno, &mut rate, start) {
+                // The host's clock starts with its first probe
+                // (`ultrascan_host_timeout_init`, `scan_engine.cc:2247`).
+                ctx.clock.start(clock_now);
+                group.on_send();
+                let now = now_us(start);
+                outstanding.insert((idx, probe.port, probe.tryno), (now, Sent::Probe));
+            } else {
                 // A build error, or a kind that produced nothing to send: this
                 // attempt cannot be made, so retire it as a timeout would.
-                Ok(_) | Err(_) => {
-                    ctx.sched.on_timeout(probe);
-                }
+                ctx.sched.on_timeout(probe);
             }
             clock.read();
             order.sent(true);
@@ -592,6 +533,7 @@ where
             &by_ip,
             &mut ctxs,
             &mut group,
+            &rate,
             &mut outstanding,
             start,
         )
@@ -625,6 +567,7 @@ async fn wait_for_replies<A: ScanFamily, K: RawScanKind>(
     by_ip: &HashMap<A::Octets, usize>,
     ctxs: &mut [HostCtx<A>],
     group: &mut GroupScheduler,
+    rate: &RateLimiter,
     outstanding: &mut HashMap<(usize, u16, u32), (i64, Sent)>,
     start: Instant,
 ) -> std::io::Result<()> {
@@ -661,10 +604,12 @@ async fn wait_for_replies<A: ScanFamily, K: RawScanKind>(
         // one may already, or a host waits to be retired, so the read
         // only looks for replies already in.
         let now = now_us(start);
-        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {
+        let look =
+            may_send_at_once(ctxs, group, rate, now) || awaits_retiring(ctxs, group, rate, now);
+        let until = if look {
             now
         } else {
-            next_wake(ctxs, group, outstanding, now)
+            next_wake(ctxs, group, rate, outstanding, now)
                 .unwrap_or_else(|| now.saturating_add(IDLE_WAIT_US))
         };
         // One read (`get_pcap_result`, `scan_engine_raw.cc:1630-2133`):
@@ -732,10 +677,13 @@ const LATE_FRAME_GRACE_US: i64 = 200_000;
 /// now, not when it was sent, as 7.94 judges each pass (`processData`,
 /// `scan_engine.cc:2620-2650`): one sent before the group learned its RTT
 /// times out by what it learned. And no wait runs past a host's deadline,
-/// so its work stops at its timeout (decision D4).
+/// so its work stops at its timeout (decision D4). Nor past the moment
+/// `--max-rate` lets a probe go or `--min-rate` forces one (`sendOK`,
+/// `:348-356`, `:1065-1070`).
 fn next_wake<A>(
     ctxs: &[HostCtx<A>],
     group: &GroupScheduler,
+    rate: &RateLimiter,
     outstanding: &HashMap<(usize, u16, u32), (i64, Sent)>,
     now: i64,
 ) -> Option<i64> {
@@ -755,6 +703,11 @@ fn next_wake<A>(
                 .filter_map(move |c| c.clock.micros_until_timeout(clock_now))
                 .map(move |w| now.saturating_add(w)),
         )
+        .chain(rate.must_send_at().filter(|&t| t > now))
+        .chain(match rate.verdict(now) {
+            RateVerdict::TooEarly(t) => Some(t),
+            _ => None,
+        })
         .min()
 }
 
@@ -764,10 +717,15 @@ fn next_wake<A>(
 /// the least of the hosts' times is the wait's (`:1049-1060`), so the next
 /// pass retires it at once and its clock stops (`:1202`). With the gate
 /// shut the wait is the probes' timeouts (`:1036-1047`).
-fn awaits_retiring<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, now_us: i64) -> bool {
+fn awaits_retiring<A>(
+    ctxs: &[HostCtx<A>],
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    now_us: i64,
+) -> bool {
     // Such a host is still among 7.94's incomplete ones (`:391`).
     let unretired = ctxs.iter().filter(|c| !c.noted).count();
-    if !raw_gate(group, unretired, now_us) {
+    if raw_gate(group, rate, unretired, now_us).is_none() {
         return false;
     }
     let clock_now = crate::hostclock::now();
@@ -856,14 +814,139 @@ const MIN_CAPTURE_WAIT: Duration = Duration::from_millis(2);
 const CAPTURE_TIMES_UNTRUSTED: bool = cfg!(windows);
 
 /// The group's gate before a raw send at `now_us`, with `incomplete` hosts
-/// not yet done (`GroupScanStats::sendOK`, `scan_engine.cc:322-404`): no
-/// send a while after the last wait where capture times are untrusted,
-/// none past 50 since it, and the group window must have room. (The raw
-/// scans keep no rate: `raw-scan-ignores-rate`.)
-fn raw_gate(group: &GroupScheduler, incomplete: usize, now_us: i64) -> bool {
-    !(CAPTURE_TIMES_UNTRUSTED && group.waited_too_long_ago(now_us))
-        && !group.sent_enough_for_one_wait()
-        && group.may_admit(incomplete)
+/// not yet done (`GroupScanStats::sendOK`, `scan_engine.cc:322-404`):
+/// `None` a while after the last wait where capture times are untrusted,
+/// when `--max-rate` says too early, or, `--min-rate` not behind, with 50
+/// sent since the last wait or the group window full; else whether
+/// `--min-rate` forces the send past the host's own gates (`:552-560`).
+fn raw_gate(
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    incomplete: usize,
+    now_us: i64,
+) -> Option<bool> {
+    if CAPTURE_TIMES_UNTRUSTED && group.waited_too_long_ago(now_us) {
+        return None;
+    }
+    match rate.verdict(now_us) {
+        RateVerdict::TooEarly(_) => None,
+        RateVerdict::MustSend => Some(true),
+        RateVerdict::Ok => {
+            (!group.sent_enough_for_one_wait() && group.may_admit(incomplete)).then_some(false)
+        }
+    }
+}
+
+/// What puts a raw scan's packets on the wire.
+struct Wire<'a, A, K, S> {
+    kind: &'a K,
+    sender: S,
+    src: A,
+    base_port: u16,
+    /// The last probe's IP ID; the next takes the one after.
+    ipid: u16,
+    overrides: PacketOverrides,
+}
+
+impl<A: ScanFamily, K: RawScanKind, S: RawSender> Wire<'_, A, K, S> {
+    /// Send the probe, or timing ping, of `port` on `target` with try number
+    /// `tryno`: whether it could be built and had anything to send. `rate`
+    /// is told of each packet, as 7.94 calls `probeSent` for each of a UDP
+    /// probe's payloads (`sendIPScanProbe`, `scan_engine_raw.cc:1255-1294`).
+    fn send(
+        &mut self,
+        target: A,
+        port: u16,
+        tryno: u32,
+        rate: &mut RateLimiter,
+        start: Instant,
+    ) -> bool {
+        self.ipid = self.ipid.wrapping_add(1);
+        // The one site where --ttl / --badsum / -S take effect. A default
+        // `overrides` leaves these bytes exactly as before the options
+        // existed, which is what makes the wiring safe to review.
+        let spec = A::probe_spec(self.src, target, self.ipid, self.overrides);
+        let built = self
+            .kind
+            .build_probes(&spec, self.base_port, port, tryno)
+            .unwrap_or_default();
+        for pkt in &built {
+            rate.record_send(now_us(start));
+            let _ = self.sender.send(pkt);
+        }
+        !built.is_empty()
+    }
+}
+
+/// Send the timing pings due (`doAnyPings`, `scan_engine.cc:2333-2365`):
+/// each unfinished host's, then the group's global ping to its ping host,
+/// each past the group's gate first, and only while a host is unfinished, as
+/// 7.94 pings only in its loop over them (`ultra_scan`, `:2783-2789`). Each
+/// is sent before the next is offered, so the gate counts it.
+#[allow(clippy::too_many_arguments)]
+fn send_pings<A: ScanFamily, K: RawScanKind, S: RawSender>(
+    wire: &mut Wire<'_, A, K, S>,
+    ctxs: &mut [HostCtx<A>],
+    group: &mut GroupScheduler,
+    rate: &mut RateLimiter,
+    outstanding: &mut HashMap<(usize, u16, u32), (i64, Sent)>,
+    ping_seq: &mut u32,
+    max_tryno: u32,
+    start: Instant,
+) {
+    let incomplete = ctxs.iter().filter(|c| !c.finished()).count();
+    if incomplete == 0 {
+        return;
+    }
+    let now_ping = now_us(start);
+    let clock_now = crate::hostclock::now();
+    for (idx, ctx) in ctxs.iter_mut().enumerate() {
+        let Some(forced) = raw_gate(group, rate, incomplete, now_us(start)) else {
+            return;
+        };
+        if ctx.finished() || ctx.clock.timed_out(clock_now) {
+            continue;
+        }
+        let Some(port) = ctx.sched.ping_port() else {
+            continue;
+        };
+        let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port) else {
+            continue;
+        };
+        if ctx.sched.take_ping(now_ping, group, forced).is_none() {
+            continue;
+        }
+        group.on_send();
+        let now = now_us(start);
+        if wire.send(ctx.target, port, code, rate, start) {
+            outstanding.insert((idx, port, code), (now, Sent::Ping));
+        } else {
+            // A ping that cannot be built goes unanswered.
+            ctx.sched.on_ping_timeout(now, now);
+            group.on_ping_timeout(now, now);
+        }
+    }
+    if raw_gate(group, rate, incomplete, now_us(start)).is_none() {
+        return;
+    }
+    let Some(idx) = group.pinghost() else {
+        return;
+    };
+    let Some(port) = ctxs[idx].sched.ping_port() else {
+        return;
+    };
+    let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port) else {
+        return;
+    };
+    if group.take_global_ping(now_ping).is_none() {
+        return;
+    }
+    let now = now_us(start);
+    if wire.send(ctxs[idx].target, port, code, rate, start) {
+        outstanding.insert((idx, port, code), (now, Sent::GlobalPing));
+    } else {
+        group.on_global_ping_timeout(now, now);
+    }
 }
 
 /// Expire the probes in `outstanding` out of time at `now_us` (`processData`,
@@ -913,18 +996,24 @@ fn expire_due<A>(
 /// until `UltraScanInfo::sendOK` lets a probe go (`:2552`, `:1026-1079`).
 /// So a pass the 50-send cap stopped looks for replies already in and goes
 /// on, where one a window stopped waits for a reply or a timeout.
-fn may_send_at_once<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, now_us: i64) -> bool {
+/// One after which `--min-rate` is behind goes on too (`:1065-1068`).
+fn may_send_at_once<A>(
+    ctxs: &[HostCtx<A>],
+    group: &GroupScheduler,
+    rate: &RateLimiter,
+    now_us: i64,
+) -> bool {
     // A host done but not yet retired is still among 7.94's incomplete
     // ones (`scan_engine.cc:391`).
     let incomplete = ctxs.iter().filter(|c| !c.noted).count();
-    if !raw_gate(group, incomplete, now_us) {
+    let Some(forced) = raw_gate(group, rate, incomplete, now_us) else {
         return false;
-    }
+    };
     let clock_now = crate::hostclock::now();
     ctxs.iter().any(|c| {
         !c.finished()
             && !c.clock.timed_out(clock_now)
-            && c.sched.ready_to_send(now_us, false, group)
+            && c.sched.ready_to_send(now_us, forced, group)
     })
 }
 
@@ -2825,6 +2914,7 @@ mod tests {
             &by_ip,
             &mut ctxs,
             &mut group,
+            &RateLimiter::new(None, None),
             &mut outstanding,
             start,
         )
@@ -3033,12 +3123,22 @@ mod tests {
             .collect();
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         group.wait_begins(0);
-        assert!(may_send_at_once(&ctxs, &group, 0));
+        assert!(may_send_at_once(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
         while group.may_admit(2) {
             group.on_send();
         }
         group.wait_begins(0);
-        assert!(!may_send_at_once(&ctxs, &group, 0));
+        assert!(!may_send_at_once(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
     }
 
     /// A host done or out of time but not yet retired makes the wait only a look, so the
@@ -3062,21 +3162,45 @@ mod tests {
         assert!(ctxs[0].sched.is_done());
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         group.wait_begins(0);
-        assert!(awaits_retiring(&ctxs, &group, 0));
+        assert!(awaits_retiring(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
+        // Not before `--max-rate` lets a probe go: the gate is shut.
+        let mut max = RateLimiter::new(None, Some(100.0));
+        max.record_send(0);
+        assert!(!awaits_retiring(&ctxs, &group, &max, 0));
         ctxs[0].noted = true;
-        assert!(!awaits_retiring(&ctxs, &group, 0));
+        assert!(!awaits_retiring(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
         // So does one out of time, its ports unresolved.
         // (Started before the process's clock began, so it is long past.)
         ctxs[1].clock = nmap_core::hosttimeout::HostClock::new(1);
         ctxs[1].clock.start(tv(-10));
-        assert!(awaits_retiring(&ctxs, &group, 0));
+        assert!(awaits_retiring(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
         ctxs[1].clock = nmap_core::hosttimeout::HostClock::new(0);
         ctxs[0].noted = false;
         while group.may_admit(2) {
             group.on_send();
         }
         group.wait_begins(0);
-        assert!(!awaits_retiring(&ctxs, &group, 0));
+        assert!(!awaits_retiring(
+            &ctxs,
+            &group,
+            &RateLimiter::new(None, None),
+            0
+        ));
     }
 
     /// The raw gate: shut once the group has sent 50 since its last wait,
@@ -3085,18 +3209,448 @@ mod tests {
     /// untrusted (`:333-343`, `tcpip.cc:1461-1467`).
     #[test]
     fn the_raw_gate_shuts_at_fifty() {
+        let unrated = RateLimiter::new(None, None);
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 100, 0);
         for _ in 0..49 {
             group.on_send();
         }
-        assert!(raw_gate(&group, 2, 0));
+        assert_eq!(raw_gate(&group, &unrated, 2, 0), Some(false));
         group.on_send();
-        assert!(!raw_gate(&group, 2, 0));
+        assert_eq!(raw_gate(&group, &unrated, 2, 0), None);
         group.wait_begins(0);
-        assert!(raw_gate(&group, 2, 0));
+        assert_eq!(raw_gate(&group, &unrated, 2, 0), Some(false));
         group.on_send();
         // A second on: Windows stops; elsewhere capture times are trusted.
-        assert_eq!(raw_gate(&group, 2, 1_000_000), !cfg!(windows));
+        assert_eq!(
+            raw_gate(&group, &unrated, 2, 1_000_000).is_some(),
+            !cfg!(windows)
+        );
+    }
+
+    /// The rates at the raw gate (`GroupScanStats::sendOK`,
+    /// `scan_engine.cc:348-372`): `--max-rate` shuts it until its time,
+    /// even with `--min-rate` behind; `--min-rate` behind opens it past 50
+    /// sends and a full window, forced, and on time leaves it to them.
+    #[test]
+    fn the_rates_rule_the_raw_gate() {
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        for _ in 0..50 {
+            group.on_send();
+        }
+        assert!(!group.may_admit(2) && group.sent_enough_for_one_wait());
+        let mut min = RateLimiter::new(Some(100.0), None);
+        assert_eq!(raw_gate(&group, &min, 2, 0), Some(true));
+        min.record_send(0);
+        assert_eq!(raw_gate(&group, &min, 2, 9_999), None);
+        assert_eq!(raw_gate(&group, &min, 2, 10_000), Some(true));
+
+        let group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        assert_eq!(raw_gate(&group, &min, 2, 9_999), Some(false));
+        let mut both = RateLimiter::new(Some(100.0), Some(100.0));
+        both.record_send(0);
+        both.record_send(0);
+        assert_eq!(raw_gate(&group, &both, 2, 19_999), None);
+        assert_eq!(raw_gate(&group, &both, 2, 20_000), Some(true));
+    }
+
+    /// The rates in a raw wait: it wakes when `--max-rate` lets a probe go
+    /// or `--min-rate` forces one (`scan_engine.cc:348-356`, `:1065-1070`),
+    /// and is only a look with `--min-rate` behind and a host with work,
+    /// whatever its window.
+    #[test]
+    fn the_rates_cut_a_raw_wait_short() {
+        let mut ctxs = vec![HostCtx {
+            sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
+            target: Ipv4Addr::new(127, 0, 0, 2),
+            finals: Vec::new(),
+            clock: nmap_core::hosttimeout::HostClock::new(0),
+            timed_out: false,
+            noted: false,
+        }];
+        let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let nothing_out = HashMap::new();
+        let wake = |ctxs: &[HostCtx<Ipv4Addr>], g: &GroupScheduler, r: &RateLimiter, now| {
+            next_wake(ctxs, g, r, &nothing_out, now)
+        };
+        let unrated = RateLimiter::new(None, None);
+        assert_eq!(wake(&ctxs, &group, &unrated, 0), None);
+        let mut max = RateLimiter::new(None, Some(100.0));
+        max.record_send(0);
+        assert_eq!(wake(&ctxs, &group, &max, 0), Some(10_000));
+        assert_eq!(wake(&ctxs, &group, &max, 10_000), None);
+        assert!(!may_send_at_once(&ctxs, &group, &max, 9_999));
+        assert!(may_send_at_once(&ctxs, &group, &max, 10_000));
+        let mut min = RateLimiter::new(Some(100.0), None);
+        min.record_send(0);
+        assert_eq!(wake(&ctxs, &group, &min, 0), Some(10_000));
+        assert_eq!(wake(&ctxs, &group, &min, 10_000), None);
+
+        // A scan delay holds the host, though not from a forced send.
+        let params = TimingParams {
+            scan_delay_ms: 60_000,
+            ..TimingParams::default()
+        };
+        ctxs[0].sched = HostScheduler::with_params(&[80, 81], TimingTemplate::Normal, params, 0, 0);
+        group.wait_begins(0);
+        assert!(!may_send_at_once(&ctxs, &group, &min, 9_999));
+        assert!(may_send_at_once(&ctxs, &group, &min, 10_000));
+    }
+
+    /// A scan begun five seconds ago, its schedule with it.
+    fn five_seconds_in() -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .expect("five seconds ago")
+    }
+
+    fn wire_of<K>(kind: &K, sender: MockSender) -> Wire<'_, Ipv4Addr, K, MockSender> {
+        Wire {
+            kind,
+            sender,
+            src: Ipv4Addr::from(US),
+            base_port: 40000,
+            ipid: 0,
+            overrides: Default::default(),
+        }
+    }
+
+    /// Builds `usize` packets for any probe.
+    struct Packets(usize);
+    impl RawScanKind for Packets {
+        fn protocol(&self) -> Protocol {
+            Protocol::Udp
+        }
+        fn build_probes<S: ProbeSpec>(
+            &self,
+            _: &S,
+            _: u16,
+            _: u16,
+            _: u32,
+        ) -> Result<Vec<Vec<u8>>, BuildError> {
+            Ok(vec![vec![0]; self.0])
+        }
+        fn match_reply<A: IpFamily>(
+            &self,
+            _: &[u8],
+            _: bool,
+            _: &MatchParams<A>,
+        ) -> Option<GroupReply<A>> {
+            None
+        }
+        fn default_final(&self) -> (PortState, Reason) {
+            (PortState::OpenFiltered, Reason::NoResponse)
+        }
+        fn ping_score(&self, _: u16, _: PortState) -> u32 {
+            0
+        }
+    }
+
+    /// The limiter is told of every packet of a probe, as 7.94 calls
+    /// `probeSent` for each UDP payload (`scan_engine_raw.cc:1255-1294`), at
+    /// the time it went, and of nothing for a probe with none to send.
+    #[test]
+    fn the_rates_count_every_packet() {
+        let start = five_seconds_in();
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let mut rate = RateLimiter::new(Some(100.0), Some(100.0));
+        let sender = MockSender::default();
+        let sent = Arc::clone(&sender.sent);
+        assert!(!wire_of(&Packets(0), sender).send(target, 1, 0, &mut rate, start));
+        assert_eq!(rate.must_send_at(), Some(0));
+        let sender = MockSender {
+            sent: Arc::clone(&sent),
+        };
+        assert!(wire_of(&Packets(3), sender).send(target, 1, 0, &mut rate, start));
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        assert_eq!(rate.verdict(0), RateVerdict::TooEarly(30_000));
+        // Behind all along, so none is taken for early, as one counted at
+        // the scan's start would be.
+        assert_eq!(rate.must_send_at(), Some(30_000));
+    }
+
+    /// Two hosts of 20 ports, ten sent on each, with a ping probe, their
+    /// next probe `scan_delay_ms` off, and their group, its windows wide.
+    fn due_a_ping(scan_delay_ms: i64) -> (Vec<HostCtx<Ipv4Addr>>, GroupScheduler) {
+        let params = TimingParams {
+            scan_delay_ms,
+            min_parallelism: 100,
+            ..TimingParams::default()
+        };
+        let normal = TimingTemplate::Normal;
+        let mut group = GroupScheduler::with_params(normal, params, 100, 0);
+        let ports: Vec<u16> = (1..=20).collect();
+        let ctxs = [2u8, 3]
+            .into_iter()
+            .map(|last| {
+                let mut sched = HostScheduler::with_params(&ports, normal, params, 100, 0);
+                for _ in 0..10 {
+                    sched.next_probe_forced(0, &group).expect("a port left");
+                    group.on_send();
+                }
+                sched.offer_ping(1, 60);
+                HostCtx {
+                    sched,
+                    target: Ipv4Addr::new(127, 0, 0, last),
+                    finals: Vec::new(),
+                    clock: nmap_core::hosttimeout::HostClock::new(0),
+                    timed_out: false,
+                    noted: false,
+                }
+            })
+            .collect();
+        group.wait_begins(0);
+        (ctxs, group)
+    }
+
+    /// The pings [`send_pings`] sends five seconds into a scan.
+    fn pings_sent(
+        ctxs: &mut [HostCtx<Ipv4Addr>],
+        group: &mut GroupScheduler,
+        rate: &mut RateLimiter,
+    ) -> Vec<Sent> {
+        let kind = SynKind { seqmask: 1 };
+        let mut wire = wire_of(&kind, MockSender::default());
+        let mut out = HashMap::new();
+        send_pings(
+            &mut wire,
+            ctxs,
+            group,
+            rate,
+            &mut out,
+            &mut 0,
+            10,
+            five_seconds_in(),
+        );
+        assert_eq!(wire.sender.sent.lock().unwrap().len(), out.len());
+        out.values().map(|v| v.1).collect()
+    }
+
+    /// Each probe takes the IP ID after the last one's.
+    #[test]
+    fn each_probe_takes_the_next_ip_id() {
+        let kind = SynKind { seqmask: 1 };
+        let mut wire = wire_of(&kind, MockSender::default());
+        let mut rate = RateLimiter::new(None, None);
+        for port in [80, 81] {
+            let target = Ipv4Addr::new(127, 0, 0, 2);
+            assert!(wire.send(target, port, 0, &mut rate, Instant::now()));
+        }
+        let sent = wire.sender.sent.lock().unwrap();
+        let ids: Vec<_> = sent.iter().map(|p| (p[4], p[5])).collect();
+        assert_eq!(ids, [(0, 1), (0, 2)]);
+    }
+
+    /// A ping that cannot be built goes unanswered: nothing of it is left
+    /// outstanding or in flight, a host's or the group's.
+    #[test]
+    fn a_ping_not_built_is_given_up() {
+        let (mut ctxs, mut group) = due_a_ping(0);
+        ctxs[0].timed_out = true;
+        group.host_finished(0, 60);
+        let before = (group.in_flight(), ctxs[1].sched.in_flight());
+        let mut wire = wire_of(&Packets(0), MockSender::default());
+        let mut out = HashMap::new();
+        send_pings(
+            &mut wire,
+            &mut ctxs,
+            &mut group,
+            &mut RateLimiter::new(None, None),
+            &mut out,
+            &mut 0,
+            10,
+            five_seconds_in(),
+        );
+        assert!(out.is_empty());
+        assert_eq!((group.in_flight(), ctxs[1].sched.in_flight()), before);
+        // Both were offered: neither is due again at once.
+        assert_eq!(ctxs[1].sched.take_ping(5_000_001, &group, false), None);
+        assert_eq!(group.take_global_ping(5_000_001), None);
+    }
+
+    /// The rates hold for the hosts' timing pings (`doAnyPings` passes
+    /// `gstats->sendOK`, `scan_engine.cc:2340-2351`): with two due,
+    /// `--max-rate` lets one go and counts it; `--min-rate` behind sends
+    /// both past their scan delay.
+    #[test]
+    fn the_rates_hold_for_host_pings() {
+        let (mut ctxs, mut group) = due_a_ping(0);
+        let mut unrated = RateLimiter::new(None, None);
+        let sent = pings_sent(&mut ctxs, &mut group, &mut unrated);
+        assert_eq!(sent, [Sent::Ping, Sent::Ping]);
+
+        let (mut ctxs, mut group) = due_a_ping(0);
+        let mut max = RateLimiter::new(None, Some(0.01));
+        let sent = pings_sent(&mut ctxs, &mut group, &mut max);
+        assert_eq!(sent, [Sent::Ping]);
+
+        let (mut ctxs, mut group) = due_a_ping(60_000);
+        assert!(pings_sent(&mut ctxs, &mut group, &mut unrated).is_empty());
+        let mut min = RateLimiter::new(Some(100.0), None);
+        let sent = pings_sent(&mut ctxs, &mut group, &mut min);
+        assert_eq!(sent, [Sent::Ping, Sent::Ping]);
+    }
+
+    /// And for the group's global ping (`:2354-2365`), behind a finished
+    /// host: it goes after the other host's ping, but not once that has
+    /// used up `--max-rate`; and it is counted itself.
+    #[test]
+    fn the_rates_hold_for_the_global_ping() {
+        let after_a_host_ping = |rate: &mut RateLimiter| {
+            let (mut ctxs, mut group) = due_a_ping(0);
+            ctxs[0].timed_out = true;
+            group.host_finished(0, 60);
+            pings_sent(&mut ctxs, &mut group, rate)
+        };
+        let both = after_a_host_ping(&mut RateLimiter::new(None, None));
+        assert_eq!(both.len(), 2);
+        assert!(both.contains(&Sent::Ping) && both.contains(&Sent::GlobalPing));
+        let one = after_a_host_ping(&mut RateLimiter::new(None, Some(0.01)));
+        assert_eq!(one, [Sent::Ping]);
+
+        // The other host's own ping held by its scan delay.
+        let (mut ctxs, mut group) = due_a_ping(60_000);
+        group.host_finished(0, 60);
+        let mut max = RateLimiter::new(None, Some(0.01));
+        let sent = pings_sent(&mut ctxs, &mut group, &mut max);
+        assert_eq!(sent, [Sent::GlobalPing]);
+        assert_eq!(max.verdict(0), RateVerdict::TooEarly(100_000_000));
+    }
+
+    /// Notes when each packet went.
+    struct TimedSender(Arc<Mutex<Vec<Instant>>>);
+    impl RawSender for TimedSender {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(Instant::now());
+            Ok(packet.len())
+        }
+    }
+
+    /// When each packet of a raw scan of `ports` silent ports on one host
+    /// went, from before the scan began.
+    async fn send_times(ports: u16, params: TimingParams) -> Vec<Duration> {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ports: Vec<u16> = (1..=ports).collect();
+        let began = Instant::now();
+        group_scan(
+            Ipv4Addr::from(US),
+            &[Ipv4Addr::new(127, 0, 0, 2)],
+            &ports,
+            TimedSender(Arc::clone(&sent)),
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Insane,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let sent = sent.lock().unwrap();
+        sent.iter().map(|t| t.duration_since(began)).collect()
+    }
+
+    /// `--max-rate` holds a raw scan to its rate: at 100 a second, send `n`
+    /// (from 0) goes no sooner than 10 ms times `n` into the scan, where the
+    /// window alone would let many go at once.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn max_rate_paces_a_raw_scan() {
+        let params = TimingParams {
+            max_rate: Some(100.0),
+            max_retransmissions: 0,
+            ..TimingParams::for_template(TimingTemplate::Insane)
+        };
+        let times = send_times(20, params).await;
+        assert_eq!(times.len(), 20);
+        for (n, t) in (0u32..).zip(&times) {
+            let due = Duration::from_millis(10).saturating_mul(n);
+            assert!(*t >= due, "send {n} at {t:?}");
+        }
+    }
+
+    /// A raw wait ends when `--max-rate` lets the next probe go
+    /// (`scan_engine.cc:348-356`): with no probe timing out for a minute and
+    /// nothing answering, all 20 still go.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_raw_wait_ends_when_max_rate_lets_go() {
+        let sender = MockSender::default();
+        let sent = Arc::clone(&sender.sent);
+        let ports: Vec<u16> = (1..=20).collect();
+        let params = TimingParams {
+            max_rate: Some(100.0),
+            min_parallelism: 100,
+            min_rtt_timeout_ms: 60_000,
+            max_rtt_timeout_ms: 60_000,
+            initial_rtt_timeout_ms: 60_000,
+            ..TimingParams::default()
+        };
+        let kind = SynKind { seqmask: 1 };
+        let targets = [Ipv4Addr::new(127, 0, 0, 2)];
+        let scan = group_scan(
+            Ipv4Addr::from(US),
+            &targets,
+            &ports,
+            sender,
+            MockSource {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
+            &kind,
+            TimingTemplate::Normal,
+            params,
+            0,
+            40000,
+            true,
+            Default::default(),
+        );
+        let all_sent = async {
+            while sent.lock().unwrap().len() < 20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = scan => panic!("the scan ended with every probe out"),
+            r = tokio::time::timeout(Duration::from_secs(5), all_sent) => {
+                assert!(r.is_ok(), "sent {}", sent.lock().unwrap().len());
+            }
+        }
+    }
+
+    /// `--min-rate` drives a raw scan past its scan delay, but not faster
+    /// than it asks: at 100 a second, five ports a minute apart by the delay
+    /// go within seconds, and send `n` (from 0) no sooner than 10 ms times
+    /// `n`.
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn min_rate_drives_a_raw_scan() {
+        let params = TimingParams {
+            min_rate: Some(100.0),
+            scan_delay_ms: 60_000,
+            max_retransmissions: 0,
+            ..TimingParams::for_template(TimingTemplate::Insane)
+        };
+        let scan = tokio::time::timeout(Duration::from_secs(5), send_times(5, params));
+        let times = scan.await.expect("the rate forced the sends");
+        assert_eq!(times.len(), 5);
+        for (n, t) in (0u32..).zip(&times) {
+            let due = Duration::from_millis(10).saturating_mul(n);
+            assert!(*t >= due, "send {n} at {t:?}");
+        }
     }
 
     /// Each wait for replies begun counts the sends afresh, so a raw scan

@@ -2502,8 +2502,8 @@
   {
     "name": "the raw scan sends no host pings",
     "file": "crates/sys/src/group.rs",
-    "old": "                if ctx.sched.take_ping(now_ping, &group, false).is_some() {",
-    "new": "                if false {",
+    "old": "        if ctx.sched.take_ping(now_ping, group, forced).is_none() {",
+    "new": "        if true {",
     "cmd": [
       "cargo",
       "test",
@@ -2701,8 +2701,8 @@
   {
     "name": "the raw scan sends no global ping",
     "file": "crates/sys/src/group.rs",
-    "old": "                        if group.take_global_ping(now_ping).is_some() {",
-    "new": "                        if false && group.take_global_ping(now_ping).is_some() {",
+    "old": "    if group.take_global_ping(now_ping).is_none() {",
+    "new": "    if true {",
     "cmd": [
       "cargo",
       "test",
@@ -3311,8 +3311,8 @@
   {
     "name": "sends-between-waits: raw sends past 50",
     "file": "crates/sys/src/group.rs",
-    "old": "        && !group.sent_enough_for_one_wait()\n",
-    "new": "",
+    "old": "(!group.sent_enough_for_one_wait() && group.may_admit(incomplete)).then_some(false)",
+    "new": "group.may_admit(incomplete).then_some(false)",
     "cmd": [
       "cargo",
       "test",
@@ -3371,8 +3371,8 @@
   {
     "name": "sends-between-waits: a raw wait is never only a look",
     "file": "crates/sys/src/group.rs",
-    "old": "        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {\n",
-    "new": "        let until = if awaits_retiring(ctxs, group, now) {\n",
+    "old": "            may_send_at_once(ctxs, group, rate, now) || awaits_retiring(ctxs, group, rate, now);\n",
+    "new": "            awaits_retiring(ctxs, group, rate, now);\n",
     "cmd": [
       "cargo",
       "test",
@@ -3431,8 +3431,8 @@
   {
     "name": "sends-between-waits: the raw send loop keeps only the window",
     "file": "crates/sys/src/group.rs",
-    "old": "            if !raw_gate(&group, incomplete, now_launch) {\n                order.close_phase();",
-    "new": "            if !group.may_admit(incomplete) {\n                order.close_phase();",
+    "old": "            let Some(forced) = raw_gate(&group, &rate, incomplete, now_launch) else {\n",
+    "new": "            let Some(forced) = group.may_admit(incomplete).then_some(false) else {\n",
     "cmd": [
       "cargo",
       "test",
@@ -3471,8 +3471,8 @@
   {
     "name": "sends-between-waits: a full raw window only looks",
     "file": "crates/sys/src/group.rs",
-    "old": "    if !raw_gate(group, incomplete, now_us) {\n        return false;\n    }\n    let clock_now = crate::hostclock::now();\n    ctxs.iter().any(|c| {\n        !c.finished()",
-    "new": "    let clock_now = crate::hostclock::now();\n    ctxs.iter().any(|c| {\n        !c.finished()",
+    "old": "    let Some(forced) = raw_gate(group, rate, incomplete, now_us) else {\n        return false;\n    };\n",
+    "new": "    let forced = false;\n",
     "cmd": [
       "cargo",
       "test",
@@ -3666,8 +3666,8 @@
   {
     "name": "raw-wait: a finished host waits out the others",
     "file": "crates/sys/src/group.rs",
-    "old": "        let until = if may_send_at_once(ctxs, group, now) || awaits_retiring(ctxs, group, now) {\n",
-    "new": "        let until = if may_send_at_once(ctxs, group, now) {\n",
+    "old": "            may_send_at_once(ctxs, group, rate, now) || awaits_retiring(ctxs, group, rate, now);\n",
+    "new": "            may_send_at_once(ctxs, group, rate, now);\n",
     "cmd": [
       "cargo",
       "test",
@@ -3685,7 +3685,7 @@
   {
     "name": "raw-wait: a look for a host with the window full",
     "file": "crates/sys/src/group.rs",
-    "old": "    if !raw_gate(group, unretired, now_us) {\n        return false;\n    }\n",
+    "old": "    if raw_gate(group, rate, unretired, now_us).is_none() {\n        return false;\n    }\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -3986,6 +3986,602 @@
     ],
     "expect": [
       "scan::tests::the_socket_cap_bounds_a_pass"
+    ]
+  },
+  {
+    "name": "raw-rate: the raw scan is given no rates",
+    "file": "crates/sys/src/group.rs",
+    "old": "    let mut rate = RateLimiter::new(params.min_rate, params.max_rate);",
+    "new": "    let mut rate = RateLimiter::new(None, None);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::max_rate_paces_a_raw_scan",
+      "group::tests::min_rate_drives_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: --max-rate does not shut the gate",
+    "file": "crates/sys/src/group.rs",
+    "old": "        RateVerdict::TooEarly(_) => None,\n        RateVerdict::MustSend => Some(true),\n        RateVerdict::Ok => {",
+    "new": "        RateVerdict::MustSend => Some(true),\n        RateVerdict::TooEarly(_) | RateVerdict::Ok => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_rule_the_raw_gate",
+      "group::tests::max_rate_paces_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: --min-rate forces nothing",
+    "file": "crates/sys/src/group.rs",
+    "old": "        RateVerdict::TooEarly(_) => None,\n        RateVerdict::MustSend => Some(true),\n        RateVerdict::Ok => {",
+    "new": "        RateVerdict::TooEarly(_) => None,\n        RateVerdict::MustSend | RateVerdict::Ok => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_rule_the_raw_gate",
+      "group::tests::min_rate_drives_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: sends are not counted",
+    "file": "crates/sys/src/group.rs",
+    "old": "            rate.record_send(now_us(start));\n            let _ = self.sender.send(pkt);",
+    "new": "            let _ = self.sender.send(pkt);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_count_every_packet",
+      "group::tests::max_rate_paces_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: a probe counts once however many packets",
+    "file": "crates/sys/src/group.rs",
+    "old": "        for pkt in &built {\n            rate.record_send(now_us(start));\n",
+    "new": "        if !built.is_empty() {\n            rate.record_send(now_us(start));\n        }\n        for pkt in &built {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_count_every_packet"
+    ]
+  },
+  {
+    "name": "raw-rate: a wait sleeps past --min-rate",
+    "file": "crates/sys/src/group.rs",
+    "old": "        .chain(rate.must_send_at().filter(|&t| t > now))\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_cut_a_raw_wait_short"
+    ]
+  },
+  {
+    "name": "raw-rate: a wait sleeps past --max-rate",
+    "file": "crates/sys/src/group.rs",
+    "old": "            RateVerdict::TooEarly(t) => Some(t),\n            _ => None,\n        })\n        .min()",
+    "new": "            _ => None,\n        })\n        .min()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_cut_a_raw_wait_short"
+    ]
+  },
+  {
+    "name": "raw-rate: a forced probe keeps the send delay",
+    "file": "crates/sys/src/group.rs",
+    "old": "ctx.sched.take(send_kind, now_launch, forced, &group)",
+    "new": "ctx.sched.take(send_kind, now_launch, false, &group)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::min_rate_drives_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: the look ignores a forced send",
+    "file": "crates/sys/src/group.rs",
+    "old": "c.sched.ready_to_send(now_us, forced, group)",
+    "new": "c.sched.ready_to_send(now_us, false, group)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_cut_a_raw_wait_short"
+    ]
+  },
+  {
+    "name": "raw-rate: the timing parameters lose --max-rate",
+    "file": "crates/core/src/options.rs",
+    "old": "        p.max_rate = self.max_rate;\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::min_and_max_rate_reach_the_timing_params"
+    ]
+  },
+  {
+    "name": "raw-rate: a forced ping keeps the send delay",
+    "file": "crates/sys/src/group.rs",
+    "old": "ctx.sched.take_ping(now_ping, group, forced)",
+    "new": "ctx.sched.take_ping(now_ping, group, false)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_hold_for_host_pings"
+    ]
+  },
+  {
+    "name": "raw-rate: host pings ignore the rates",
+    "file": "crates/sys/src/group.rs",
+    "old": "raw_gate(group, rate, incomplete, now_us(start)) else {\n            return;",
+    "new": "raw_gate(group, &RateLimiter::new(None, None), incomplete, now_us(start)) else {\n            return;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_hold_for_host_pings"
+    ]
+  },
+  {
+    "name": "raw-rate: the global ping ignores the rates",
+    "file": "crates/sys/src/group.rs",
+    "old": "    if raw_gate(group, rate, incomplete, now_us(start)).is_none() {\n        return;",
+    "new": "    if raw_gate(group, &RateLimiter::new(None, None), incomplete, now_us(start)).is_none() {\n        return;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_hold_for_the_global_ping"
+    ]
+  },
+  {
+    "name": "raw-rate: host pings are not counted",
+    "file": "crates/sys/src/group.rs",
+    "old": "wire.send(ctx.target, port, code, rate, start)",
+    "new": "wire.send(ctx.target, port, code, &mut RateLimiter::new(None, None), start)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_hold_for_host_pings"
+    ]
+  },
+  {
+    "name": "raw-rate: the global ping is not counted",
+    "file": "crates/sys/src/group.rs",
+    "old": "wire.send(ctxs[idx].target, port, code, rate, start)",
+    "new": "wire.send(ctxs[idx].target, port, code, &mut RateLimiter::new(None, None), start)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_hold_for_the_global_ping"
+    ]
+  },
+  {
+    "name": "raw-rate: sends are counted at the scan's start",
+    "file": "crates/sys/src/group.rs",
+    "old": "            rate.record_send(now_us(start));",
+    "new": "            rate.record_send(0);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::the_rates_count_every_packet",
+      "group::tests::min_rate_drives_a_raw_scan"
+    ]
+  },
+  {
+    "name": "raw-rate: the wait asks no rate when to wake",
+    "file": "crates/sys/src/group.rs",
+    "old": "next_wake(ctxs, group, rate, outstanding, now)",
+    "new": "next_wake(ctxs, group, &RateLimiter::new(None, None), outstanding, now)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_raw_wait_ends_when_max_rate_lets_go"
+    ]
+  },
+  {
+    "name": "raw-rate: a retiring host looks before --max-rate lets go",
+    "file": "crates/sys/src/group.rs",
+    "old": "raw_gate(group, rate, unretired, now_us)",
+    "new": "raw_gate(group, &RateLimiter::new(None, None), unretired, now_us)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_host_awaiting_retiring_makes_the_wait_a_look"
+    ]
+  },
+  {
+    "name": "raw-rate: the interval is rounded",
+    "file": "crates/core/src/engine.rs",
+    "old": "(1_000_000.0 / r).trunc()",
+    "new": "(1_000_000.0 / r).round()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::a_rate_interval_drops_its_fraction"
+    ]
+  },
+  {
+    "name": "raw-send: every probe has the same IP ID",
+    "file": "crates/sys/src/group.rs",
+    "old": "        self.ipid = self.ipid.wrapping_add(1);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::each_probe_takes_the_next_ip_id"
+    ]
+  },
+  {
+    "name": "raw-send: a host ping not built stays in flight",
+    "file": "crates/sys/src/group.rs",
+    "old": "            ctx.sched.on_ping_timeout(now, now);\n            group.on_ping_timeout(now, now);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_ping_not_built_is_given_up"
+    ]
+  },
+  {
+    "name": "raw-send: a global ping not built stays in flight",
+    "file": "crates/sys/src/group.rs",
+    "old": "    } else {\n        group.on_global_ping_timeout(now, now);\n    }\n",
+    "new": "    }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_ping_not_built_is_given_up"
+    ]
+  },
+  {
+    "name": "rate-option: a bad rate is dropped",
+    "file": "crates/core/src/options.rs",
+    "old": "    if rate.is_none() {\n        cfg.invalid.push(",
+    "new": "    if false {\n        cfg.invalid.push(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a missing value is taken as empty",
+    "file": "crates/core/src/options.rs",
+    "old": "if args[i] == key && args.get(i.saturating_add(1)).is_none() {",
+    "new": "if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a crossed pair is let through",
+    "file": "crates/core/src/options.rs",
+    "old": "        if min > max {",
+    "new": "        if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_min_rate_above_max_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: zero is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(",
+    "new": "(rate >= 0.0).then_some(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: nan is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(",
+    "new": "(rate > 0.0 || rate.is_nan()).then_some(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: infi is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "if word.starts_with(\"infi\") && !word.starts_with(\"infinity\") {",
+    "new": "if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a rate is kept as a double",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(f64::from(rate))",
+    "new": "(rate > 0.0).then_some(crate::timespec::strtod_value(s))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_rate_is_read_as_sscanf_reads_it",
+      "options::tests::a_min_rate_above_max_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: inf is no rate to the limiter",
+    "file": "crates/core/src/engine.rs",
+    "old": "Some(r) if r > 0.0 => {",
+    "new": "Some(r) if r.is_finite() && r > 0.0 => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::rate_interval_handles_edges"
     ]
   }
 ]

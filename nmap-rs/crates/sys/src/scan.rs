@@ -53,10 +53,6 @@ pub struct ConnectScanConfig {
     /// Hard ceiling on concurrent connects per host (nmap's `--max-parallelism`;
     /// `0` = the template default). Caps each congestion window.
     pub max_parallelism: usize,
-    /// `--min-rate` (probes/sec); `None` = unset.
-    pub min_rate: Option<f64>,
-    /// `--max-rate` (probes/sec); `None` = unset.
-    pub max_rate: Option<f64>,
 }
 
 /// Per-host mutable state carried through the group event loop.
@@ -150,7 +146,7 @@ where
 
     let mut group = GroupScheduler::with_params(config.template, config.params, min_par, max_par)
         .with_socket_cap(max_sockets);
-    let mut rate = RateLimiter::new(config.min_rate, config.max_rate);
+    let mut rate = RateLimiter::new(config.params.min_rate, config.params.max_rate);
 
     run_group(&mut ctxs, &mut group, &mut rate, connect).await;
 
@@ -1029,8 +1025,6 @@ mod tests {
             template: TimingTemplate::Normal,
             params: TimingParams::default(),
             max_parallelism: 0,
-            min_rate: None,
-            max_rate: None,
         }
     }
 
@@ -1174,7 +1168,7 @@ mod tests {
 
         let ports: Vec<u16> = (base..base.saturating_add(8)).collect();
         let mut c = cfg(ports.clone());
-        c.max_rate = Some(5000.0); // 200 µs spacing
+        c.params.max_rate = Some(5000.0); // 200 µs spacing
         let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
         assert_eq!(results.hosts[0].ports.len(), ports.len());
     }
@@ -2623,7 +2617,7 @@ mod tests {
     async fn min_rate_passes_the_send_delay() {
         let mut c = cfg(vec![1, 2, 3, 4, 5]);
         c.params.scan_delay_ms = 1000;
-        c.min_rate = Some(100.0);
+        c.params.min_rate = Some(100.0);
         let started = Instant::now();
         let results = connect_scan(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &c).await;
         let took = started.elapsed();

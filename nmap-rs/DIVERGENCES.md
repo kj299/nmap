@@ -494,8 +494,8 @@ narrower *rendering* of the same result.
       10 s (it retires the host at its next send, the port at its deadline:
       D4). A send `--min-rate` forces passes the wait, the delay and the
       window, as in `sendOK` (`:552-560`), and the connect driver wakes
-      when one falls due, or `--max-rate` lets one go (`:1036-1070`); only
-      the connect scan has the rates (`raw-scan-ignores-rate`). A forced
+      when one falls due, or `--max-rate` lets one go (`:1036-1070`); the
+      raw scans keep the rates since `raw-scan-ignores-rate`. A forced
       send that marks a host's rate-limit wait goes to another probe
       instead, as in 7.94, in the order `connect-scan-host-order` gives;
       while `--min-rate` is still behind, the connect driver's next pass,
@@ -563,8 +563,7 @@ narrower *rendering* of the same result.
       would tell a very late answer to an old ping from a newer one's, the
       port may not, once eight pings have gone to the port. Like a probe, a ping is dropped at its
       timeout and a late answer to it ignored
-      (`synscan-late-reply-no-grace-window`), the raw pings keep no rate
-      (`raw-scan-ignores-rate`), the ping probe starts empty
+      (`synscan-late-reply-no-grace-window`), the ping probe starts empty
       (`scan-engine-discovery-ping-probe`), and a host retired by
       `--host-timeout` may become the ping host
       (`scan-engine-timed-out-ping-host`).
@@ -987,13 +986,65 @@ narrower *rendering* of the same result.
       replies (`raw-scan-capture-snaplen`) could lose OS-probe replies that
       come in a burst. Not measured. Found in review of
       `raw-scan-capture-snaplen`. Open.
-- [ ] `raw-scan-ignores-rate` (`sys::group`, `cli::main`; ports
-      `GroupScanStats::probeSent`, `scan_engine.cc:290-320`, and `sendOK`,
-      `:552-560`) — **`--min-rate` and `--max-rate` hold only for the
-      connect scan.** The raw driver has no rate limiter, and the CLI hands
-      the rates to the connect scan's config alone, so `-sS`, `-sU` and the
-      flag scans send at their windows' pace whatever the rates say. Older
-      than `scan-engine-send-delay`, found in its review. Open.
+- [x] `raw-scan-ignores-rate` (`sys::group`, `core::timing`, `cli::main`;
+      ports `GroupScanStats::probeSent`, `scan_engine.cc:290-320`, and
+      `sendOK`, `:346-372`, `:552-560`) — **`--min-rate` and `--max-rate`
+      held only for the connect scan.** The raw driver had no rate limiter,
+      and the CLI handed the rates to the connect scan's config alone, so
+      `-sS`, `-sU` and the flag scans sent at their windows' pace whatever
+      the rates said: `-sS -p1-200 --max-rate 100` on loopback took 0.1 s
+      where 7.94 takes 2.1-2.4 s. Now the rates are among the timing
+      parameters every port scan is given, and the raw driver keeps them as 7.94
+      does: `--max-rate` shuts the group's gate until its time, for pings
+      too; `--min-rate` behind passes the 50-send cap, the windows and the
+      send delay (`raw_gate`); each packet of a UDP probe with several
+      payloads is told to the schedule (`scan_engine_raw.cc:1255-1294`), so
+      each takes its place under `--max-rate`, while under a `--min-rate`
+      kept up with they count as about one (`:310-317`); and a wait ends when either rate next lets or makes a probe go
+      (`:1065-1070`). The same scan now takes 2.1 s, and 20 ports with
+      `--scan-delay 500ms --min-rate 100` 0.3 s, as in 7.94, where the port
+      took 10 s. Each route's scan keeps its own schedule, as each
+      `ultra_scan` does. Tests: `the_rates_rule_the_raw_gate`,
+      `the_rates_cut_a_raw_wait_short`, `the_rates_count_every_packet`,
+      `the_rates_hold_for_host_pings`, `the_rates_hold_for_the_global_ping`,
+      `max_rate_paces_a_raw_scan`, `min_rate_drives_a_raw_scan`,
+      `a_raw_wait_ends_when_max_rate_lets_go`,
+      `min_and_max_rate_reach_the_timing_params`.
+- [ ] `nd-ping-ignores-rate` (`sys::ndp::resolve_many`; ports
+      `GroupScanStats::sendOK`, `scan_engine.cc:346-372`) — **`--max-rate`
+      does not hold for IPv6 neighbor discovery.** 7.94's ND ping is an
+      `ultra_scan`, so the rates pace it; the port solicits every on-link
+      target at once, at each of its three deadlines, before the port scan
+      that keeps the rate. From reading the code, not measured. Found in
+      review of `raw-scan-ignores-rate`. Open.
+- [x] `rate-options-not-refused` (`core::options`; ports `nmap.cc:989-995`,
+      `NmapOps.cc:522-524`) — **A bad `--min-rate` or `--max-rate` was
+      dropped, not refused**, so `--max-rate abc`, or one with no value after
+      it, scanned with no limit at all, and a `--min-rate` above `--max-rate`
+      kept to the lower. Each now stops the run with 7.94's message (after
+      `-h` and `--version`, which the port answers first). A rate is
+      read as `sscanf` reads a `float`: the number at the head of a longer
+      word (`100/s` is 100, `1O0` is 1), hexadecimal, and `inf`, which was
+      dropped and is now a probe a microsecond. The two are compared as
+      floats, and printed as `%g` prints them: `g6` wrote 1.23457e6 for
+      1.23457e+06. *Measured* the same as 7.94 for each value in the tests
+      but `nan` and `nan(1`: 7.94 takes them, though the interval is then
+      undefined (`scan_engine.cc:297-300`), and the port refuses them, on
+      purpose. That conversion also overflows for a rate as small as 1e-13,
+      where 7.94 scans at once and the port keeps the limit. A value within
+      a `double`'s error of halfway between two floats may round to the
+      other one, as the port rounds twice.
+      Tests: `a_rate_is_read_as_sscanf_reads_it`, `a_bad_rate_is_refused`,
+      `a_min_rate_above_max_rate_is_refused`, `a_bad_rate_refuses_to_scan`.
+- [ ] `missing-option-value-not-refused` (`core::options`; ports `nmap.cc:653`,
+      getopt's `case '?'`) — **Some options given last, with no value, are
+      taken with an empty one, and the scan runs.** 7.94 says "option
+      '--max-retries' requires an argument" and quits. *Measured* on the
+      port: `--max-retries` (then 0), `--min-hostgroup`, `--datadir`, `-oN`,
+      `-oX`, `-oG`, `-oA` (then files named `.nmap`, `.gnmap` and `.xml`),
+      `--script`, `--script-args` and `--script-args-file`. The others that
+      take a value refuse the empty one, or are not known. Found while
+      closing `rate-options-not-refused`. Open.
 - [ ] `reason-ttl-normal-output` (`core::output`; ports `output.cc:666-671`,
       `:731-735`, `:1457-1458`) — **`--reason` does not print the reply's
       TTL.** 7.94 prints "port-unreach ttl 64" in a port's REASON column,

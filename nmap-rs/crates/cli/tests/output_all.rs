@@ -385,3 +385,47 @@ fn the_seems_down_note_is_the_terminals_alone() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An empty destination is a file that cannot be opened, as in 7.94
+/// (*measured*), and not stdout: a script's unset file name must not lose the
+/// report it asked for.
+#[test]
+fn an_empty_destination_refuses_to_scan() {
+    let dir = scratch("empty-dest");
+    for (args, kind) in [
+        (&["-oN="][..], "normal"),
+        (&["--oX="], "XML"),
+        (&["-oG", ""], "machine"),
+    ] {
+        let mut all = vec!["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1"];
+        all.extend(args);
+        let (stdout, stderr, ok) = run_out(&dir, &all);
+        assert!(!ok, "{args:?} must refuse");
+        let says = format!("Failed to open {kind} output file  for writing");
+        assert!(stderr.contains(&says), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+    assert!(listing(&dir).is_empty());
+
+    // The files are opened normal, machine, XML, so an XML file from before
+    // is not emptied by a run that stops at the machine one.
+    std::fs::write(dir.join("old.xml"), "kept").unwrap();
+    let args = ["-Pn", "-sT", "-p", "1", "127.0.0.1", "-oX", "old.xml"];
+    let (_, stderr, ok) = run_out(&dir, &[&args[..], &["-oG="]].concat());
+    assert!(!ok && stderr.contains("machine output file"), "{stderr}");
+    let kept = std::fs::read_to_string(dir.join("old.xml")).unwrap();
+    assert_eq!(kept, "kept");
+}
+
+/// A name whose escapes come to `-` is stdout, and takes it over, so the XML
+/// has no report mixed into it (`log_open`, `output.cc:1061`).
+#[test]
+fn a_name_that_expands_to_a_dash_replaces_the_report() {
+    let dir = scratch("dash-escape");
+    let args = ["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1", "-oX", "%-"];
+    let (stdout, stderr, ok) = run_out(&dir, &args);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("<?xml"), "{stdout}");
+    assert!(!stdout.contains("Nmap scan report"), "{stdout}");
+    assert!(listing(&dir).is_empty());
+}

@@ -4451,10 +4451,10 @@
     ]
   },
   {
-    "name": "rate-option: a missing value is taken as empty",
+    "name": "missing-value: it is taken as empty",
     "file": "crates/core/src/options.rs",
-    "old": "if args[i] == key && args.get(i.saturating_add(1)).is_none() {",
-    "new": "if false {",
+    "old": "(String::new(), 1) // missing",
+    "new": "(String::new(), 0) // missing",
     "cmd": [
       "cargo",
       "test",
@@ -4466,7 +4466,7 @@
       "options::"
     ],
     "expect": [
-      "options::tests::a_bad_rate_is_refused"
+      "options::tests::an_option_missing_its_value_is_refused"
     ]
   },
   {
@@ -4582,6 +4582,328 @@
     ],
     "expect": [
       "engine::tests::rate_interval_handles_edges"
+    ]
+  },
+  {
+    "name": "missing-value: it is not refused",
+    "file": "crates/core/src/options.rs",
+    "old": "                cfg.invalid.push(missing_value(s));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: the handler still complains of an invalid value",
+    "file": "crates/core/src/options.rs",
+    "old": "            cfg.invalid.truncate(complaints.0);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: the handler still calls it unrecognized",
+    "file": "crates/core/src/options.rs",
+    "old": "            cfg.unrecognized.truncate(complaints.1);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: earlier complaints are lost",
+    "file": "crates/core/src/options.rs",
+    "old": "cfg.invalid.truncate(complaints.0)",
+    "new": "cfg.invalid.clear()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: an empty value counts as missing",
+    "file": "crates/core/src/options.rs",
+    "old": "        if i > args.len() {",
+    "new": "        if i > args.len() || s.ends_with('=') {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_or_odd_value_is_not_a_missing_one"
+    ]
+  },
+  {
+    "name": "missing-value: a letter is named as a long option",
+    "file": "crates/core/src/options.rs",
+    "old": "Some(letter) if letter.len() == 1 => {",
+    "new": "Some(letter) if letter.is_empty() => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: it hides an unknown option before it",
+    "file": "crates/core/src/options.rs",
+    "old": "if cfg.unrecognized.is_empty() && hostgroup_ok {",
+    "new": "if hostgroup_ok {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: it hides a bad host group bound before it",
+    "file": "crates/core/src/options.rs",
+    "old": "if cfg.unrecognized.is_empty() && hostgroup_ok {",
+    "new": "if cfg.unrecognized.is_empty() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "missing-value: the later checks still speak",
+    "file": "crates/core/src/options.rs",
+    "old": "                cfg.invalid.push(missing_value(s));\n            }\n            return cfg;\n",
+    "new": "                cfg.invalid.push(missing_value(s));\n            }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "empty-value: an empty destination is stdout",
+    "file": "crates/core/src/options.rs",
+    "old": "    dest == \"-\"\n",
+    "new": "    dest == \"-\" || dest.is_empty()\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::stdout_is_null_after_v0_or_a_stdout_destination"
+    ]
+  },
+  {
+    "name": "empty-value: an empty ttl is refused",
+    "file": "crates/core/src/options.rs",
+    "old": "empty_is_0(&v).parse::<u8>()",
+    "new": "v.trim().parse::<u8>()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: an empty intensity is refused",
+    "file": "crates/core/src/options.rs",
+    "old": "leading_int_0_9(empty_is_0(&v))",
+    "new": "leading_int_0_9(&v)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: an empty exclusion list goes unsaid",
+    "file": "crates/core/src/options.rs",
+    "old": "            out.push(EMPTY_EXCLUDE.to_string());\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: the XML file is opened before the machine one",
+    "file": "crates/cli/src/main.rs",
+    "old": "            grep: open(&cfg.out_grep, \"machine\")?,\n            xml: open(&cfg.out_xml, \"XML\")?,\n",
+    "new": "            xml: open(&cfg.out_xml, \"XML\")?,\n            grep: open(&cfg.out_grep, \"machine\")?,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--no-fail-fast",
+      "--test",
+      "output_all"
+    ],
+    "expect": [
+      "an_empty_destination_refuses_to_scan"
+    ]
+  },
+  {
+    "name": "empty-value: a comma at the end starts an exclusion",
+    "file": "crates/core/src/targets.rs",
+    "old": "s.split_terminator(',')",
+    "new": "s.split(',')",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "targets::"
+    ],
+    "expect": [
+      "targets::tests::an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec"
+    ]
+  },
+  {
+    "name": "empty-value: an empty exclusion is passed over",
+    "file": "crates/core/src/targets.rs",
+    "old": "s.split_terminator(',')",
+    "new": "s.split(',').filter(|x| !x.is_empty())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "targets::"
+    ],
+    "expect": [
+      "targets::tests::an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec"
+    ]
+  },
+  {
+    "name": "empty-value: names are not expanded before they are asked about",
+    "file": "crates/cli/src/main.rs",
+    "old": "    cfg.expand_output_names(start_epoch);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--no-fail-fast",
+      "--test",
+      "output_all"
+    ],
+    "expect": [
+      "a_name_that_expands_to_a_dash_replaces_the_report",
+      "strftime_escapes_are_expanded_in_every_output_option"
     ]
   }
 ]

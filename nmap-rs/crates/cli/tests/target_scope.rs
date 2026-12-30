@@ -385,7 +385,7 @@ fn an_unwritable_output_is_reported_before_an_exclusion_is_resolved() {
         "127.0.0.1",
     ]);
     assert!(!ok);
-    assert!(err.contains("failed to open output"), "{err}");
+    assert!(err.contains("Failed to open "), "{err}");
     assert!(!err.contains("excluded name"), "{err}");
 }
 
@@ -397,4 +397,24 @@ fn an_unreadable_list_says_why() {
     assert!(!ok, "{err}");
     assert!(err.contains("failed to read input file"), "{err}");
     assert!(!err.contains("Read(\""), "{err}");
+}
+
+/// `--exclude=` excludes nothing, as in 7.94 (*measured*), but says so; and a
+/// comma after the last exclusion is let be.
+#[test]
+fn an_empty_exclusion_list_excludes_nothing_and_says_so() {
+    let scan = ["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1-2"];
+    let mut args = vec!["--exclude="];
+    args.extend(scan);
+    let (stdout, stderr, ok) = run(&args);
+    assert!(ok, "{stderr}");
+    assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.2"]);
+    assert_eq!(stderr.matches("excludes nothing").count(), 1, "{stderr}");
+
+    let mut args = vec!["--exclude", "127.0.0.1,"];
+    args.extend(scan);
+    let (stdout, stderr, ok) = run(&args);
+    assert!(ok, "{stderr}");
+    assert_eq!(hosts_in(&stdout), ["127.0.0.2"]);
+    assert!(!stderr.contains("excludes nothing"), "{stderr}");
 }

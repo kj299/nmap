@@ -625,8 +625,10 @@ impl<R: std::io::BufRead> HostSpecReader<R> {
 /// C: `load_exclude_string` (`targets.cc:206`) splits on `,` and nothing else —
 /// no whitespace trimming, no comments. A spec the address parser then rejects
 /// is `fatal`, not a warning, and this port keeps that: see `ExcludeSet::add`.
+/// C's loop ends at the end of the string, so an empty string holds no spec
+/// and a comma at the end starts none; an empty one before a comma is one.
 pub fn exclude_specs(s: &str) -> impl Iterator<Item = &str> {
-    s.split(',')
+    s.split_terminator(',')
 }
 
 /// What [`ExcludeSet::add`] did with a spec.
@@ -807,6 +809,17 @@ mod tests {
             exclude_specs("10.0.0.1, 10.0.0.2,10.0.0.3").collect::<Vec<_>>(),
             ["10.0.0.1", " 10.0.0.2", "10.0.0.3"]
         );
+    }
+
+    /// Each *measured* against 7.94, which refuses a list with an empty spec.
+    #[test]
+    fn an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec() {
+        let specs = |s| exclude_specs(s).collect::<Vec<_>>();
+        assert!(specs("").is_empty());
+        assert_eq!(specs("10.0.0.1,"), ["10.0.0.1"]);
+        assert_eq!(specs(","), [""]);
+        assert_eq!(specs(",10.0.0.1"), ["", "10.0.0.1"]);
+        assert_eq!(specs("10.0.0.1,,10.0.0.2"), ["10.0.0.1", "", "10.0.0.2"]);
     }
 
     #[test]

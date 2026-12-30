@@ -215,3 +215,24 @@ fn a_bad_rate_refuses_to_scan() {
         assert!(!stdout.contains("scan report"), "{args:?}: {stdout}");
     }
 }
+
+/// An option given last without its value stops the run, as getopt stops
+/// 7.94 (`nmap.cc:653`); the port had scanned with an empty one, so
+/// `--max-retries` meant none.
+#[test]
+fn an_option_missing_its_value_refuses_to_scan() {
+    for (arg, says) in [
+        (
+            "--max-retries",
+            "option '--max-retries' requires an argument",
+        ),
+        ("--script", "option '--script' requires an argument"),
+        ("-oX", "option '-oX' requires an argument"),
+        ("-T", "option requires an argument -- 'T'"),
+    ] {
+        let (stdout, stderr, ok) = run(&["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1", arg]);
+        assert!(!ok, "{arg} must exit non-zero");
+        assert!(stderr.contains(says), "{arg}: {stderr}");
+        assert!(stdout.is_empty(), "{arg}: {stdout}");
+    }
+}

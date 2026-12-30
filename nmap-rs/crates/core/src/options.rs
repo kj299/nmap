@@ -588,25 +588,6 @@ fn empty_is_0(v: &str) -> &str {
     }
 }
 
-/// Parse a `--version-intensity` value: leading decimal digits, clamped to the
-/// nmap-legal `0..=9`. `None` if it does not start with a digit.
-fn leading_int_0_9(s: &str) -> Option<u8> {
-    let first = *s.as_bytes().first()?;
-    if !first.is_ascii_digit() {
-        return None;
-    }
-    let mut n: u32 = 0;
-    for &b in s.as_bytes() {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        n = n
-            .saturating_mul(10)
-            .saturating_add(u32::from(b).saturating_sub(u32::from(b'0')));
-    }
-    Some(u8::try_from(n.min(9)).unwrap_or(9))
-}
-
 /// Apply a `-v…` argument (the part after `-v`). `-vN` sets the level; `-v`,
 /// `-vv`, `-vvv` increment once per `v` (plus one for the `-v` itself).
 fn apply_v(cfg: &mut RunConfig, rest: &str) {
@@ -916,7 +897,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     while i < args.len() {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
-        let complaints = (cfg.invalid.len(), cfg.unrecognized.len());
+        let complaints = cfg.invalid.len();
         let hostgroup_ok = cfg.hostgroup_fatal.is_none();
         match s {
             "--version" => cfg.show_version = true,
@@ -1227,16 +1208,18 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // nmap accepts both spellings for the same behaviour.
             "--osscan-guess" | "--fuzzy" => cfg.osscan_guess = true,
             "--osscan-limit" => cfg.osscan_limit = true,
-            _ if s.starts_with("--max-os-tries") => {
-                let (v, adv) = opt_value(args, i, "--max-os-tries");
-                // Long-option attached form is `--max-os-tries=N`; drop the `=`.
-                let v = v.strip_prefix('=').map(str::to_string).unwrap_or(v);
-                // nmap rejects a non-positive count rather than scanning zero times.
-                match v.trim().parse::<usize>() {
-                    Ok(n) if n > 0 => cfg.max_os_tries = Some(n),
-                    _ => cfg.unrecognized.push(format!("--max-os-tries {v}")),
-                }
+            _ if long_flag(s, "max-os-tries", &mut keybuf).is_some() => {
+                let key = long_flag(s, "max-os-tries", &mut keybuf2).unwrap_or("--max-os-tries");
+                let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
+                match usize::try_from(c_int(atoi(&v))) {
+                    Ok(n @ 1..=50) => cfg.max_os_tries = Some(n),
+                    _ => cfg.invalid.push(
+                        "Bogus --max-os-tries argument specified, must be between 1 and 50 \
+                         (inclusive)"
+                            .to_string(),
+                    ),
+                }
             }
             // `-A` turns on the aggressive set: OS and version detection, and
             // scripts (`delayed_options.advanced`, `nmap.cc:1452`).
@@ -1312,16 +1295,18 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 cfg.service_version = true;
                 cfg.debugging = bump(cfg.debugging);
             }
-            _ if s.starts_with("--version-intensity") => {
-                let (v, adv) = opt_value(args, i, "--version-intensity");
-                // Long-option attached form is `--version-intensity=N`; drop the `=`.
-                let v = v.strip_prefix('=').map(str::to_string).unwrap_or(v);
-                if let Some(n) = leading_int_0_9(empty_is_0(&v)) {
-                    cfg.version_intensity = n;
-                } else {
-                    cfg.unrecognized.push(format!("--version-intensity {v}"));
-                }
+            _ if long_flag(s, "version-intensity", &mut keybuf).is_some() => {
+                let key = long_flag(s, "version-intensity", &mut keybuf2)
+                    .unwrap_or("--version-intensity");
+                let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
+                // As in C, junk reads as 0, the lightest scan.
+                match u8::try_from(c_int(atoi(&v))) {
+                    Ok(n @ 0..=9) => cfg.version_intensity = n,
+                    _ => cfg
+                        .invalid
+                        .push("version-intensity must be between 0 and 9".to_string()),
+                }
             }
             // Packet-shaping options (M7.5). These affect only raw probes; the
             // CLI warns when the chosen scan cannot honour them, as C does at
@@ -1337,15 +1322,16 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 cfg.raw_scan_options = true;
                 // C: `o.ttl = atoi(optarg)` then fatal unless 0..=255. `atoi`
                 // yields 0 for junk, which would silently become a valid TTL of
-                // 0 — so parse strictly and record the junk as unrecognized
+                // 0, and 5 for "5x" — so parse strictly and refuse the junk
                 // rather than inventing a value the operator did not write.
-                // `u8` IS the 0..=255 check C spells with `atoi` + `fatal`:
-                // "256", "999" and "-1" all fail to parse and are recorded as
-                // unrecognized, which the fail-closed gate turns into a refusal.
+                // `u8` IS the 0..=255 check C spells with `atoi` + `fatal`,
+                // whose message this is.
                 // An empty value is no junk but nothing, and 0 as in C.
                 match empty_is_0(&v).parse::<u8>() {
                     Ok(n) => cfg.ttl = Some(n),
-                    Err(_) => cfg.unrecognized.push(format!("--ttl {v}")),
+                    Err(_) => cfg.invalid.push(
+                        "ttl option must be a number between 0 and 255 (inclusive)".to_string(),
+                    ),
                 }
             }
             _ if s == "-S" || s.starts_with("-S") && s.len() > 2 => {
@@ -1476,8 +1462,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // ends the run here. But 7.94 would have quit at an earlier option
             // it did not know, or a host group bound it could not use, and the
             // CLI prints those after `invalid`: they are left to be printed.
-            cfg.invalid.truncate(complaints.0);
-            cfg.unrecognized.truncate(complaints.1);
+            cfg.invalid.truncate(complaints);
             if cfg.unrecognized.is_empty() && hostgroup_ok {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
@@ -2001,18 +1986,34 @@ mod tests {
 
     #[test]
     fn max_os_tries_rejects_a_count_that_would_scan_nothing() {
-        // Zero, negative and non-numeric are recorded as unrecognized rather than
-        // silently becoming a default — a scan that never runs is not what was asked.
-        for bad in ["0", "-1", "abc", ""] {
-            let c = cfg(&["-O", "--max-os-tries", bad, "10.0.0.1"]);
-            assert_eq!(c.max_os_tries, None, "{bad}");
-            assert!(
-                c.unrecognized
-                    .iter()
-                    .any(|u| u.starts_with("--max-os-tries")),
-                "{bad} should be reported"
-            );
+        // 1 to 50, as `atoi` reads it; each *measured* against 7.94
+        // (`nmap.cc:678-682`).
+        let says = "Bogus --max-os-tries argument specified, must be between 1 and 50 (inclusive)";
+        for bad in ["0", "-1", "abc", "", "51", "60", "2147483648"] {
+            for args in [
+                &["--max-os-tries", bad][..],
+                &[&format!("-max-os-tries={bad}")],
+            ] {
+                let c = cfg(args);
+                assert_eq!(c.max_os_tries, None, "{args:?}");
+                assert_eq!(c.invalid, [says], "{args:?}");
+            }
         }
+        for (v, n) in [
+            ("1", 1),
+            ("50", 50),
+            ("3x", 3),
+            (" +4", 4),
+            ("4294967297", 1),
+        ] {
+            let c = cfg(&["-max-os-tries", v]);
+            assert_eq!(c.max_os_tries, Some(n), "{v:?}");
+            assert!(c.invalid.is_empty() && c.unrecognized.is_empty(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_turns_on_detection_and_the_modifiers_do_not() {
         // `-A` implies OS detection and version detection together.
         let a = cfg(&["-A", "10.0.0.1"]);
         assert!(a.os_detection && a.service_version);
@@ -2026,22 +2027,31 @@ mod tests {
         let all = cfg(&["--version-all", "10.0.0.1"]);
         assert!(all.service_version);
         assert_eq!(all.version_intensity, 9);
+    }
 
-        // --version-intensity as a separate arg and inline; clamped to 0..=9.
+    /// 0 to 9, as `atoi` reads it; each *measured* (`nmap.cc:771-774`).
+    #[test]
+    fn version_intensity_is_read_and_bounded_as_7_94_does() {
         assert_eq!(
             cfg(&["-sV", "--version-intensity", "3"]).version_intensity,
             3
         );
-        assert_eq!(cfg(&["--version-intensity", "12"]).version_intensity, 9);
         assert_eq!(cfg(&["--version-intensity=0"]).version_intensity, 0);
 
-        // A non-numeric intensity is recorded, not misparsed; intensity stays default.
-        let bad = cfg(&["--version-intensity", "hi"]);
-        assert_eq!(bad.version_intensity, 7);
-        assert!(bad
-            .unrecognized
-            .iter()
-            .any(|u| u.contains("version-intensity")));
+        for bad in ["10", "12", "-1", "9999999999"] {
+            let c = cfg(&["--version-intensity", bad]);
+            assert_eq!(c.version_intensity, 7, "{bad}");
+            assert_eq!(c.invalid, ["version-intensity must be between 0 and 9"]);
+        }
+        for (v, n) in [("9", 9), ("5x", 5), ("+5", 5), ("abc", 0)] {
+            let c = cfg(&["-version-intensity", v]);
+            assert_eq!(c.version_intensity, n, "{v:?}");
+            assert!(c.invalid.is_empty() && c.unrecognized.is_empty(), "{v:?}");
+        }
+        // A longer name is another option, not this one with a value.
+        for other in ["--version-intensityx", "--max-os-triesx"] {
+            assert_eq!(cfg(&[other]).unrecognized, [other]);
+        }
     }
 
     #[test]
@@ -2180,11 +2190,8 @@ mod tests {
         ] {
             let long = format!("--{name}");
             refused(&long, format!("option '{long}' requires an argument"));
-            // The port knows these two after two dashes only.
-            if !matches!(name, "max-os-tries" | "version-intensity") {
-                let one = &long[1..];
-                refused(one, format!("option '{one}' requires an argument"));
-            }
+            let one = &long[1..];
+            refused(one, format!("option '{one}' requires an argument"));
         }
         for letter in ["M", "S", "T", "p"] {
             refused(
@@ -2601,8 +2608,8 @@ mod tests {
     }
 
     /// `u8` parsing IS C's `atoi` + `fatal unless 0..=255`. An out-of-range or
-    /// junk TTL becomes `unrecognized`, which the fail-closed gate turns into a
-    /// refusal — never a silently-invented TTL. `atoi("abc")` is 0 in C, which
+    /// junk TTL is refused with 7.94's message for the first
+    /// — never a silently-invented TTL. `atoi("abc")` is 0 in C, which
     /// would have been a valid TTL, so parsing strictly here is the safer read
     /// of the same rule.
     #[test]
@@ -2611,8 +2618,8 @@ mod tests {
             let c = cfg(&["--ttl", bad, "-sS", "127.0.0.1"]);
             assert_eq!(c.ttl, None, "--ttl {bad} must not produce a value");
             assert_eq!(
-                c.unrecognized,
-                vec![format!("--ttl {bad}")],
+                c.invalid,
+                ["ttl option must be a number between 0 and 255 (inclusive)"],
                 "--ttl {bad} must be refused"
             );
             assert_eq!(

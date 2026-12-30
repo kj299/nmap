@@ -4606,7 +4606,7 @@
   {
     "name": "missing-value: the handler still complains of an invalid value",
     "file": "crates/core/src/options.rs",
-    "old": "            cfg.invalid.truncate(complaints.0);\n",
+    "old": "            cfg.invalid.truncate(complaints);\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -4623,10 +4623,10 @@
     ]
   },
   {
-    "name": "missing-value: the handler still calls it unrecognized",
+    "name": "number-option: --max-os-tries has no upper bound",
     "file": "crates/core/src/options.rs",
-    "old": "            cfg.unrecognized.truncate(complaints.1);\n",
-    "new": "",
+    "old": "Ok(n @ 1..=50) =>",
+    "new": "Ok(n @ 1..) =>",
     "cmd": [
       "cargo",
       "test",
@@ -4638,13 +4638,13 @@
       "options::"
     ],
     "expect": [
-      "options::tests::an_option_missing_its_value_is_refused"
+      "options::tests::max_os_tries_rejects_a_count_that_would_scan_nothing"
     ]
   },
   {
     "name": "missing-value: earlier complaints are lost",
     "file": "crates/core/src/options.rs",
-    "old": "cfg.invalid.truncate(complaints.0)",
+    "old": "cfg.invalid.truncate(complaints)",
     "new": "cfg.invalid.clear()",
     "cmd": [
       "cargo",
@@ -4794,10 +4794,10 @@
     ]
   },
   {
-    "name": "empty-value: an empty intensity is refused",
+    "name": "number-option: an intensity past 9 runs",
     "file": "crates/core/src/options.rs",
-    "old": "leading_int_0_9(empty_is_0(&v))",
-    "new": "leading_int_0_9(&v)",
+    "old": "Ok(n @ 0..=9) =>",
+    "new": "Ok(n) =>",
     "cmd": [
       "cargo",
       "test",
@@ -4809,7 +4809,7 @@
       "options::"
     ],
     "expect": [
-      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+      "options::tests::version_intensity_is_read_and_bounded_as_7_94_does"
     ]
   },
   {
@@ -4904,6 +4904,63 @@
     "expect": [
       "a_name_that_expands_to_a_dash_replaces_the_report",
       "strftime_escapes_are_expanded_in_every_output_option"
+    ]
+  },
+  {
+    "name": "number-option: no tries are taken",
+    "file": "crates/core/src/options.rs",
+    "old": "Ok(n @ 1..=50) =>",
+    "new": "Ok(n @ 0..=50) =>",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::max_os_tries_rejects_a_count_that_would_scan_nothing"
+    ]
+  },
+  {
+    "name": "number-option: --max-os-tries is not cut to an int",
+    "file": "crates/core/src/options.rs",
+    "old": "usize::try_from(c_int(atoi(&v)))",
+    "new": "usize::try_from(atoi(&v))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::max_os_tries_rejects_a_count_that_would_scan_nothing"
+    ]
+  },
+  {
+    "name": "number-option: a TTL is read with atoi",
+    "file": "crates/core/src/options.rs",
+    "old": "match empty_is_0(&v).parse::<u8>() {",
+    "new": "match u8::try_from(c_int(atoi(&v))) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_out_of_range_or_junk_ttl_is_refused_not_coerced"
     ]
   }
 ]

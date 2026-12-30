@@ -161,7 +161,7 @@ fn an_out_of_range_ttl_refuses_to_scan() {
             "--ttl {bad} scanned: {stdout}"
         );
         assert!(
-            stderr.contains("--ttl"),
+            stderr.contains("ttl option must be a number between 0 and 255"),
             "--ttl {bad} should be named: {stderr}"
         );
     }

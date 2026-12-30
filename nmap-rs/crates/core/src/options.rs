@@ -234,6 +234,20 @@ impl RunConfig {
                 .any(|d| is_stdout_dest(d))
     }
 
+    /// Expand the strftime escapes in the output names, as 7.94 does when it
+    /// reads them (`logfilename`): a name that comes to `-` is then stdout to
+    /// all that asks. Once for the run, against its start time, so
+    /// `-oA scan-%F` and a `-oN scan-%F.txt` cannot disagree about the date,
+    /// even across midnight.
+    pub fn expand_output_names(&mut self, epoch: i64) {
+        for name in [&mut self.out_normal, &mut self.out_xml, &mut self.out_grep]
+            .into_iter()
+            .flatten()
+        {
+            *name = crate::logfile::expand(name, epoch);
+        }
+    }
+
     /// Resolve `-T` and the explicit timing knobs into one set of parameters.
     ///
     /// The order is nmap's, from the block at `nmap.cc:1472-1500` that runs
@@ -314,10 +328,16 @@ impl RunConfig {
     }
 
     /// Complaints that are not refusals: C's `error()` calls, which print and
-    /// carry on. The two that can only be known after the whole command line is
+    /// carry on, and one of the port's own. Those that can only be known after the whole command line is
     /// read live here rather than in the parse loop.
     pub fn timing_warnings(&self) -> Vec<String> {
         let mut out = self.warnings.clone();
+        // 7.94 takes an empty list, and says nothing. The port warns: it is
+        // likely a script's unset variable, and it also undoes an `--exclude`
+        // given before it, the last one being used.
+        if self.exclude.as_deref() == Some("") {
+            out.push(EMPTY_EXCLUDE.to_string());
+        }
         // nmap.cc:1483 — the pacing options do not compose, and C says so
         // rather than silently letting one win.
         if self.scan_delay_ms.is_some()
@@ -896,11 +916,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     while i < args.len() {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
-        let complaints = (
-            cfg.invalid.len(),
-            cfg.unrecognized.len(),
-            cfg.warnings.len(),
-        );
+        let complaints = (cfg.invalid.len(), cfg.unrecognized.len());
         let hostgroup_ok = cfg.hostgroup_fatal.is_none();
         match s {
             "--version" => cfg.show_version = true,
@@ -1360,12 +1376,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ if long_flag(s, "exclude", &mut keybuf).is_some() => {
                 let key = long_flag(s, "exclude", &mut keybuf2).unwrap_or("--exclude");
                 let (v, adv) = long_opt_value(args, i, key);
-                // 7.94 takes an empty list, and says nothing. The port warns:
-                // it is likely a script's unset variable, and it also undoes
-                // an `--exclude` given before it, the last one being used.
-                if v.is_empty() {
-                    cfg.warnings.push(EMPTY_EXCLUDE.to_string());
-                }
                 cfg.exclude = Some(v);
                 consumed_extra = adv;
             }
@@ -1468,7 +1478,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // CLI prints those after `invalid`: they are left to be printed.
             cfg.invalid.truncate(complaints.0);
             cfg.unrecognized.truncate(complaints.1);
-            cfg.warnings.truncate(complaints.2);
             if cfg.unrecognized.is_empty() && hostgroup_ok {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
@@ -1896,6 +1905,11 @@ mod tests {
         // A destination of `-` takes stdout over (`log_open`).
         assert!(cfg(&["-oX", "-"]).stdout_is_null());
         assert!(cfg(&["-oG-"]).stdout_is_null());
+        // So does a name that comes to `-`.
+        let mut c = cfg(&["-oX", "%-", "-oN", "n-%Y"]);
+        c.expand_output_names(0);
+        assert!(c.stdout_is_null());
+        assert_eq!(c.out_normal.as_deref(), Some("n-1970"));
         // An empty one does not: it names a file that cannot be opened.
         assert!(!cfg(&["-oX="]).stdout_is_null());
         assert!(cfg(&["-oN", "-", "-oX", "x.xml"]).stdout_is_null());
@@ -2206,8 +2220,10 @@ mod tests {
         }
         let c = cfg(&["--exclude", "192.0.2.2", "--exclude="]);
         assert_eq!(c.exclude.as_deref(), Some(""));
-        assert_eq!(c.warnings, [EMPTY_EXCLUDE]);
-        assert!(cfg(&["--exclude", "192.0.2.2"]).warnings.is_empty());
+        assert_eq!(c.timing_warnings(), [EMPTY_EXCLUDE]);
+        // Not of one that a later list replaces.
+        let c = cfg(&["--exclude=", "--exclude", "192.0.2.2"]);
+        assert!(c.timing_warnings().is_empty());
     }
 
     /// An empty value is a value, and so is the next word, whatever it looks

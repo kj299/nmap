@@ -1017,7 +1017,10 @@ narrower *rendering* of the same result.
       was not always read as 7.94 reads it.** An empty name for `-oN`, `-oX`
       or `-oG` was standard output; it is now a file that cannot be opened,
       and ends the run before anything is scanned, with 7.94's message, which
-      names the file (any that cannot be opened now does). `--ttl=` and
+      names the file (any that cannot be opened now does). The files are opened
+      in 7.94's order, so an XML file from before is not emptied when the
+      machine one cannot be opened, and a name that expands to `-` (`%-`)
+      is stdout alone, where the report was printed too. `--ttl=` and
       `--version-intensity=` were refused and are now 0, as `atoi` reads
       them. `--exclude=` was refused and now excludes nothing, and a comma at
       the end of its list is let be; an empty exclusion before a comma is
@@ -1028,6 +1031,7 @@ narrower *rendering* of the same result.
       value. Tests: `an_empty_value_is_read_as_7_94_reads_it`,
       `an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec`,
       `an_empty_destination_refuses_to_scan`,
+      `a_name_that_expands_to_a_dash_replaces_the_report`,
       `an_empty_exclusion_list_excludes_nothing_and_says_so`.
 - [ ] `number-options-read-strictly` (`core::options`; ports
       `nmap.cc:678-682`, `:747-752`, `:771-774`) — **Three number options are

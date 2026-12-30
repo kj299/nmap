@@ -208,7 +208,8 @@ async fn main() -> ExitCode {
     // files while it applies the options (`nmap.cc:1534-1546`), before the
     // exclusions are read (`:1752`): a path that cannot be written ends the run
     // before a name is resolved, a script runs or a probe is sent.
-    let mut sinks = match Sinks::open(&cfg, start_epoch) {
+    cfg.expand_output_names(start_epoch);
+    let mut sinks = match Sinks::open(&cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nmap-rs: {e}");
@@ -560,7 +561,6 @@ enum Dest {
 }
 
 impl Dest {
-    /// `dest` is the name with its escapes expanded.
     fn open(dest: &str) -> std::io::Result<Dest> {
         if is_stdout_dest(dest) {
             return Ok(Dest::Stdout);
@@ -603,25 +603,24 @@ struct Sinks {
 }
 
 impl Sinks {
-    /// Open every destination. The strftime escapes are expanded here, against
-    /// the scan's start time, so `-oA scan-%F` and a `-oN scan-%F.txt` in the
-    /// same command cannot disagree about the date, even across midnight.
+    /// Open every destination, in 7.94's order (`nmap.cc:1534-1546`): opening
+    /// one empties it, so those after the first that cannot be opened are left
+    /// as they were.
     ///
     /// # Errors
     /// 7.94's message for the first that cannot be opened (`output.cc:1072`).
-    fn open(cfg: &RunConfig, epoch: i64) -> Result<Sinks, String> {
+    fn open(cfg: &RunConfig) -> Result<Sinks, String> {
         let open = |d: &Option<String>, kind: &str| {
-            let Some(d) = d else { return Ok(None) };
-            let name = expand_dest(d, epoch);
-            Dest::open(&name)
+            let Some(name) = d else { return Ok(None) };
+            Dest::open(name)
                 .map(Some)
                 .map_err(|e| format!("Failed to open {kind} output file {name} for writing: {e}"))
         };
         Ok(Sinks {
             terminal: (!cfg.stdout_is_null()).then_some(Dest::Stdout),
             normal: open(&cfg.out_normal, "normal")?,
-            xml: open(&cfg.out_xml, "XML")?,
             grep: open(&cfg.out_grep, "machine")?,
+            xml: open(&cfg.out_xml, "XML")?,
         })
     }
 
@@ -1876,15 +1875,6 @@ async fn build_excludes(cfg: &RunConfig) -> Result<ExcludeSet, String> {
         }
     }
     Ok(set)
-}
-
-/// Expand a destination's strftime escapes; `-` (stdout) passes through
-/// untouched so it can never become a file named after the clock.
-fn expand_dest(dest: &str, epoch: i64) -> String {
-    if is_stdout_dest(dest) {
-        return dest.to_string();
-    }
-    nmap_core::logfile::expand(dest, epoch)
 }
 
 /// What the script engine reads of the run (`open_nse`, `cnse`).

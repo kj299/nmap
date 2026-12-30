@@ -4815,7 +4815,7 @@
   {
     "name": "empty-value: an empty exclusion list goes unsaid",
     "file": "crates/core/src/options.rs",
-    "old": "                    cfg.warnings.push(EMPTY_EXCLUDE.to_string());\n",
+    "old": "            out.push(EMPTY_EXCLUDE.to_string());\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -4832,22 +4832,21 @@
     ]
   },
   {
-    "name": "empty-value: a missing exclusion list is warned of",
-    "file": "crates/core/src/options.rs",
-    "old": "            cfg.warnings.truncate(complaints.2);\n",
-    "new": "",
+    "name": "empty-value: the XML file is opened before the machine one",
+    "file": "crates/cli/src/main.rs",
+    "old": "            grep: open(&cfg.out_grep, \"machine\")?,\n            xml: open(&cfg.out_xml, \"XML\")?,\n",
+    "new": "            xml: open(&cfg.out_xml, \"XML\")?,\n            grep: open(&cfg.out_grep, \"machine\")?,\n",
     "cmd": [
       "cargo",
       "test",
       "-p",
-      "nmap-core",
-      "--lib",
+      "nmap-cli",
       "--no-fail-fast",
-      "--",
-      "options::"
+      "--test",
+      "output_all"
     ],
     "expect": [
-      "options::tests::an_option_missing_its_value_is_refused"
+      "an_empty_destination_refuses_to_scan"
     ]
   },
   {
@@ -4886,6 +4885,25 @@
     ],
     "expect": [
       "targets::tests::an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec"
+    ]
+  },
+  {
+    "name": "empty-value: names are not expanded before they are asked about",
+    "file": "crates/cli/src/main.rs",
+    "old": "    cfg.expand_output_names(start_epoch);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--no-fail-fast",
+      "--test",
+      "output_all"
+    ],
+    "expect": [
+      "a_name_that_expands_to_a_dash_replaces_the_report",
+      "strftime_escapes_are_expanded_in_every_output_option"
     ]
   }
 ]

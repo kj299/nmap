@@ -406,4 +406,26 @@ fn an_empty_destination_refuses_to_scan() {
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
     }
     assert!(listing(&dir).is_empty());
+
+    // The files are opened normal, machine, XML, so an XML file from before
+    // is not emptied by a run that stops at the machine one.
+    std::fs::write(dir.join("old.xml"), "kept").unwrap();
+    let args = ["-Pn", "-sT", "-p", "1", "127.0.0.1", "-oX", "old.xml"];
+    let (_, stderr, ok) = run_out(&dir, &[&args[..], &["-oG="]].concat());
+    assert!(!ok && stderr.contains("machine output file"), "{stderr}");
+    let kept = std::fs::read_to_string(dir.join("old.xml")).unwrap();
+    assert_eq!(kept, "kept");
+}
+
+/// A name whose escapes come to `-` is stdout, and takes it over, so the XML
+/// has no report mixed into it (`log_open`, `output.cc:1061`).
+#[test]
+fn a_name_that_expands_to_a_dash_replaces_the_report() {
+    let dir = scratch("dash-escape");
+    let args = ["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1", "-oX", "%-"];
+    let (stdout, stderr, ok) = run_out(&dir, &args);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("<?xml"), "{stdout}");
+    assert!(!stdout.contains("Nmap scan report"), "{stdout}");
+    assert!(listing(&dir).is_empty());
 }

@@ -187,3 +187,31 @@ fn scan_types_that_cannot_run_together_are_refused() {
         );
     }
 }
+
+/// A rate that cannot be kept stops the run: dropping it, as the port did,
+/// scans with no limit (`nmap.cc:989-995`, `NmapOps.cc:522-524`).
+#[test]
+fn a_bad_rate_refuses_to_scan() {
+    for (args, says) in [
+        (
+            &["--max-rate", "abc"][..],
+            "Argument to --max-rate must be a positive floating-point number",
+        ),
+        (
+            &["--min-rate=0"],
+            "Argument to --min-rate must be a positive floating-point number",
+        ),
+        (
+            &["--min-rate", "200", "--max-rate", "100"],
+            "--min-rate=200 must be less than or equal to --max-rate=100",
+        ),
+        (&["--max-rate"], "option '--max-rate' requires an argument"),
+    ] {
+        let mut all = vec!["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1"];
+        all.extend(args);
+        let (stdout, stderr, ok) = run(&all);
+        assert!(!ok, "{args:?} must exit non-zero");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+        assert!(!stdout.contains("scan report"), "{args:?}: {stdout}");
+    }
+}

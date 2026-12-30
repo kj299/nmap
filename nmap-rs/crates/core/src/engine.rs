@@ -1334,7 +1334,8 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Build from optional `--min-rate` / `--max-rate` (probes per second). A
-    /// non-positive or non-finite rate is treated as "unset".
+    /// rate that is not above 0 is treated as "unset"; an infinite one, like
+    /// any above a million, is a probe a microsecond.
     pub fn new(min_rate: Option<f64>, max_rate: Option<f64>) -> Self {
         RateLimiter {
             max_rate_add: rate_interval_us(max_rate),
@@ -1387,11 +1388,11 @@ impl RateLimiter {
 }
 
 /// `1e6 / rate` whole µs, the rest dropped as 7.94's `time_t` drops it
-/// (`scan_engine.cc:297-300`), or `0` for an unset / invalid rate. Bounded and
-/// finite by construction, so no truncating cast can wrap.
+/// (`scan_engine.cc:297-300`), or `0` for an unset / invalid rate. Bounded by
+/// construction, so no truncating cast can wrap.
 fn rate_interval_us(rate: Option<f64>) -> i64 {
     match rate {
-        Some(r) if r.is_finite() && r > 0.0 => {
+        Some(r) if r > 0.0 => {
             let us = (1_000_000.0 / r).trunc();
             if us >= i64::MAX as f64 {
                 i64::MAX
@@ -2708,6 +2709,7 @@ mod tests {
         assert_eq!(rate_interval_us(Some(1000.0)), 1000);
         // Absurdly high rate → sub-µs spacing floored to 1 µs, never 0.
         assert_eq!(rate_interval_us(Some(1e12)), 1);
+        assert_eq!(rate_interval_us(Some(f64::INFINITY)), 1);
     }
 
     /// A pass finds each next host without searching from the first: one

@@ -492,14 +492,49 @@ const ALREADY_SATISFIED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Parse a `--min-rate`/`--max-rate` value: a positive, finite probes-per-second
-/// number. Anything else (empty, non-numeric, `<= 0`, NaN) is rejected as `None`
-/// rather than silently treated as a rate.
+/// A `--min-rate`/`--max-rate` value, as 7.94 reads one: `sscanf`'s `%f`, a
+/// 32-bit float, which must be above 0 (`nmap.cc:989-995`). Like `sscanf`, it
+/// reads the number at the head of a longer word, so `100/s` is 100 and `1O0`
+/// is 1. `inf` is a rate too, as fast as can be.
+///
+/// `nan` is refused. 7.94's `<= 0.0` lets it by, and the interval it then
+/// takes from it is undefined (`scan_engine.cc:297-300`).
 fn parse_rate(s: &str) -> Option<f64> {
-    match s.trim().parse::<f64>() {
-        Ok(r) if r.is_finite() && r > 0.0 => Some(r),
-        _ => None,
+    let word = s
+        .trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+        .trim_start_matches(['+', '-'])
+        .to_ascii_lowercase();
+    // `sscanf` cannot back out of a started "infinity" as `strtod` does: `infi`
+    // is no number to it (*measured*).
+    if word.starts_with("infi") && !word.starts_with("infinity") {
+        return None;
     }
+    // Narrowed as C stores it: 1e-46 is 0, and refused.
+    #[allow(clippy::cast_possible_truncation)]
+    let rate = crate::timespec::strtod_value(s) as f32;
+    (rate > 0.0).then_some(f64::from(rate))
+}
+
+/// One `--min-rate` or `--max-rate`, as spelled in `args[i]`: its rate, if it
+/// is one, and how many further arguments it took. One that is not is
+/// refused, with 7.94's message, and so is one with no value: dropping
+/// either would leave the scan without the limit asked for.
+fn rate_option(cfg: &mut RunConfig, args: &[String], i: usize, name: &str) -> (Option<f64>, usize) {
+    let mut buf = String::new();
+    let key = long_flag(&args[i], name, &mut buf).unwrap_or(name);
+    if args[i] == key && args.get(i.saturating_add(1)).is_none() {
+        cfg.invalid
+            .push(format!("option '{key}' requires an argument"));
+        return (None, 0);
+    }
+    let (v, adv) = long_opt_value(args, i, key);
+    let rate = parse_rate(&v);
+    if rate.is_none() {
+        cfg.invalid.push(format!(
+            "Argument to --{name} must be a positive floating-point number"
+        ));
+    }
+    (rate, adv)
 }
 
 /// Increment a level toward the 0..=10 ceiling (nmap's `if (x < 10) x++`).
@@ -647,25 +682,8 @@ fn long_opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
 /// will be searching for C's exact wording, numbers included — the "since April
 /// 2010" time guards and the two `gettoppts` refusals both print a `double`
 /// this way.
-// `exp` comes from log10 of a finite non-zero magnitude, so it is within
-// [-308, 308] and `5 - exp` cannot overflow.
-#[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 pub fn g6(v: f64) -> String {
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    let exp = v.abs().log10().floor() as i32;
-    let s = if (-4..6).contains(&exp) {
-        let decimals = usize::try_from(5 - exp).unwrap_or(0);
-        format!("{v:.decimals$}")
-    } else {
-        format!("{v:.5e}")
-    };
-    if s.contains('.') && !s.contains('e') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
-    }
+    crate::nse::stdlib::strformat::c_g(v, 6)
 }
 
 /// How C phrases the "since April 2010" guard for a given option. Each of the
@@ -1390,23 +1408,11 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 cfg.port_spec = Some(v);
                 consumed_extra = adv;
             }
-            "--min-rate" => {
-                if let Some(next) = args.get(i + 1) {
-                    cfg.min_rate = parse_rate(next);
-                    consumed_extra = 1;
-                }
+            _ if long_flag(s, "min-rate", &mut keybuf).is_some() => {
+                (cfg.min_rate, consumed_extra) = rate_option(&mut cfg, args, i, "min-rate");
             }
-            _ if s.starts_with("--min-rate=") => {
-                cfg.min_rate = parse_rate(&s["--min-rate=".len()..])
-            }
-            "--max-rate" => {
-                if let Some(next) = args.get(i + 1) {
-                    cfg.max_rate = parse_rate(next);
-                    consumed_extra = 1;
-                }
-            }
-            _ if s.starts_with("--max-rate=") => {
-                cfg.max_rate = parse_rate(&s["--max-rate=".len()..])
+            _ if long_flag(s, "max-rate", &mut keybuf).is_some() => {
+                (cfg.max_rate, consumed_extra) = rate_option(&mut cfg, args, i, "max-rate");
             }
             _ if s.starts_with("-v") => apply_v(&mut cfg, &s[2..]),
             _ if s.starts_with("-d") => apply_d(&mut cfg, &s[2..]),
@@ -1422,6 +1428,16 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     // on `--reason`, however it was reached (`-vv`, `-v -v`, `-v2`, `-d2`).
     if cfg.verbose > 1 {
         cfg.reason = true;
+    }
+    // `NmapOps.cc:522-524`.
+    if let (Some(min), Some(max)) = (cfg.min_rate, cfg.max_rate) {
+        if min > max {
+            cfg.invalid.push(format!(
+                "--min-rate={} must be less than or equal to --max-rate={}",
+                g6(min),
+                g6(max)
+            ));
+        }
     }
     if let Some(msg) = scan_types_error(&kinds) {
         cfg.invalid.push(msg);
@@ -1982,13 +1998,115 @@ mod tests {
         assert_eq!((p.min_rate, p.max_rate), (None, None));
     }
 
+    /// Each value *measured* against 7.94 with `--max-rate V -d`, but for
+    /// `nan`, which 7.94 takes and the port refuses.
     #[test]
-    fn min_and_max_rate_parse_separate_attached_and_reject_junk() {
-        assert_eq!(cfg(&["--min-rate", "100"]).min_rate, Some(100.0));
-        assert_eq!(cfg(&["--max-rate=5000"]).max_rate, Some(5000.0));
-        assert_eq!(cfg(&["--min-rate", "0"]).min_rate, None); // non-positive rejected
-        assert_eq!(cfg(&["--max-rate", "abc"]).max_rate, None); // non-numeric rejected
-        assert!(cfg(&["--min-rate"]).unrecognized.is_empty()); // trailing flag: no value, no crash
+    fn a_rate_is_read_as_sscanf_reads_it() {
+        let inf = f64::INFINITY;
+        for (v, want) in [
+            ("100", 100.0),
+            ("5000", 5000.0),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("+5", 5.0),
+            (" 100", 100.0),
+            ("1e3", 1000.0),
+            ("0x10", 16.0),
+            ("0x1p4", 16.0),
+            ("100abc", 100.0),
+            ("100/s", 100.0),
+            ("1O0", 1.0),
+            ("1,5", 1.0),
+            ("1e", 1.0),
+            ("1e+x", 1.0),
+            ("inf", inf),
+            ("INFx", inf),
+            ("infinity", inf),
+            ("1e39", inf),
+            // Stored as a `float`.
+            ("100.0000001", 100.0),
+        ] {
+            for name in ["--min-rate", "--max-rate"] {
+                let c = cfg(&[name, v, "192.0.2.2"]);
+                let got = if name == "--min-rate" {
+                    c.min_rate
+                } else {
+                    c.max_rate
+                };
+                assert_eq!(got, Some(want), "{name} {v:?}");
+                assert!(c.invalid.is_empty(), "{name} {v:?}: {:?}", c.invalid);
+                assert_eq!(c.targets, ["192.0.2.2"]);
+            }
+        }
+    }
+
+    /// A rate that is no rate stops the run, with 7.94's message, rather than
+    /// being dropped and the scan left without it.
+    #[test]
+    fn a_bad_rate_is_refused() {
+        for v in [
+            "abc", "", "0", "-0", "-5", ".", "-", "0x", "na", "in", "infi", "infinit", "-inf",
+            "1e-46", "nan", "nan(1",
+        ] {
+            for name in ["--min-rate", "--max-rate"] {
+                let says = format!("Argument to {name} must be a positive floating-point number");
+                let attached = format!("{name}={v}");
+                for args in [
+                    &[name, v][..],
+                    &[&attached],
+                    &[&attached[1..]],
+                    &[&name[1..], v],
+                ] {
+                    let c = cfg(args);
+                    assert_eq!(c.invalid, [says.as_str()], "{args:?}");
+                    assert_eq!((c.min_rate, c.max_rate), (None, None), "{args:?}");
+                }
+                // The first bad one ends it in C; a good one after does not mend it.
+                assert_eq!(cfg(&[name, v, name, "5"]).invalid, [says.as_str()]);
+            }
+        }
+        for name in ["--min-rate", "--max-rate", "-max-rate"] {
+            let says = format!("option '{name}' requires an argument");
+            assert_eq!(cfg(&["192.0.2.2", name]).invalid, [says]);
+        }
+    }
+
+    /// `NmapOps.cc:522-524`; each message *measured* against 7.94.
+    #[test]
+    fn a_min_rate_above_max_rate_is_refused() {
+        let crossed = |min: &str, max: &str| cfg(&["--max-rate", max, "--min-rate", min]).invalid;
+        for (min, max, says) in [
+            (
+                "200",
+                "100",
+                "--min-rate=200 must be less than or equal to --max-rate=100",
+            ),
+            (
+                "1234567.8",
+                "100000.4",
+                "--min-rate=1.23457e+06 must be less than or equal to --max-rate=100000",
+            ),
+            (
+                "0.00001",
+                "0.000001",
+                "--min-rate=1e-05 must be less than or equal to --max-rate=1e-06",
+            ),
+            (
+                "inf",
+                "5",
+                "--min-rate=inf must be less than or equal to --max-rate=5",
+            ),
+        ] {
+            assert_eq!(crossed(min, max), [says]);
+        }
+        assert!(crossed("100", "100").is_empty());
+        // Equal as the floats C compares.
+        assert!(crossed("100.0000001", "100").is_empty());
+        assert!(crossed("5", "inf").is_empty());
+    }
+
+    #[test]
+    fn output_files_parse_separate_and_attached() {
         assert_eq!(cfg(&["-oX", "out.xml"]).out_xml.as_deref(), Some("out.xml"));
         assert_eq!(cfg(&["-oX-"]).out_xml.as_deref(), Some("-"));
         let c = cfg(&["-oG", "-", "-oN", "n.txt"]);

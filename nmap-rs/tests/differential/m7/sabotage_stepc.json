@@ -4430,5 +4430,158 @@
     "expect": [
       "group::tests::a_ping_not_built_is_given_up"
     ]
+  },
+  {
+    "name": "rate-option: a bad rate is dropped",
+    "file": "crates/core/src/options.rs",
+    "old": "    if rate.is_none() {\n        cfg.invalid.push(",
+    "new": "    if false {\n        cfg.invalid.push(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a missing value is taken as empty",
+    "file": "crates/core/src/options.rs",
+    "old": "if args[i] == key && args.get(i.saturating_add(1)).is_none() {",
+    "new": "if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a crossed pair is let through",
+    "file": "crates/core/src/options.rs",
+    "old": "        if min > max {",
+    "new": "        if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_min_rate_above_max_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: zero is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(",
+    "new": "(rate >= 0.0).then_some(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: nan is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(",
+    "new": "(rate > 0.0 || rate.is_nan()).then_some(",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: infi is a rate",
+    "file": "crates/core/src/options.rs",
+    "old": "if word.starts_with(\"infi\") && !word.starts_with(\"infinity\") {",
+    "new": "if false {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_bad_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: a rate is kept as a double",
+    "file": "crates/core/src/options.rs",
+    "old": "(rate > 0.0).then_some(f64::from(rate))",
+    "new": "(rate > 0.0).then_some(crate::timespec::strtod_value(s))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::a_rate_is_read_as_sscanf_reads_it",
+      "options::tests::a_min_rate_above_max_rate_is_refused"
+    ]
+  },
+  {
+    "name": "rate-option: inf is no rate to the limiter",
+    "file": "crates/core/src/engine.rs",
+    "old": "Some(r) if r > 0.0 => {",
+    "new": "Some(r) if r.is_finite() && r > 0.0 => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::"
+    ],
+    "expect": [
+      "engine::tests::rate_interval_handles_edges"
+    ]
   }
 ]

@@ -3425,6 +3425,48 @@ mod tests {
         out.values().map(|v| v.1).collect()
     }
 
+    /// Each probe takes the IP ID after the last one's.
+    #[test]
+    fn each_probe_takes_the_next_ip_id() {
+        let kind = SynKind { seqmask: 1 };
+        let mut wire = wire_of(&kind, MockSender::default());
+        let mut rate = RateLimiter::new(None, None);
+        for port in [80, 81] {
+            let target = Ipv4Addr::new(127, 0, 0, 2);
+            assert!(wire.send(target, port, 0, &mut rate, Instant::now()));
+        }
+        let sent = wire.sender.sent.lock().unwrap();
+        let ids: Vec<_> = sent.iter().map(|p| (p[4], p[5])).collect();
+        assert_eq!(ids, [(0, 1), (0, 2)]);
+    }
+
+    /// A ping that cannot be built goes unanswered: nothing of it is left
+    /// outstanding or in flight, a host's or the group's.
+    #[test]
+    fn a_ping_not_built_is_given_up() {
+        let (mut ctxs, mut group) = due_a_ping(0);
+        ctxs[0].timed_out = true;
+        group.host_finished(0, 60);
+        let before = (group.in_flight(), ctxs[1].sched.in_flight());
+        let mut wire = wire_of(&Packets(0), MockSender::default());
+        let mut out = HashMap::new();
+        send_pings(
+            &mut wire,
+            &mut ctxs,
+            &mut group,
+            &mut RateLimiter::new(None, None),
+            &mut out,
+            &mut 0,
+            10,
+            five_seconds_in(),
+        );
+        assert!(out.is_empty());
+        assert_eq!((group.in_flight(), ctxs[1].sched.in_flight()), before);
+        // Both were offered: neither is due again at once.
+        assert_eq!(ctxs[1].sched.take_ping(5_000_001, &group, false), None);
+        assert_eq!(group.take_global_ping(5_000_001), None);
+    }
+
     /// The rates hold for the hosts' timing pings (`doAnyPings` passes
     /// `gstats->sendOK`, `scan_engine.cc:2340-2351`): with two due,
     /// `--max-rate` lets one go and counts it; `--min-rate` behind sends
@@ -3586,9 +3628,10 @@ mod tests {
         }
     }
 
-    /// `--min-rate` drives a raw scan past its scan delay, at its pace: at
-    /// 100 a second, five ports a minute apart by the delay go within the
-    /// second, and send `n` (from 0) no sooner than 10 ms times `n`.
+    /// `--min-rate` drives a raw scan past its scan delay, but not faster
+    /// than it asks: at 100 a second, five ports a minute apart by the delay
+    /// go within seconds, and send `n` (from 0) no sooner than 10 ms times
+    /// `n`.
     #[cfg_attr(
         miri,
         ignore = "spawns a capture thread; miri cannot run real threads/time"

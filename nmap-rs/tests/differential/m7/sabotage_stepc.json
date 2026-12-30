@@ -4370,5 +4370,65 @@
     "expect": [
       "engine::tests::a_rate_interval_drops_its_fraction"
     ]
+  },
+  {
+    "name": "raw-send: every probe has the same IP ID",
+    "file": "crates/sys/src/group.rs",
+    "old": "        self.ipid = self.ipid.wrapping_add(1);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::each_probe_takes_the_next_ip_id"
+    ]
+  },
+  {
+    "name": "raw-send: a host ping not built stays in flight",
+    "file": "crates/sys/src/group.rs",
+    "old": "            ctx.sched.on_ping_timeout(now, now);\n            group.on_ping_timeout(now, now);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_ping_not_built_is_given_up"
+    ]
+  },
+  {
+    "name": "raw-send: a global ping not built stays in flight",
+    "file": "crates/sys/src/group.rs",
+    "old": "    } else {\n        group.on_global_ping_timeout(now, now);\n    }\n",
+    "new": "    }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests"
+    ],
+    "expect": [
+      "group::tests::a_ping_not_built_is_given_up"
+    ]
   }
 ]

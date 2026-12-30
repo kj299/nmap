@@ -517,16 +517,11 @@ fn parse_rate(s: &str) -> Option<f64> {
 
 /// One `--min-rate` or `--max-rate`, as spelled in `args[i]`: its rate, if it
 /// is one, and how many further arguments it took. One that is not is
-/// refused, with 7.94's message, and so is one with no value: dropping
-/// either would leave the scan without the limit asked for.
+/// refused, with 7.94's message: dropping it would leave the scan without the
+/// limit asked for.
 fn rate_option(cfg: &mut RunConfig, args: &[String], i: usize, name: &str) -> (Option<f64>, usize) {
     let mut buf = String::new();
     let key = long_flag(&args[i], name, &mut buf).unwrap_or(name);
-    if args[i] == key && args.get(i.saturating_add(1)).is_none() {
-        cfg.invalid
-            .push(format!("option '{key}' requires an argument"));
-        return (None, 0);
-    }
     let (v, adv) = long_opt_value(args, i, key);
     let rate = parse_rate(&v);
     if rate.is_none() {
@@ -625,6 +620,10 @@ fn apply_d(cfg: &mut RunConfig, rest: &str) {
 /// The value for an option that takes an argument, supporting both the attached
 /// (`-p22`, `-oXfile`) and separate (`-p 22`, `-oX file`) forms. Returns the
 /// value and how many *extra* argv entries were consumed (0 or 1).
+///
+/// With no value there, it is empty and still counted, which puts the parser
+/// past the last argument: how [`parse_args`] knows to refuse the option
+/// ([`missing_value`]).
 fn opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
     let s = &args[i];
     if s.len() > prefix.len() {
@@ -632,7 +631,19 @@ fn opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
     } else if let Some(next) = args.get(i.saturating_add(1)) {
         (next.clone(), 1) // separate
     } else {
-        (String::new(), 0) // missing value — treated as empty
+        (String::new(), 1) // missing
+    }
+}
+
+/// What getopt says of `arg`, an option given last without the value it takes
+/// (*measured* against 7.94, which then quits: `case '?'`, `nmap.cc:653`).
+/// Only a single letter is a short option to it; `-oN` and `-iL` are long.
+fn missing_value(arg: &str) -> String {
+    match arg.strip_prefix('-') {
+        Some(letter) if letter.len() == 1 => {
+            format!("option requires an argument -- '{letter}'")
+        }
+        _ => format!("option '{arg}' requires an argument"),
     }
 }
 
@@ -872,6 +883,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     while i < args.len() {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
+        let complaints = (cfg.invalid.len(), cfg.unrecognized.len());
+        let hostgroup_ok = cfg.hostgroup_fatal.is_none();
         match s {
             "--version" => cfg.show_version = true,
             "-h" | "--help" => cfg.show_help = true,
@@ -1423,6 +1436,20 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ => cfg.targets.push(s.to_string()),
         }
         i += 1 + consumed_extra;
+        if i > args.len() {
+            // This last option's value is missing: say that, not what its
+            // handler made of an empty one, and leave it at that, as getopt
+            // ends the run here. But 7.94 would have quit at an earlier option
+            // it did not know, or a host group bound it could not use, and the
+            // CLI prints those after `invalid`: they are left to be printed.
+            cfg.invalid.truncate(complaints.0);
+            cfg.unrecognized.truncate(complaints.1);
+            if cfg.unrecognized.is_empty() && hostgroup_ok {
+                cfg.hostgroup_fatal = None;
+                cfg.invalid.push(missing_value(s));
+            }
+            return cfg;
+        }
     }
     // After every option, as `nmap.cc:1550` does: verbosity 2 or more turns
     // on `--reason`, however it was reached (`-vv`, `-v -v`, `-v2`, `-d2`).
@@ -2065,9 +2092,91 @@ mod tests {
                 assert_eq!(cfg(&[name, v, name, "5"]).invalid, [says.as_str()]);
             }
         }
-        for name in ["--min-rate", "--max-rate", "-max-rate"] {
-            let says = format!("option '{name}' requires an argument");
-            assert_eq!(cfg(&["192.0.2.2", name]).invalid, [says]);
+    }
+
+    /// Every option of the port's that takes a value is refused when given last without
+    /// one, with getopt's message and no other; each *measured* against 7.94.
+    #[test]
+    fn an_option_missing_its_value_is_refused() {
+        let refused = |arg: &str, says: String| {
+            let c = cfg(&["192.0.2.2", arg]);
+            assert_eq!(c.invalid, [says], "{arg}");
+            assert!(c.unrecognized.is_empty(), "{arg}: {:?}", c.unrecognized);
+            assert!(c.warnings.is_empty(), "{arg}: {:?}", c.warnings);
+        };
+        for name in [
+            "datadir",
+            "exclude",
+            "exclude-ports",
+            "excludefile",
+            "host-timeout",
+            "initial-rtt-timeout",
+            "max-hostgroup",
+            "max-os-tries",
+            "max-parallelism",
+            "max-rate",
+            "max-retries",
+            "max-rtt-timeout",
+            "max-scan-delay",
+            "min-hostgroup",
+            "min-parallelism",
+            "min-rate",
+            "min-rtt-timeout",
+            "port-ratio",
+            "scan-delay",
+            "script",
+            "script-args",
+            "script-args-file",
+            "script-timeout",
+            "top-ports",
+            "ttl",
+            "version-intensity",
+            "iL",
+            "oA",
+            "oG",
+            "oN",
+            "oX",
+        ] {
+            let long = format!("--{name}");
+            refused(&long, format!("option '{long}' requires an argument"));
+            // The port knows these two after two dashes only.
+            if !matches!(name, "max-os-tries" | "version-intensity") {
+                let one = &long[1..];
+                refused(one, format!("option '{one}' requires an argument"));
+            }
+        }
+        for letter in ["M", "S", "T", "p"] {
+            refused(
+                &format!("-{letter}"),
+                format!("option requires an argument -- '{letter}'"),
+            );
+        }
+        // What an earlier option had wrong is what is said, or said first.
+        let c = cfg(&["--bogus", "--ttl"]);
+        assert_eq!((c.invalid.len(), c.unrecognized.len()), (0, 1));
+        let c = cfg(&["--max-hostgroup", "1", "--min-hostgroup", "5", "--ttl"]);
+        assert!(c.invalid.is_empty() && c.hostgroup_error().is_some());
+        // The checks made after every option are not reached.
+        assert_eq!(cfg(&["-sT", "-sS", "--ttl"]).invalid.len(), 1);
+        let c = cfg(&["--max-rate", "abc", "--ttl"]);
+        assert_eq!(c.invalid.len(), 2);
+        assert_eq!(c.invalid[1], "option '--ttl' requires an argument");
+    }
+
+    /// An empty value is a value, and so is the next word, whatever it looks
+    /// like (*measured*).
+    #[test]
+    fn an_empty_or_odd_value_is_not_a_missing_one() {
+        for args in [
+            &["--max-retries="][..],
+            &["--max-retries", ""],
+            &["--max-retries", "-h"],
+            &["--script="],
+            &["--datadir="],
+        ] {
+            let c = cfg(args);
+            assert!(c.invalid.is_empty(), "{args:?}: {:?}", c.invalid);
+            assert!(!c.show_help, "{args:?}");
         }
     }
 

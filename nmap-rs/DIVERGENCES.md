@@ -1010,6 +1010,12 @@ narrower *rendering* of the same result.
       `max_rate_paces_a_raw_scan`, `min_rate_drives_a_raw_scan`,
       `a_raw_wait_ends_when_max_rate_lets_go`,
       `min_and_max_rate_reach_the_timing_params`.
+- [ ] `empty-value-read-differently` (`core::options`) — **An empty value,
+      given as `--opt=` or `""`, is not always read as 7.94 reads it.** An
+      empty name for `-oN`, `-oX` or `-oG` is standard output to the port,
+      where 7.94 fails to open it and quits; `--ttl=`, `--version-intensity=`
+      and `--exclude=` are refused by the port, where 7.94 runs. *Measured*.
+      Found in review of `missing-option-value-not-refused`. Open.
 - [ ] `nd-ping-ignores-rate` (`sys::ndp::resolve_many`; ports
       `GroupScanStats::sendOK`, `scan_engine.cc:346-372`) — **`--max-rate`
       does not hold for IPv6 neighbor discovery.** 7.94's ND ping is an
@@ -1036,15 +1042,22 @@ narrower *rendering* of the same result.
       other one, as the port rounds twice.
       Tests: `a_rate_is_read_as_sscanf_reads_it`, `a_bad_rate_is_refused`,
       `a_min_rate_above_max_rate_is_refused`, `a_bad_rate_refuses_to_scan`.
-- [ ] `missing-option-value-not-refused` (`core::options`; ports `nmap.cc:653`,
-      getopt's `case '?'`) — **Some options given last, with no value, are
-      taken with an empty one, and the scan runs.** 7.94 says "option
-      '--max-retries' requires an argument" and quits. *Measured* on the
-      port: `--max-retries` (then 0), `--min-hostgroup`, `--datadir`, `-oN`,
-      `-oX`, `-oG`, `-oA` (then files named `.nmap`, `.gnmap` and `.xml`),
-      `--script`, `--script-args` and `--script-args-file`. The others that
-      take a value refuse the empty one, or are not known. Found while
-      closing `rate-options-not-refused`. Open.
+- [x] `missing-option-value-not-refused` (`core::options`; ports `nmap.cc:653`,
+      getopt's `case '?'`) — **Some options given last, with no value, were
+      taken with an empty one, and the scan ran**: `--max-retries` (then 0),
+      `--min-hostgroup`, `--datadir`, `-oN`, `-oX`, `-oG`, `-oA` (then files
+      named `.nmap`, `.gnmap` and `.xml`), `--script`, `--script-args` and
+      `--script-args-file`. Others refused the empty value, but as a bad one.
+      Now every such option the port has is refused without it, in one place
+      in `parse_args`, with getopt's message ("option '--max-retries' requires
+      an argument", "option requires an argument -- 'p'"), unless an earlier
+      option already ends the run. `--max-retries=`, `--script=` and
+      `--datadir=`, whose value is given but empty, still run, as in 7.94.
+      *Measured*
+      against 7.94 for each option in the test. Tests:
+      `an_option_missing_its_value_is_refused`,
+      `an_empty_or_odd_value_is_not_a_missing_one`,
+      `an_option_missing_its_value_refuses_to_scan`.
 - [ ] `reason-ttl-normal-output` (`core::output`; ports `output.cc:666-671`,
       `:731-735`, `:1457-1458`) — **`--reason` does not print the reply's
       TTL.** 7.94 prints "port-unreach ttl 64" in a port's REASON column,

@@ -1033,14 +1033,20 @@ narrower *rendering* of the same result.
       `an_empty_destination_refuses_to_scan`,
       `a_name_that_expands_to_a_dash_replaces_the_report`,
       `an_empty_exclusion_list_excludes_nothing_and_says_so`.
-- [ ] `number-options-read-strictly` (`core::options`; ports
-      `nmap.cc:678-682`, `:747-752`, `:771-774`) — **Three number options are
-      not read or bounded as 7.94 does.** `--version-intensity 12` runs as 9
-      and `--max-os-tries 60` is taken, where 7.94 refuses both (0 to 9, 1 to
-      50). The other way, `--ttl abc`, `--ttl 5x`, `--version-intensity abc`
-      and `--max-os-tries 3x` are refused, where `atoi` reads 0, 5, 0 and 3;
-      for `--ttl` that is on purpose. *Measured*. Found while closing
-      `empty-value-read-differently`. Open.
+- [x] `number-options-read-strictly` (`core::options`; ports
+      `nmap.cc:678-682`, `:747-752`, `:771-774`) — **Three number options were
+      not read or bounded as 7.94 does.** `--version-intensity 12` ran as 9
+      and `--max-os-tries 60` was taken; both are now refused, with 7.94's
+      messages (0 to 9, 1 to 50), as is what was called an unknown option
+      (`--max-os-tries 0`). Both are read with `atoi`, so
+      `--max-os-tries 3x` is 3 and `--version-intensity abc` is 0, and both
+      are known after a single dash too. One difference is kept on purpose:
+      `--ttl abc` and `--ttl 5x`, which `atoi` reads as 0 and 5, are refused,
+      now with 7.94's message for a TTL out of range, since a TTL nobody
+      wrote decides how far the probes go. *Measured* for each value in the
+      tests. Tests: `max_os_tries_rejects_a_count_that_would_scan_nothing`,
+      `version_intensity_is_read_and_bounded_as_7_94_does`,
+      `an_out_of_range_or_junk_ttl_is_refused_not_coerced`.
 - [ ] `nd-ping-ignores-rate` (`sys::ndp::resolve_many`; ports
       `GroupScanStats::sendOK`, `scan_engine.cc:346-372`) — **`--max-rate`
       does not hold for IPv6 neighbor discovery.** 7.94's ND ping is an

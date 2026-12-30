@@ -265,12 +265,12 @@ fn an_unwritable_output_fails_before_anything_runs() {
         "127.0.0.1",
     ]);
     assert!(
-        !ok2 && err2.contains("failed to open output") && !err2.contains("NSE"),
+        !ok2 && err2.contains("Failed to open ") && !err2.contains("NSE"),
         "{err2}"
     );
     let took = started.elapsed();
     assert!(!ok, "{err}");
-    assert!(err.contains("failed to open output"), "{err}");
+    assert!(err.contains("Failed to open "), "{err}");
     assert!(
         !err.contains("NSE"),
         "the script engine started first: {err}"

@@ -211,7 +211,7 @@ async fn main() -> ExitCode {
     let mut sinks = match Sinks::open(&cfg, start_epoch) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nmap-rs: failed to open output: {e}");
+            eprintln!("nmap-rs: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -560,9 +560,9 @@ enum Dest {
 }
 
 impl Dest {
-    fn open(dest: &str, epoch: i64) -> std::io::Result<Dest> {
-        let dest = expand_dest(dest, epoch);
-        if is_stdout_dest(&dest) {
+    /// `dest` is the name with its escapes expanded.
+    fn open(dest: &str) -> std::io::Result<Dest> {
+        if is_stdout_dest(dest) {
             return Ok(Dest::Stdout);
         }
         Ok(Dest::File(std::io::BufWriter::new(std::fs::File::create(
@@ -606,13 +606,22 @@ impl Sinks {
     /// Open every destination. The strftime escapes are expanded here, against
     /// the scan's start time, so `-oA scan-%F` and a `-oN scan-%F.txt` in the
     /// same command cannot disagree about the date, even across midnight.
-    fn open(cfg: &RunConfig, epoch: i64) -> std::io::Result<Sinks> {
-        let open = |d: &Option<String>| d.as_deref().map(|d| Dest::open(d, epoch)).transpose();
+    ///
+    /// # Errors
+    /// 7.94's message for the first that cannot be opened (`output.cc:1072`).
+    fn open(cfg: &RunConfig, epoch: i64) -> Result<Sinks, String> {
+        let open = |d: &Option<String>, kind: &str| {
+            let Some(d) = d else { return Ok(None) };
+            let name = expand_dest(d, epoch);
+            Dest::open(&name)
+                .map(Some)
+                .map_err(|e| format!("Failed to open {kind} output file {name} for writing: {e}"))
+        };
         Ok(Sinks {
             terminal: (!cfg.stdout_is_null()).then_some(Dest::Stdout),
-            normal: open(&cfg.out_normal)?,
-            xml: open(&cfg.out_xml)?,
-            grep: open(&cfg.out_grep)?,
+            normal: open(&cfg.out_normal, "normal")?,
+            xml: open(&cfg.out_xml, "XML")?,
+            grep: open(&cfg.out_grep, "machine")?,
         })
     }
 

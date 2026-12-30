@@ -4754,5 +4754,138 @@
     "expect": [
       "options::tests::an_option_missing_its_value_is_refused"
     ]
+  },
+  {
+    "name": "empty-value: an empty destination is stdout",
+    "file": "crates/core/src/options.rs",
+    "old": "    dest == \"-\"\n",
+    "new": "    dest == \"-\" || dest.is_empty()\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::stdout_is_null_after_v0_or_a_stdout_destination"
+    ]
+  },
+  {
+    "name": "empty-value: an empty ttl is refused",
+    "file": "crates/core/src/options.rs",
+    "old": "empty_is_0(&v).parse::<u8>()",
+    "new": "v.trim().parse::<u8>()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: an empty intensity is refused",
+    "file": "crates/core/src/options.rs",
+    "old": "leading_int_0_9(empty_is_0(&v))",
+    "new": "leading_int_0_9(&v)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: an empty exclusion list goes unsaid",
+    "file": "crates/core/src/options.rs",
+    "old": "                    cfg.warnings.push(EMPTY_EXCLUDE.to_string());\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_empty_value_is_read_as_7_94_reads_it"
+    ]
+  },
+  {
+    "name": "empty-value: a missing exclusion list is warned of",
+    "file": "crates/core/src/options.rs",
+    "old": "            cfg.warnings.truncate(complaints.2);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_missing_its_value_is_refused"
+    ]
+  },
+  {
+    "name": "empty-value: a comma at the end starts an exclusion",
+    "file": "crates/core/src/targets.rs",
+    "old": "s.split_terminator(',')",
+    "new": "s.split(',')",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "targets::"
+    ],
+    "expect": [
+      "targets::tests::an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec"
+    ]
+  },
+  {
+    "name": "empty-value: an empty exclusion is passed over",
+    "file": "crates/core/src/targets.rs",
+    "old": "s.split_terminator(',')",
+    "new": "s.split(',').filter(|x| !x.is_empty())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "targets::"
+    ],
+    "expect": [
+      "targets::tests::an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec"
+    ]
   }
 ]

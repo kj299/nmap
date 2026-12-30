@@ -1010,12 +1010,33 @@ narrower *rendering* of the same result.
       `max_rate_paces_a_raw_scan`, `min_rate_drives_a_raw_scan`,
       `a_raw_wait_ends_when_max_rate_lets_go`,
       `min_and_max_rate_reach_the_timing_params`.
-- [ ] `empty-value-read-differently` (`core::options`) — **An empty value,
-      given as `--opt=` or `""`, is not always read as 7.94 reads it.** An
-      empty name for `-oN`, `-oX` or `-oG` is standard output to the port,
-      where 7.94 fails to open it and quits; `--ttl=`, `--version-intensity=`
-      and `--exclude=` are refused by the port, where 7.94 runs. *Measured*.
-      Found in review of `missing-option-value-not-refused`. Open.
+- [x] `empty-value-read-differently` (`core::options`,
+      `core::targets::exclude_specs`, `cli::Sinks::open`; ports
+      `output.cc:1051-1076`, `nmap.cc:747-752`, `:771-774`,
+      `targets.cc:206-226`) — **An empty value, given as `--opt=` or `""`,
+      was not always read as 7.94 reads it.** An empty name for `-oN`, `-oX`
+      or `-oG` was standard output; it is now a file that cannot be opened,
+      and ends the run before anything is scanned, with 7.94's message, which
+      names the file (any that cannot be opened now does). `--ttl=` and
+      `--version-intensity=` were refused and are now 0, as `atoi` reads
+      them. `--exclude=` was refused and now excludes nothing, and a comma at
+      the end of its list is let be; an empty exclusion before a comma is
+      still refused, as in 7.94. One difference is kept on purpose: the port
+      warns that an empty `--exclude` excludes nothing, where 7.94 is silent,
+      since it is likely a script's unset variable and undoes an `--exclude`
+      before it. *Measured* over every option the port has that takes a
+      value. Tests: `an_empty_value_is_read_as_7_94_reads_it`,
+      `an_empty_exclude_list_or_a_comma_at_its_end_is_no_spec`,
+      `an_empty_destination_refuses_to_scan`,
+      `an_empty_exclusion_list_excludes_nothing_and_says_so`.
+- [ ] `number-options-read-strictly` (`core::options`; ports
+      `nmap.cc:678-682`, `:747-752`, `:771-774`) — **Three number options are
+      not read or bounded as 7.94 does.** `--version-intensity 12` runs as 9
+      and `--max-os-tries 60` is taken, where 7.94 refuses both (0 to 9, 1 to
+      50). The other way, `--ttl abc`, `--ttl 5x`, `--version-intensity abc`
+      and `--max-os-tries 3x` are refused, where `atoi` reads 0, 5, 0 and 3;
+      for `--ttl` that is on purpose. *Measured*. Found while closing
+      `empty-value-read-differently`. Open.
 - [ ] `nd-ping-ignores-rate` (`sys::ndp::resolve_many`; ports
       `GroupScanStats::sendOK`, `scan_engine.cc:346-372`) — **`--max-rate`
       does not hold for IPv6 neighbor discovery.** 7.94's ND ping is an

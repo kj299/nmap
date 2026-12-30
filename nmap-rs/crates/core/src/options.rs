@@ -559,6 +559,15 @@ fn leading_level(rest: &str) -> Option<u8> {
     Some(u8::try_from(n.min(u32::from(MAX_LEVEL))).unwrap_or(MAX_LEVEL))
 }
 
+/// A number's text less the space around it, or `0` if that leaves nothing:
+/// what C's `atoi` makes of an empty value (`--ttl=`, *measured*).
+fn empty_is_0(v: &str) -> &str {
+    match v.trim() {
+        "" => "0",
+        t => t,
+    }
+}
+
 /// Parse a `--version-intensity` value: leading decimal digits, clamped to the
 /// nmap-legal `0..=9`. `None` if it does not start with a digit.
 fn leading_int_0_9(s: &str) -> Option<u8> {
@@ -842,6 +851,9 @@ fn parse_timing_template(cfg: &mut RunConfig, raw: &str) {
     }
 }
 
+/// The warning for an `--exclude` with nothing in it.
+const EMPTY_EXCLUDE: &str = "Warning: --exclude was given an empty list, so it excludes nothing.";
+
 /// One `-oN`/`-oX`/`-oG` argument: refuse it, or keep it for the CLI to expand.
 ///
 /// The strftime escapes are expanded by the CLI, not here, because expanding
@@ -852,9 +864,10 @@ fn parse_timing_template(cfg: &mut RunConfig, raw: &str) {
 ///
 /// A refusal is recorded and the destination left unset, so the CLI reports it
 /// and exits rather than writing to a name the operator did not intend.
-/// Whether an output destination is stdout: `-`, or empty.
+/// Whether an output destination is stdout: `-` and no other (`log_open`,
+/// `output.cc:1061`). An empty one is a file that cannot be opened.
 pub fn is_stdout_dest(dest: &str) -> bool {
-    dest == "-" || dest.is_empty()
+    dest == "-"
 }
 
 fn output_file(invalid: &mut Vec<String>, raw: &str, option: &str) -> Option<String> {
@@ -883,7 +896,11 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     while i < args.len() {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
-        let complaints = (cfg.invalid.len(), cfg.unrecognized.len());
+        let complaints = (
+            cfg.invalid.len(),
+            cfg.unrecognized.len(),
+            cfg.warnings.len(),
+        );
         let hostgroup_ok = cfg.hostgroup_fatal.is_none();
         match s {
             "--version" => cfg.show_version = true,
@@ -1283,7 +1300,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let (v, adv) = opt_value(args, i, "--version-intensity");
                 // Long-option attached form is `--version-intensity=N`; drop the `=`.
                 let v = v.strip_prefix('=').map(str::to_string).unwrap_or(v);
-                if let Some(n) = leading_int_0_9(&v) {
+                if let Some(n) = leading_int_0_9(empty_is_0(&v)) {
                     cfg.version_intensity = n;
                 } else {
                     cfg.unrecognized.push(format!("--version-intensity {v}"));
@@ -1309,7 +1326,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 // `u8` IS the 0..=255 check C spells with `atoi` + `fatal`:
                 // "256", "999" and "-1" all fail to parse and are recorded as
                 // unrecognized, which the fail-closed gate turns into a refusal.
-                match v.trim().parse::<u8>() {
+                // An empty value is no junk but nothing, and 0 as in C.
+                match empty_is_0(&v).parse::<u8>() {
                     Ok(n) => cfg.ttl = Some(n),
                     Err(_) => cfg.unrecognized.push(format!("--ttl {v}")),
                 }
@@ -1342,6 +1360,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ if long_flag(s, "exclude", &mut keybuf).is_some() => {
                 let key = long_flag(s, "exclude", &mut keybuf2).unwrap_or("--exclude");
                 let (v, adv) = long_opt_value(args, i, key);
+                // 7.94 takes an empty list, and says nothing. The port warns:
+                // it is likely a script's unset variable, and it also undoes
+                // an `--exclude` given before it, the last one being used.
+                if v.is_empty() {
+                    cfg.warnings.push(EMPTY_EXCLUDE.to_string());
+                }
                 cfg.exclude = Some(v);
                 consumed_extra = adv;
             }
@@ -1444,6 +1468,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // CLI prints those after `invalid`: they are left to be printed.
             cfg.invalid.truncate(complaints.0);
             cfg.unrecognized.truncate(complaints.1);
+            cfg.warnings.truncate(complaints.2);
             if cfg.unrecognized.is_empty() && hostgroup_ok {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
@@ -1871,6 +1896,8 @@ mod tests {
         // A destination of `-` takes stdout over (`log_open`).
         assert!(cfg(&["-oX", "-"]).stdout_is_null());
         assert!(cfg(&["-oG-"]).stdout_is_null());
+        // An empty one does not: it names a file that cannot be opened.
+        assert!(!cfg(&["-oX="]).stdout_is_null());
         assert!(cfg(&["-oN", "-", "-oX", "x.xml"]).stdout_is_null());
         // `-v0` discards it, and a later `-v` does not restore it; `-d0` and
         // a non-zero `-vN` do not discard it.
@@ -2161,6 +2188,26 @@ mod tests {
         let c = cfg(&["--max-rate", "abc", "--ttl"]);
         assert_eq!(c.invalid.len(), 2);
         assert_eq!(c.invalid[1], "option '--ttl' requires an argument");
+    }
+
+    /// An empty value is `atoi`'s 0 to the options that read a number, and no
+    /// exclusion to `--exclude`, which the port warns of; each *measured*.
+    #[test]
+    fn an_empty_value_is_read_as_7_94_reads_it() {
+        for args in [&["--ttl="][..], &["--ttl", ""], &["--ttl", " "]] {
+            let c = cfg(args);
+            assert_eq!(c.ttl, Some(0), "{args:?}");
+            assert!(c.unrecognized.is_empty(), "{args:?}");
+        }
+        for args in [&["--version-intensity="][..], &["--version-intensity", ""]] {
+            let c = cfg(args);
+            assert_eq!(c.version_intensity, 0, "{args:?}");
+            assert!(c.unrecognized.is_empty(), "{args:?}");
+        }
+        let c = cfg(&["--exclude", "192.0.2.2", "--exclude="]);
+        assert_eq!(c.exclude.as_deref(), Some(""));
+        assert_eq!(c.warnings, [EMPTY_EXCLUDE]);
+        assert!(cfg(&["--exclude", "192.0.2.2"]).warnings.is_empty());
     }
 
     /// An empty value is a value, and so is the next word, whatever it looks
@@ -2544,7 +2591,7 @@ mod tests {
     /// of the same rule.
     #[test]
     fn an_out_of_range_or_junk_ttl_is_refused_not_coerced() {
-        for bad in ["256", "999", "-1", "abc", "", "7x"] {
+        for bad in ["256", "999", "-1", "abc", "7x"] {
             let c = cfg(&["--ttl", bad, "-sS", "127.0.0.1"]);
             assert_eq!(c.ttl, None, "--ttl {bad} must not produce a value");
             assert_eq!(

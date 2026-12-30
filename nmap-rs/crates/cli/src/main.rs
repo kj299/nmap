@@ -756,18 +756,17 @@ async fn run_scan(
             ..Default::default()
         },
         ScanKind::Connect => {
-            connect_scan(ips, &connect_cfg(cfg, ports, template, params, max_par)).await
+            connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
         }
         ScanKind::Syn => {
-            syn_or_fallback(once, cfg, ips, ports, template, params, max_par, overrides).await
+            syn_or_fallback(once, ips, ports, template, params, max_par, overrides).await
         }
         ScanKind::Udp => {
-            udp_or_fallback(once, cfg, ips, ports, template, params, max_par, overrides).await
+            udp_or_fallback(once, ips, ports, template, params, max_par, overrides).await
         }
         ScanKind::Ack => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -781,7 +780,6 @@ async fn run_scan(
         ScanKind::Window => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -795,7 +793,6 @@ async fn run_scan(
         ScanKind::Maimon => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -809,7 +806,6 @@ async fn run_scan(
         ScanKind::Fin => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -823,7 +819,6 @@ async fn run_scan(
         ScanKind::Null => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -837,7 +832,6 @@ async fn run_scan(
         ScanKind::Xmas => {
             flag_or_fallback(
                 once,
-                cfg,
                 ips,
                 ports,
                 template,
@@ -851,9 +845,8 @@ async fn run_scan(
     }
 }
 
-/// Assemble a connect-scan config from the run config and resolved ports.
+/// Assemble a connect-scan config from the resolved ports and timing.
 fn connect_cfg(
-    cfg: &RunConfig,
     ports: &[u16],
     template: TimingTemplate,
     params: TimingParams,
@@ -867,8 +860,6 @@ fn connect_cfg(
         // silently dropped --max-rtt-timeout, --max-retries and --scan-delay.
         params,
         max_parallelism: max_par,
-        min_rate: cfg.min_rate,
-        max_rate: cfg.max_rate,
     }
 }
 
@@ -894,7 +885,6 @@ fn exit_if_capture_failed(e: &std::io::Error) {
 #[allow(clippy::too_many_arguments)]
 async fn syn_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -902,7 +892,7 @@ async fn syn_or_fallback(
     max_par: usize,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(cfg, ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -932,7 +922,6 @@ async fn syn_or_fallback(
 #[allow(clippy::too_many_arguments)]
 async fn syn_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -944,7 +933,7 @@ async fn syn_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(cfg, ports, template, params, max_par)).await
+    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
 }
 
 /// Run a `-sU` UDP scan, falling back to a connect scan on missing privilege or setup
@@ -954,7 +943,6 @@ async fn syn_or_fallback(
 #[allow(clippy::too_many_arguments)]
 async fn udp_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -962,7 +950,7 @@ async fn udp_or_fallback(
     max_par: usize,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(cfg, ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -1035,7 +1023,6 @@ fn udp_payloads() -> nmap_core::payload::UdpPayloads {
 #[allow(clippy::too_many_arguments)]
 async fn udp_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -1047,7 +1034,7 @@ async fn udp_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a TCP connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(cfg, ports, template, params, max_par)).await
+    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
 }
 
 /// Run a stateless TCP flag scan (`-sA`/`-sW`/`-sM`/`-sF`/`-sN`/`-sX`), falling back to
@@ -1059,7 +1046,6 @@ async fn udp_or_fallback(
 #[cfg(feature = "pcap")]
 async fn flag_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -1068,7 +1054,7 @@ async fn flag_or_fallback(
     scan: nmap_core::classify::ScanType,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(cfg, ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -1100,7 +1086,6 @@ async fn flag_or_fallback(
 #[allow(clippy::too_many_arguments)]
 async fn flag_or_fallback(
     once: &RunOnce,
-    cfg: &RunConfig,
     ips: &[IpAddr],
     ports: &[u16],
     template: TimingTemplate,
@@ -1113,7 +1098,7 @@ async fn flag_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a TCP connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(cfg, ports, template, params, max_par)).await
+    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
 }
 
 /// Run `-sV` over every open TCP port and merge the results back into `results`.

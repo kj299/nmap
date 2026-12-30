@@ -1386,12 +1386,13 @@ impl RateLimiter {
     }
 }
 
-/// `1e6 / rate` µs as an `i64`, or `0` for an unset / invalid rate. Bounded and
+/// `1e6 / rate` whole µs, the rest dropped as 7.94's `time_t` drops it
+/// (`scan_engine.cc:297-300`), or `0` for an unset / invalid rate. Bounded and
 /// finite by construction, so no truncating cast can wrap.
 fn rate_interval_us(rate: Option<f64>) -> i64 {
     match rate {
         Some(r) if r.is_finite() && r > 0.0 => {
-            let us = (1_000_000.0 / r).round();
+            let us = (1_000_000.0 / r).trunc();
             if us >= i64::MAX as f64 {
                 i64::MAX
             } else if us < 1.0 {
@@ -2668,6 +2669,14 @@ mod tests {
         }
         // At/after the interval it's allowed again.
         assert_eq!(r.verdict(1000), RateVerdict::Ok);
+    }
+
+    /// 1500 a second is 666 µs apart, not 667 (`scan_engine.cc:297-300`).
+    #[test]
+    fn a_rate_interval_drops_its_fraction() {
+        let mut r = RateLimiter::new(None, Some(1500.0));
+        r.record_send(0);
+        assert_eq!(r.verdict(0), RateVerdict::TooEarly(666));
     }
 
     #[test]

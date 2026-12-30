@@ -146,7 +146,9 @@ impl TimingTemplate {
 /// Timing knobs derived from a template (the subset an unprivileged connect
 /// scan needs). RTT timeouts and scan delay are in **milliseconds** (as nmap
 /// stores them); the estimator scales to microseconds internally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// No `Eq`: the rates are `f64`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimingParams {
     pub min_rtt_timeout_ms: i64,
     pub max_rtt_timeout_ms: i64,
@@ -176,6 +178,11 @@ pub struct TimingParams {
     /// (`nmap.cc:717-719`), which has no use for telling closed from
     /// filtered; no template sets it.
     pub defeat_rst_ratelimit: bool,
+    /// `--min-rate` and `--max-rate`, in probes a second (packets, for a raw
+    /// scan); `None` is unset, as no template sets them. Both port scan
+    /// drivers build their `RateLimiter` from these.
+    pub min_rate: Option<f64>,
+    pub max_rate: Option<f64>,
 }
 
 impl Default for TimingParams {
@@ -197,6 +204,8 @@ impl Default for TimingParams {
             min_hostgroup: 1,            // NmapOps.cc:256
             max_hostgroup: 100_000,      // NmapOps.cc:257
             defeat_rst_ratelimit: false, // NmapOps.cc:268
+            min_rate: None,              // NmapOps.cc:233
+            max_rate: None,              // NmapOps.cc:234
         }
     }
 }

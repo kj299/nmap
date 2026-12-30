@@ -298,6 +298,8 @@ impl RunConfig {
         }
         // `--open` sets `defeat_rst_ratelimit` (`nmap.cc:717-719`).
         p.defeat_rst_ratelimit = self.open_only;
+        p.min_rate = self.min_rate;
+        p.max_rate = self.max_rate;
         p
     }
 
@@ -1970,6 +1972,14 @@ mod tests {
     fn port_spec_and_output_flags_attached_and_separate() {
         assert_eq!(cfg(&["-p", "22,80"]).port_spec.as_deref(), Some("22,80"));
         assert_eq!(cfg(&["-p22,80"]).port_spec.as_deref(), Some("22,80"));
+    }
+
+    #[test]
+    fn min_and_max_rate_reach_the_timing_params() {
+        let p = cfg(&["--min-rate", "100", "--max-rate=5000"]).timing_params();
+        assert_eq!((p.min_rate, p.max_rate), (Some(100.0), Some(5000.0)));
+        let p = cfg(&["-T5"]).timing_params();
+        assert_eq!((p.min_rate, p.max_rate), (None, None));
     }
 
     #[test]

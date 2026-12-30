@@ -898,7 +898,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
         let complaints = cfg.invalid.len();
-        let hostgroup_ok = cfg.hostgroup_fatal.is_none();
+        let failed = Failed::at(&cfg);
         match s {
             "--version" => cfg.show_version = true,
             "-h" | "--help" => cfg.show_help = true,
@@ -1324,8 +1324,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 // yields 0 for junk, which would silently become a valid TTL of
                 // 0, and 5 for "5x" — so parse strictly and refuse the junk
                 // rather than inventing a value the operator did not write.
-                // `u8` IS the 0..=255 check C spells with `atoi` + `fatal`,
-                // whose message this is.
+                // The message is C's. So are refused a `-0`, and a value past
+                // an `int`, which `atoi` cuts to one that may be in range.
                 // An empty value is no junk but nothing, and 0 as in C.
                 match empty_is_0(&v).parse::<u8>() {
                     Ok(n) => cfg.ttl = Some(n),
@@ -1456,18 +1456,22 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ => cfg.targets.push(s.to_string()),
         }
         i += 1 + consumed_extra;
+        // 7.94 quits at the first option it cannot use, so what a later one
+        // got wrong is not said, unless it is the same kind of complaint.
+        if let Some(first) = failed {
+            first.keep_only(&mut cfg);
+        }
         if i > args.len() {
             // This last option's value is missing: say that, not what its
             // handler made of an empty one, and leave it at that, as getopt
-            // ends the run here. But 7.94 would have quit at an earlier option
-            // it did not know, or a host group bound it could not use, and the
-            // CLI prints those after `invalid`: they are left to be printed.
+            // ends the run here. But an earlier option that 7.94 would have
+            // quit at, for not knowing it or for a host group bound it could
+            // not use, is what is said.
             cfg.invalid.truncate(complaints);
-            if cfg.unrecognized.is_empty() && hostgroup_ok {
+            if matches!(failed, None | Some(Failed::Invalid)) {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
             }
-            return cfg;
         }
     }
     // After every option, as `nmap.cc:1550` does: verbosity 2 or more turns
@@ -1475,15 +1479,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     if cfg.verbose > 1 {
         cfg.reason = true;
     }
-    // `NmapOps.cc:522-524`.
-    if let (Some(min), Some(max)) = (cfg.min_rate, cfg.max_rate) {
-        if min > max {
-            cfg.invalid.push(format!(
-                "--min-rate={} must be less than or equal to --max-rate={}",
-                g6(min),
-                g6(max)
-            ));
-        }
+    // The checks 7.94 makes after every option are not reached by a run that
+    // has already failed.
+    if Failed::at(&cfg).is_some() {
+        return cfg;
     }
     if let Some(msg) = scan_types_error(&kinds) {
         cfg.invalid.push(msg);
@@ -1500,7 +1499,56 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 .to_string(),
         );
     }
+    // `NmapOps.cc:522-524`.
+    if let (Some(min), Some(max)) = (cfg.min_rate, cfg.max_rate) {
+        if min > max {
+            cfg.invalid.push(format!(
+                "--min-rate={} must be less than or equal to --max-rate={}",
+                g6(min),
+                g6(max)
+            ));
+        }
+    }
     cfg
+}
+
+/// Which kind of complaint the options so far have drawn. There is at most one,
+/// that of the first option that failed ([`Failed::keep_only`]).
+#[derive(Clone, Copy)]
+enum Failed {
+    /// `cfg.invalid`
+    Invalid,
+    /// `cfg.hostgroup_fatal`
+    HostGroup,
+    /// `cfg.unrecognized`
+    Unrecognized,
+}
+
+impl Failed {
+    fn at(cfg: &RunConfig) -> Option<Failed> {
+        if !cfg.invalid.is_empty() {
+            Some(Failed::Invalid)
+        } else if cfg.hostgroup_fatal.is_some() {
+            Some(Failed::HostGroup)
+        } else if !cfg.unrecognized.is_empty() {
+            Some(Failed::Unrecognized)
+        } else {
+            None
+        }
+    }
+
+    /// Drop the complaints of any other kind.
+    fn keep_only(self, cfg: &mut RunConfig) {
+        if !matches!(self, Failed::Invalid) {
+            cfg.invalid.clear();
+        }
+        if !matches!(self, Failed::HostGroup) {
+            cfg.hostgroup_fatal = None;
+        }
+        if !matches!(self, Failed::Unrecognized) {
+            cfg.unrecognized.clear();
+        }
+    }
 }
 
 /// Record a scan type. The last one given is the one `cfg.scan` names; every
@@ -2043,7 +2091,13 @@ mod tests {
             assert_eq!(c.version_intensity, 7, "{bad}");
             assert_eq!(c.invalid, ["version-intensity must be between 0 and 9"]);
         }
-        for (v, n) in [("9", 9), ("5x", 5), ("+5", 5), ("abc", 0)] {
+        for (v, n) in [
+            ("9", 9),
+            ("5x", 5),
+            ("+5", 5),
+            ("abc", 0),
+            ("4294967301", 5),
+        ] {
             let c = cfg(&["-version-intensity", v]);
             assert_eq!(c.version_intensity, n, "{v:?}");
             assert!(c.invalid.is_empty() && c.unrecognized.is_empty(), "{v:?}");
@@ -2209,6 +2263,36 @@ mod tests {
         let c = cfg(&["--max-rate", "abc", "--ttl"]);
         assert_eq!(c.invalid.len(), 2);
         assert_eq!(c.invalid[1], "option '--ttl' requires an argument");
+    }
+
+    /// 7.94 quits at the first option it cannot use, so that is the one named,
+    /// whatever kind of complaint a later one draws; each *measured*.
+    #[test]
+    fn the_first_option_that_fails_is_the_one_complained_of() {
+        const BOGUS: &[&str] = &["--bogus"];
+        const GROUP: &[&str] = &["--max-hostgroup", "1", "--min-hostgroup", "5"];
+        const BAD: &[&str] = &["--max-os-tries", "0"];
+        let kinds = |args: &[&[&str]]| {
+            let c = cfg(&args.concat());
+            (
+                c.invalid.len(),
+                usize::from(c.hostgroup_fatal.is_some()),
+                c.unrecognized.len(),
+            )
+        };
+        for last in [&["--ttl"][..], &["-sT"], &["-sT", "-sS"], &["-sL", "-O"]] {
+            assert_eq!(kinds(&[BOGUS, BAD, GROUP, last]), (0, 0, 1), "{last:?}");
+            assert_eq!(kinds(&[GROUP, BOGUS, BAD, last]), (0, 1, 0), "{last:?}");
+        }
+        assert_eq!(kinds(&[BAD, GROUP, BOGUS]), (1, 0, 0));
+        // More of the same kind are all named, in order.
+        assert_eq!(kinds(&[BOGUS, BAD, &["--bogus2"]]), (0, 0, 2));
+        let c = cfg(&["--ttl", "300", "--bogus", "--max-os-tries", "0"]);
+        assert!(c.invalid.len() == 2 && c.invalid[0].starts_with("ttl"));
+        // Nor is a check made after every option.
+        let crossed = ["--min-rate", "5", "--max-rate", "2"];
+        assert_eq!(kinds(&[&crossed, BOGUS]), (0, 0, 1));
+        assert_eq!(kinds(&[&crossed]), (1, 0, 0));
     }
 
     /// An empty value is `atoi`'s 0 to the options that read a number, and no
@@ -2607,14 +2691,12 @@ mod tests {
         assert_eq!(c.targets, vec!["127.0.0.1"]);
     }
 
-    /// `u8` parsing IS C's `atoi` + `fatal unless 0..=255`. An out-of-range or
-    /// junk TTL is refused with 7.94's message for the first
-    /// — never a silently-invented TTL. `atoi("abc")` is 0 in C, which
-    /// would have been a valid TTL, so parsing strictly here is the safer read
-    /// of the same rule.
+    /// An out-of-range TTL is refused as in 7.94, and so, with its message, is
+    /// one that `atoi` would make a valid TTL of: "abc" (0), "7x" (7), a value
+    /// past an `int`. A TTL nobody wrote is never used.
     #[test]
     fn an_out_of_range_or_junk_ttl_is_refused_not_coerced() {
-        for bad in ["256", "999", "-1", "abc", "7x"] {
+        for bad in ["256", "999", "-1", "abc", "7x", "4294967303", "-0"] {
             let c = cfg(&["--ttl", bad, "-sS", "127.0.0.1"]);
             assert_eq!(c.ttl, None, "--ttl {bad} must not produce a value");
             assert_eq!(

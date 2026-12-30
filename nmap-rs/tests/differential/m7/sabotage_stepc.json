@@ -4701,8 +4701,8 @@
   {
     "name": "missing-value: it hides an unknown option before it",
     "file": "crates/core/src/options.rs",
-    "old": "if cfg.unrecognized.is_empty() && hostgroup_ok {",
-    "new": "if hostgroup_ok {",
+    "old": "if matches!(failed, None | Some(Failed::Invalid)) {",
+    "new": "if !matches!(failed, Some(Failed::HostGroup)) {",
     "cmd": [
       "cargo",
       "test",
@@ -4720,8 +4720,8 @@
   {
     "name": "missing-value: it hides a bad host group bound before it",
     "file": "crates/core/src/options.rs",
-    "old": "if cfg.unrecognized.is_empty() && hostgroup_ok {",
-    "new": "if cfg.unrecognized.is_empty() {",
+    "old": "if matches!(failed, None | Some(Failed::Invalid)) {",
+    "new": "if !matches!(failed, Some(Failed::Unrecognized)) {",
     "cmd": [
       "cargo",
       "test",
@@ -4737,10 +4737,10 @@
     ]
   },
   {
-    "name": "missing-value: the later checks still speak",
+    "name": "missing-value: the options are not cut off as failed",
     "file": "crates/core/src/options.rs",
-    "old": "                cfg.invalid.push(missing_value(s));\n            }\n            return cfg;\n",
-    "new": "                cfg.invalid.push(missing_value(s));\n            }\n",
+    "old": "        } else if !cfg.unrecognized.is_empty() {\n            Some(Failed::Unrecognized)",
+    "new": "        } else if false {\n            Some(Failed::Unrecognized)",
     "cmd": [
       "cargo",
       "test",
@@ -4752,7 +4752,7 @@
       "options::"
     ],
     "expect": [
-      "options::tests::an_option_missing_its_value_is_refused"
+      "options::tests::the_first_option_that_fails_is_the_one_complained_of"
     ]
   },
   {
@@ -4961,6 +4961,63 @@
     ],
     "expect": [
       "options::tests::an_out_of_range_or_junk_ttl_is_refused_not_coerced"
+    ]
+  },
+  {
+    "name": "first-error: a later complaint of another kind is kept",
+    "file": "crates/core/src/options.rs",
+    "old": "            first.keep_only(&mut cfg);\n",
+    "new": "            let _ = first;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::the_first_option_that_fails_is_the_one_complained_of"
+    ]
+  },
+  {
+    "name": "first-error: the checks after every option are still made",
+    "file": "crates/core/src/options.rs",
+    "old": "    if Failed::at(&cfg).is_some() {\n        return cfg;\n",
+    "new": "    if false {\n        return cfg;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::the_first_option_that_fails_is_the_one_complained_of"
+    ]
+  },
+  {
+    "name": "number-option: --version-intensity is not cut to an int",
+    "file": "crates/core/src/options.rs",
+    "old": "u8::try_from(c_int(atoi(&v)))",
+    "new": "u8::try_from(atoi(&v))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::version_intensity_is_read_and_bounded_as_7_94_does"
     ]
   }
 ]

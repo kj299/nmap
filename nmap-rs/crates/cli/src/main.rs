@@ -76,6 +76,21 @@ async fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
+    for msg in cfg.timing_warnings() {
+        eprintln!("{msg}");
+    }
+
+    if !cfg.unrecognized.is_empty() {
+        for flag in &cfg.unrecognized {
+            eprintln!("nmap-rs: unrecognized or unsupported option '{flag}'");
+        }
+        eprintln!(
+            "nmap-rs: refusing to scan — an unimplemented option may widen the scan \
+             beyond what you asked for, and its argument would be read as a target."
+        );
+        eprintln!("See the output of nmap-rs -h for a summary of supported options.");
+        return ExitCode::FAILURE;
+    }
     // Fail closed where the knob cannot yet be honoured. The port scans keep a
     // `--host-timeout` (M7 cutover step c); `-sV`, `-O` and the scripts do not
     // yet (steps d and e). Accepting it with them would be the M7.0 mistake in
@@ -105,21 +120,6 @@ async fn main() -> ExitCode {
     // a value C would quit on is refused as C refuses it.
     if let Some(msg) = cfg.hostgroup_error() {
         eprintln!("nmap-rs: {msg}");
-        return ExitCode::FAILURE;
-    }
-    for msg in cfg.timing_warnings() {
-        eprintln!("{msg}");
-    }
-
-    if !cfg.unrecognized.is_empty() {
-        for flag in &cfg.unrecognized {
-            eprintln!("nmap-rs: unrecognized or unsupported option '{flag}'");
-        }
-        eprintln!(
-            "nmap-rs: refusing to scan — an unimplemented option may widen the scan \
-             beyond what you asked for, and its argument would be read as a target."
-        );
-        eprintln!("See the output of nmap-rs -h for a summary of supported options.");
         return ExitCode::FAILURE;
     }
     // `-iL`: C allows exactly one (`fatal("Only one input filename allowed")`).

@@ -1043,10 +1043,42 @@ narrower *rendering* of the same result.
       are known after a single dash too. One difference is kept on purpose:
       `--ttl abc` and `--ttl 5x`, which `atoi` reads as 0 and 5, are refused,
       now with 7.94's message for a TTL out of range, since a TTL nobody
-      wrote decides how far the probes go. *Measured* for each value in the
+      wrote decides how far the probes go. So are `--ttl -0` and a value past
+      an `int` (`4294967303`, 7 to `atoi`). *Measured* for each value in the
       tests. Tests: `max_os_tries_rejects_a_count_that_would_scan_nothing`,
       `version_intensity_is_read_and_bounded_as_7_94_does`,
       `an_out_of_range_or_junk_ttl_is_refused_not_coerced`.
+- [x] `first-option-error-hidden` (`core::options::Failed`; ports
+      `nmap.cc:653-1500`) — **An option error could hide an earlier one.** 7.94
+      quits at the first option it cannot use. The port reads them all and
+      printed its complaints by kind: bad values, then host group bounds, then
+      unknown options. So `--bogus --min-rate x` spoke of the rate alone, and
+      `number-options-read-strictly` had just moved three more options into
+      the first kind. Nothing was scanned either way. Now the kind of the
+      first complaint is kept and the others are dropped; more of the same
+      kind are still all named, where 7.94 names one. The checks 7.94 makes
+      after every option are not made once one has failed. *Measured* for each
+      pair of kinds. Test:
+      `the_first_option_that_fails_is_the_one_complained_of`.
+- [ ] `version-and-help-before-errors` (`cli::main`; `nmap.cc:1079-1081`,
+      `:1404-1411`) — **`--version` and `-h` win over an earlier error.** 7.94
+      takes the options in order, so `--bogus --version` is refused and exits
+      non-zero; the port prints the version and exits 0. *Measured*, also
+      after `--max-os-tries 0`. Open.
+- [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
+      cut short is not known.** getopt takes any prefix that only one option
+      has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
+      them as unknown options, and scans nothing. *Measured*. Open.
+- [ ] `osscan-tries-not-capped` (`sys::osscan`; `osscan2.cc:926-928`) — **The
+      OS scan can take more rounds than 7.94's.** 7.94 stops at 2
+      (`STANDARD_OS2_TRIES`) when the fingerprint is not fit to submit,
+      whatever `--max-os-tries` says; the port goes on to the number given, or
+      its default. *Measured* on loopback: with `-T5 --max-os-tries 8`, 7.94
+      sent 2 rounds and the port 8. Open.
+- [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
+      `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
+      `--max-os-tries`.** 7.94 sends a probe again up to that many times; the
+      port's IPv6 OS scan is never given the number. Read, not measured. Open.
 - [ ] `nd-ping-ignores-rate` (`sys::ndp::resolve_many`; ports
       `GroupScanStats::sendOK`, `scan_engine.cc:346-372`) — **`--max-rate`
       does not hold for IPv6 neighbor discovery.** 7.94's ND ping is an

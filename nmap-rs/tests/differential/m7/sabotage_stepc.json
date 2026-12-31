@@ -5295,8 +5295,8 @@
   {
     "name": "osscan-delay: each round starts a new count of the gap",
     "file": "crates/sys/src/osscan.rs",
-    "old": "        let Ok(source) = open_source() else { break };\n",
-    "new": "        let Ok(source) = open_source() else { break };\n        pace.last_sent = Instant::now().checked_sub(DRAIN_TIMEOUT).unwrap_or(pace.last_sent);\n",
+    "old": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n",
+    "new": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n        pace.last_sent = Instant::now().checked_sub(DRAIN_TIMEOUT).unwrap_or(pace.last_sent);\n",
     "cmd": [
       "cargo",
       "test",
@@ -5506,6 +5506,276 @@
     ],
     "expect": [
       "osscan::tests::a_duplicate_reply_does_not_replace_the_first"
+    ]
+  },
+  {
+    "name": "osscan-ts: the class is never set",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "ts_class: capture.ts_class,",
+    "new": "ts_class: TsClass::Unknown,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::seq_report_is_a_deterministic_function_of_its_inputs"
+    ]
+  },
+  {
+    "name": "osscan-ts: a zero timestamp is a timestamp",
+    "file": "crates/core/src/osprobe/seq.rs",
+    "old": "Some(0) => TsClass::Zero,",
+    "new": "Some(0) => self,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::seq"
+    ],
+    "expect": [
+      "osprobe::seq::tests::one_missing_or_zero_timestamp_decides_the_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: 100 Hz takes in its bounds",
+    "file": "crates/core/src/osprobe/seq.rs",
+    "old": "hz > 70.0 && hz < 150.0",
+    "new": "hz >= 70.0 && hz <= 150.0",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::seq"
+    ],
+    "expect": [
+      "osprobe::seq::tests::the_reported_timestamp_class_is_the_c_one"
+    ]
+  },
+  {
+    "name": "osscan-ts: a missing timestamp has values",
+    "file": "crates/core/src/output.rs",
+    "old": "if os.seq.ts_class != TsSequence::Unsupported {",
+    "new": "if os.seq.ts_class != TsSequence::Zero {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_host_without_timestamps_is_said_to_have_none"
+    ]
+  },
+  {
+    "name": "osscan-ts: a longer option is a timestamp",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "if *kind == 8 && len == 10 {",
+    "new": "if *kind == 8 && len >= 10 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::demux"
+    ],
+    "expect": [
+      "osprobe::demux::tests::the_timestamp_option_is_found_wherever_it_sits"
+    ]
+  },
+  {
+    "name": "osscan-ts: the walk goes past the end of options",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "            0 => return None,\n            // No-op: one byte, no length field.\n",
+    "new": "            0 => 1,\n            // No-op: one byte, no length field.\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::demux"
+    ],
+    "expect": [
+      "osprobe::demux::tests::the_timestamp_option_is_found_wherever_it_sits"
+    ]
+  },
+  {
+    "name": "osscan-ts: a duplicate sets the class",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "    if let Entry::Vacant(slot) = out.replies.entry(probe) {\n        if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {\n            out.ts_class = out.ts_class.after(tcp_timestamp(&t.segment));\n        }\n",
+    "new": "    if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {\n        out.ts_class = out.ts_class.after(tcp_timestamp(&t.segment));\n    }\n    if let Entry::Vacant(slot) = out.replies.entry(probe) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_last_reply_to_arrive_decides_the_timestamp_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: a malformed reply counts",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "    validate_packet(ip).ok()?;\n",
+    "new": "    let _ = validate_packet(ip);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_last_reply_to_arrive_decides_the_timestamp_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: the first round is reported",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "self.seq.last()",
+    "new": "self.seq.first()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_sequence_facts_are_the_last_rounds"
+    ]
+  },
+  {
+    "name": "osscan-ts: the boot is counted from the first probe sent",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "samples.first()?.sent_usec",
+    "new": "capture.seq_send_times.first()?",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::seq_report_is_a_deterministic_function_of_its_inputs"
+    ]
+  },
+  {
+    "name": "osscan-ports: the rounds share their ports",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "params = params.next_round(fresh());",
+    "new": "let _ = params.next_round(fresh());",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_round_has_ports_and_numbers_of_its_own"
+    ]
+  },
+  {
+    "name": "osscan-ports: the capture keeps the first ports",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "    loop {\n        let Ok(source) = open_source(&params) else {",
+    "new": "    let first = params.clone();\n    loop {\n        let Ok(source) = open_source(&first) else {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_round_has_ports_and_numbers_of_its_own"
+    ]
+  },
+  {
+    "name": "osscan-ports: the step is less than the battery",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "const PORT_BASE_STEP: u32 = 256;",
+    "new": "const PORT_BASE_STEP: u32 = 16;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_new_round_has_ports_and_numbers_of_its_own"
+    ]
+  },
+  {
+    "name": "osscan-ports: the ports do not come round",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "n % PORT_BASE_COUNT",
+    "new": "n % 32536",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_new_round_has_ports_and_numbers_of_its_own"
+    ]
+  },
+  {
+    "name": "osscan-ports: the echo ID stays",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "            icmp_echo_id: fresh.icmp_echo_id,\n            ..self",
+    "new": "            ..self",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_new_round_has_ports_and_numbers_of_its_own"
     ]
   }
 ]

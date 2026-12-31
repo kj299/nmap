@@ -23,6 +23,7 @@ use super::build::{source_port, OsProbe, ProbeParams};
 use super::icmpreply::{EchoReply, UdpErrorReply};
 use super::tcpreply::TcpReply;
 use crate::packet_parser::{parse_packet, Header};
+use crate::recv_validate::validate_packet;
 
 /// ICMP type for an echo reply.
 const ICMP_ECHO_REPLY: u8 = 0;
@@ -84,28 +85,29 @@ pub fn tcp_timestamp(segment: &[u8]) -> Option<u32> {
     if data_offset < TCP_MIN_HEADER {
         return None;
     }
-    let options = segment.get(TCP_MIN_HEADER..data_offset)?;
-    let mut i = 0usize;
-    while i < options.len() {
-        match options.get(i)? {
-            // End of option list.
+    let mut options = segment.get(TCP_MIN_HEADER..data_offset.min(segment.len()))?;
+    loop {
+        let len = match options.first()? {
+            // End of options. 7.94 stops here, by measurement; the tree's later source
+            // reads on (`TCPHeader.cc:774-802`).
             0 => return None,
             // No-op: one byte, no length field.
-            1 => i = i.checked_add(1)?,
+            1 => 1,
             kind => {
-                let len = usize::from(*options.get(i.checked_add(1)?)?);
-                // A length below 2 would not advance, so the walk would never terminate.
-                if len < 2 {
+                let len = usize::from(*options.get(1)?);
+                // One that cannot advance, or does not fit, ends the walk.
+                if len < 2 || len > options.len() {
                     return None;
                 }
-                if *kind == 8 && len >= 10 {
-                    return be32(options, i.checked_add(2)?);
+                // Any other length is not a timestamp (`tcpip.cc:1641`).
+                if *kind == 8 && len == 10 {
+                    return be32(options, 2);
                 }
-                i = i.checked_add(len)?;
+                len
             }
-        }
+        };
+        options = options.get(len..)?;
     }
-    None
 }
 
 /// Match one captured frame to the probe it answers.
@@ -117,6 +119,9 @@ pub fn tcp_timestamp(segment: &[u8]) -> Option<u32> {
 pub fn demux(frame: &[u8], eth_included: bool, params: &ProbeParams) -> Option<Demuxed> {
     let off = outer_ipv4_offset(frame, eth_included)?;
     let ip = frame.get(off..)?;
+    // The C reads with `readipv4_pcap(..., true)`, which drops a malformed packet
+    // (`osscan2.cc:562`, `:736`): one whose TCP options are wrong is no reply at all.
+    validate_packet(ip).ok()?;
 
     // The reply must come from the host we probed; otherwise it belongs to someone else's
     // conversation and attributing it here would corrupt this host's fingerprint.
@@ -578,6 +583,30 @@ mod tests {
         bad.extend_from_slice(&[0x08, 0x00, 0x00, 0x00]);
         bad[12] = 6 << 4;
         assert_eq!(tcp_timestamp(&bad), None);
+
+        // Kind 8, but not ten bytes long, or running past the end, or behind the end of
+        // options: not a timestamp.
+        let with = |opts: &[u8]| {
+            let mut seg = vec![0u8; 20];
+            seg.extend_from_slice(opts);
+            seg[12] = 8 << 4;
+            seg
+        };
+        let ts = [8, 10, 0, 0, 0, 7, 0, 0, 0, 0];
+        assert_eq!(tcp_timestamp(&with(&[&ts[..], &[1, 1]].concat())), Some(7));
+        assert_eq!(tcp_timestamp(&with(&[&[1, 1], &ts[..]].concat())), Some(7));
+        assert_eq!(tcp_timestamp(&with(&[&[1, 0], &ts[..]].concat())), None);
+        assert_eq!(
+            tcp_timestamp(&with(&[8, 12, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0])),
+            None
+        );
+        assert_eq!(
+            tcp_timestamp(&with(&[1, 1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0])),
+            None
+        );
+        // Cut short by the capture, what is there still counts.
+        let cut = &with(&[&ts[..], &[1, 1]].concat())[..30];
+        assert_eq!(tcp_timestamp(cut), Some(7));
     }
 
     #[test]

@@ -58,6 +58,73 @@ pub enum TsClass {
     Unsupported,
 }
 
+impl TsClass {
+    /// The class once one more reply has come, with `timestamp`, `None` for one without the
+    /// option. A zero or missing timestamp decides for the round, and of several the last
+    /// to arrive (`osscan2.cc:2649-2655`).
+    #[must_use]
+    pub fn after(self, timestamp: Option<u32>) -> Self {
+        match timestamp {
+            None => TsClass::Unsupported,
+            Some(0) => TsClass::Zero,
+            Some(_) => self,
+        }
+    }
+}
+
+/// How the timestamp clock behaves, as the XML reports it: the C's `si.ts_seqclass` once
+/// `makeTSeqFP` is done with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TsSequence {
+    /// `TS_SEQ_UNKNOWN`: too few replies, or a clock that does not move.
+    #[default]
+    Unknown,
+    /// `TS_SEQ_ZERO`.
+    Zero,
+    /// `TS_SEQ_2HZ`.
+    Hz2,
+    /// `TS_SEQ_100HZ`.
+    Hz100,
+    /// `TS_SEQ_1000HZ`.
+    Hz1000,
+    /// `TS_SEQ_OTHER_NUM`: any other frequency.
+    Other,
+    /// `TS_SEQ_UNSUPPORTED`.
+    Unsupported,
+}
+
+impl TsSequence {
+    /// The class of a clock that runs at `hz` (`osscan2.cc:2482-2498`). Not the buckets
+    /// of the `TS` attribute: these bounds are strict, and 724 to 1448 has none there.
+    fn of_frequency(hz: f64) -> Self {
+        if hz > 0.0 && hz < 5.66 {
+            TsSequence::Hz2
+        } else if hz > 70.0 && hz < 150.0 {
+            TsSequence::Hz100
+        } else if hz > 724.0 && hz < 1448.0 {
+            TsSequence::Hz1000
+        } else if hz > 0.0 {
+            TsSequence::Other
+        } else {
+            TsSequence::Unknown
+        }
+    }
+
+    /// The C's `tsseqclass2ascii`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TsSequence::Unknown => "unknown class",
+            TsSequence::Zero => "zero timestamp",
+            TsSequence::Hz2 => "2HZ",
+            TsSequence::Hz100 => "100HZ",
+            TsSequence::Hz1000 => "1000HZ",
+            TsSequence::Other => "other",
+            TsSequence::Unsupported => "none returned (unsupported)",
+        }
+    }
+}
+
 /// Everything the `SEQ` test needs.
 ///
 /// The three IP-ID arrays are separate because stacks commonly use different counters
@@ -107,6 +174,8 @@ pub struct SeqTest {
     pub ss: Option<String>,
     /// TCP timestamp frequency class.
     pub ts: Option<String>,
+    /// How the timestamp clock behaves, for the report.
+    pub ts_sequence: TsSequence,
     /// How many of the six probes were answered.
     pub responses: usize,
 }
@@ -377,10 +446,12 @@ fn timestamp_analysis(
     match inputs.ts_class {
         TsClass::Zero => {
             out.ts = Some("0".to_owned());
+            out.ts_sequence = TsSequence::Zero;
             return;
         }
         TsClass::Unsupported => {
             out.ts = Some("U".to_owned());
+            out.ts_sequence = TsSequence::Unsupported;
             return;
         }
         TsClass::Unknown => {}
@@ -404,6 +475,8 @@ fn timestamp_analysis(
         // `TS_SEQ_UNKNOWN`, whose `switch` has no arm, so no attribute is set.
         return;
     }
+
+    out.ts_sequence = TsSequence::of_frequency(avg_hz);
 
     // The bucket boundaries are deliberately not powers of two. The C "cheats a little
     // to make the classes correspond more closely to common real-life frequencies
@@ -454,8 +527,8 @@ const MAX_PLAUSIBLE_UPTIME_SECS: u64 = 63_072_000;
 
 /// Infer the target's uptime from the `SEQ` replies' timestamps.
 ///
-/// `first_probe_epoch` is the wall-clock second at which the first `SEQ` probe was
-/// *sent* (the C's `seq_send_times[0].tv_sec`); it is a parameter rather than a clock
+/// `first_probe_epoch` is the wall-clock second at which the first `SEQ` probe that got
+/// an answer was *sent* (the C's `seq_send_times[0].tv_sec`); it is a parameter rather than a clock
 /// read so this stays a pure function.
 ///
 /// Returns `None` exactly where the C leaves `si.lastboot` at 0 and so prints no
@@ -486,31 +559,27 @@ pub fn estimate_uptime(inputs: &SeqInputs, first_probe_epoch: i64) -> Option<Upt
     }
 
     let first_ts = u64::from(samples[0].timestamp);
-    // The C's uptime ladder. Note it is NOT the `TS` attribute ladder: the bounds are
-    // strict, and the 724..1448 bucket has no counterpart there.
-    let mut seconds = if avg_hz > 0.0 && avg_hz < 5.66 {
-        first_ts / 2
-    } else if avg_hz > 70.0 && avg_hz < 150.0 {
-        first_ts / 100
-    } else if avg_hz > 724.0 && avg_hz < 1448.0 {
-        first_ts / 1000
-    } else if avg_hz > 0.0 {
-        // `(unsigned int)(0.5 + avg_ts_hz)` — truncation, so round-half-up. Reaching
-        // here requires `avg_hz >= 5.66` (anything smaller and positive took the first
-        // branch), so the divisor is at least 6 and the C cannot divide by zero. The
-        // guard below costs nothing and makes that argument unnecessary to trust.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "the C's `(unsigned int)(0.5 + avg_ts_hz)` truncates on purpose —                       that truncation IS the round-half-up, so reproducing it is the                       point rather than an accident to be guarded against"
-        )]
-        let divisor = (0.5 + avg_hz) as u64;
-        // Unreachable in practice: getting here needs `avg_hz >= 5.66`, so the divisor
-        // is at least 6. Checked anyway so the argument need not be trusted.
-        first_ts.checked_div(divisor)?
-    } else {
-        // No detectable increment: the C leaves the class unknown, so no uptime and —
-        // because `lastboot` is only assigned inside this block — no boot time either.
-        0
+    let mut seconds = match TsSequence::of_frequency(avg_hz) {
+        TsSequence::Hz2 => first_ts / 2,
+        TsSequence::Hz100 => first_ts / 100,
+        TsSequence::Hz1000 => first_ts / 1000,
+        TsSequence::Other => {
+            // `(unsigned int)(0.5 + avg_ts_hz)` — truncation, so round-half-up. Reaching
+            // here requires `avg_hz >= 5.66` (anything smaller and positive took the first
+            // branch), so the divisor is at least 6 and the C cannot divide by zero. The
+            // guard below costs nothing and makes that argument unnecessary to trust.
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the C's `(unsigned int)(0.5 + avg_ts_hz)` truncates on purpose —                       that truncation IS the round-half-up, so reproducing it is the                       point rather than an accident to be guarded against"
+            )]
+            let divisor = (0.5 + avg_hz) as u64;
+            // Unreachable in practice: getting here needs `avg_hz >= 5.66`, so the divisor
+            // is at least 6. Checked anyway so the argument need not be trusted.
+            first_ts.checked_div(divisor)?
+        }
+        // No detectable increment: the C leaves the uptime at 0 and still sets the boot
+        // time.
+        _ => 0,
     };
 
     if seconds > MAX_PLAUSIBLE_UPTIME_SECS {
@@ -814,6 +883,46 @@ mod tests {
         assert_eq!(analyze_seq(&inputs).ts.as_deref(), Some("0"));
         inputs.ts_class = TsClass::Unsupported;
         assert_eq!(analyze_seq(&inputs).ts.as_deref(), Some("U"));
+    }
+
+    /// `osscan2.cc:2649-2655`: the last zero or missing timestamp decides.
+    #[test]
+    fn one_missing_or_zero_timestamp_decides_the_class() {
+        let of = |all: &[Option<u32>]| all.iter().fold(TsClass::Unknown, |c, ts| c.after(*ts));
+        assert_eq!(of(&[Some(7), Some(8)]), TsClass::Unknown);
+        assert_eq!(of(&[Some(7), None, Some(9)]), TsClass::Unsupported);
+        assert_eq!(of(&[Some(0), Some(8)]), TsClass::Zero);
+        assert_eq!(of(&[None, Some(0)]), TsClass::Zero);
+        assert_eq!(of(&[Some(0), None]), TsClass::Unsupported);
+    }
+
+    /// `osscan2.cc:2482-2498`, with its strict bounds, and `tsseqclass2ascii`.
+    #[test]
+    fn the_reported_timestamp_class_is_the_c_one() {
+        for (hz, name) in [
+            (0.0, "unknown class"),
+            (2.0, "2HZ"),
+            (5.66, "other"),
+            (70.0, "other"),
+            (100.0, "100HZ"),
+            (150.0, "other"),
+            (724.0, "other"),
+            (1000.0, "1000HZ"),
+            (1448.0, "other"),
+        ] {
+            assert_eq!(TsSequence::of_frequency(hz).as_str(), name, "{hz}");
+        }
+        for (class, name) in [
+            (TsClass::Unknown, "100HZ"),
+            (TsClass::Zero, "zero timestamp"),
+            (TsClass::Unsupported, "none returned (unsupported)"),
+        ] {
+            let mut inputs = ts_series(360_000, 10);
+            inputs.ts_class = class;
+            assert_eq!(analyze_seq(&inputs).ts_sequence.as_str(), name);
+        }
+        let still = analyze_seq(&ts_series(500, 0));
+        assert_eq!(still.ts_sequence, TsSequence::Unknown);
     }
 
     #[test]

@@ -160,9 +160,9 @@ pub struct ProbeParams {
     pub dst: [u8; 4],
     /// TTL for the TCP and ICMP probes.
     ///
-    /// The C passes `o.ttl` through to an 8-bit header field with no translation, so its
-    /// default of `-1` reaches the wire as 255. There is no sentinel here: the driver
-    /// decides and says so, per the ledgered `build-explicit-fields-no-magic`.
+    /// Without `--ttl` the C draws one from 37 to 59 for every packet
+    /// (`tcpip.cc:533`). There is no sentinel here: the driver decides and says so, per
+    /// the ledgered `build-explicit-fields-no-magic`.
     pub ttl: u8,
     /// TTL for the `U1` probe, which the C randomises separately (`(time % 14) + 51`).
     pub udp_ttl: u8,
@@ -190,6 +190,66 @@ pub struct ProbeParams {
     pub closed_tcp_port: Option<u16>,
     /// A UDP port believed closed, required by `U1`.
     pub closed_udp_port: Option<u16>,
+}
+
+/// What a round of probes is given afresh (`reInitScanSystem`, `osscan2.cc:1379-1384`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundNumbers {
+    /// For [`ProbeParams::tcp_seq_base`].
+    pub tcp_seq_base: u32,
+    /// For [`ProbeParams::tcp_ack`].
+    pub tcp_ack: u32,
+    /// For [`ProbeParams::icmp_echo_id`].
+    pub icmp_echo_id: u16,
+    /// For [`ProbeParams::udp_ttl`]; see [`udp_ttl_at`].
+    pub udp_ttl: u8,
+}
+
+/// The least base source port, and how many there are: the C's 33000 and `PRIME_32K`.
+const PORT_BASE_FIRST: u16 = 33000;
+const PORT_BASE_COUNT: u32 = 32261;
+/// How far a round's ports are from those of the round before. The battery takes 20.
+const PORT_BASE_STEP: u32 = 256;
+
+/// The base source port that `n`, a random number, stands for (`osscan2.cc:1354`).
+#[must_use]
+pub fn port_base(n: u32) -> u16 {
+    // The remainder fits, and so does the sum: 65260 at most.
+    let offset = u16::try_from(n % PORT_BASE_COUNT).unwrap_or(0);
+    PORT_BASE_FIRST.saturating_add(offset)
+}
+
+/// The TTL of a `U1` probe in a round that starts at `now`, in seconds since the epoch
+/// (`osscan2.cc:1384`).
+#[must_use]
+pub fn udp_ttl_at(now: u64) -> u8 {
+    u8::try_from(now % 14).unwrap_or(0).saturating_add(51)
+}
+
+impl ProbeParams {
+    /// The parameters of the round after this one: the same target and ports there, other
+    /// ports here and `fresh` numbers.
+    ///
+    /// The ports have to change, as they do from nmap 7.95 on. To the target, those of this round are connections half
+    /// open, and it answers a new SYN on one of them with the numbers of the old, unless
+    /// our system has reset it. "Some (including Windows)" do not
+    /// (`osscan2.cc:1386-1394`).
+    #[must_use]
+    pub fn next_round(&self, fresh: RoundNumbers) -> Self {
+        let step = |base: u16| {
+            let offset = u32::from(base.saturating_sub(PORT_BASE_FIRST));
+            port_base(offset.saturating_add(PORT_BASE_STEP))
+        };
+        ProbeParams {
+            udp_ttl: fresh.udp_ttl,
+            tcp_port_base: step(self.tcp_port_base),
+            udp_port_base: step(self.udp_port_base),
+            tcp_seq_base: fresh.tcp_seq_base,
+            tcp_ack: fresh.tcp_ack,
+            icmp_echo_id: fresh.icmp_echo_id,
+            ..self.clone()
+        }
+    }
 }
 
 /// Why a probe could not be built.
@@ -515,6 +575,43 @@ mod tests {
         let offset = usize::from(ip.ihl).saturating_mul(4);
         let tcp = TcpHeader::parse(&bytes[offset..]).expect("tcp parses");
         (ip, tcp)
+    }
+
+    /// `reInitScanSystem` (`osscan2.cc:1378-1397`): other ports, 256 on and round from
+    /// 65260 to 33000, and the numbers it is given.
+    #[test]
+    fn a_new_round_has_ports_and_numbers_of_its_own() {
+        let old = ProbeParams {
+            tcp_port_base: 65005,
+            udp_port_base: 65004,
+            ..params()
+        };
+        let fresh = RoundNumbers {
+            tcp_seq_base: 1,
+            tcp_ack: 2,
+            icmp_echo_id: 3,
+            udp_ttl: 64,
+        };
+        let new = old.next_round(fresh);
+        assert_eq!((new.tcp_port_base, new.udp_port_base), (33000, 65260));
+        assert_eq!((new.tcp_seq_base, new.tcp_ack), (1, 2));
+        assert_eq!((new.icmp_echo_id, new.udp_ttl), (3, 64));
+        assert_eq!(
+            (new.src, new.dst, new.open_tcp_port, new.closed_tcp_port),
+            (old.src, old.dst, old.open_tcp_port, old.closed_tcp_port)
+        );
+        // No port of one round is one of the next.
+        let used = |p: &ProbeParams| -> Vec<u16> {
+            OsProbe::all()
+                .iter()
+                .filter_map(|o| source_port(*o, p))
+                .collect()
+        };
+        assert!(used(&old).iter().all(|p| !used(&new).contains(p)));
+
+        assert_eq!((port_base(0), port_base(32260)), (33000, 65260));
+        assert_eq!(port_base(32261), 33000);
+        assert_eq!((udp_ttl_at(14), udp_ttl_at(27)), (51, 64));
     }
 
     /// `osscan2.cc:1441-1490`.

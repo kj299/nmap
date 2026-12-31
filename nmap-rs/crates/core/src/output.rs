@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 
 use crate::model::{Host, PortState, Protocol, Reason, ScanResults};
 use crate::nse::results::ScriptOutput;
+use crate::osprobe::seq::TsSequence;
 use crate::ports::ServiceTable;
 
 /// Per-run metadata the renderers need. Times are pre-formatted strings so the
@@ -1096,11 +1097,12 @@ fn os_xml(os: &crate::osscan::HostOsReport) -> String {
             xml_escape(&ipids)
         );
         // The C emits <tcptssequence> inside the same `responses > 2` block.
-        let _ = writeln!(
-            out,
-            "<tcptssequence values=\"{}\"/>",
-            xml_escape(&timestamps)
-        );
+        // One that has no timestamps gets no values (`output.cc:2054-2057`).
+        let _ = write!(out, "<tcptssequence class=\"{}\"", os.seq.ts_class.as_str());
+        if os.seq.ts_class != TsSequence::Unsupported {
+            let _ = write!(out, " values=\"{}\"", xml_escape(&timestamps));
+        }
+        let _ = writeln!(out, "/>");
     }
     out
 }
@@ -1961,6 +1963,7 @@ mod tests {
                 timestamps: vec![10, 20, 30, 40, 50, 60],
                 index: 260,
                 ipid_class: crate::ipid::IpidSequence::Incr,
+                ts_class: TsSequence::Hz100,
             },
         }
     }
@@ -1989,7 +1992,7 @@ mod tests {
             "<distance value=\"3\"/>",
             "<tcpsequence index=\"260\"",
             "<ipidsequence class=",
-            "<tcptssequence values=",
+            "<tcptssequence class=\"100HZ\" values=\"A,14,",
         ] {
             assert!(out.contains(want), "missing {want}\n--- got ---\n{out}");
         }
@@ -2048,6 +2051,17 @@ mod tests {
             assert_eq!(out.contains("<tcpsequence"), tcp, "responses={responses}");
             assert_eq!(out.contains("<ipidsequence"), ipid, "responses={responses}");
         }
+    }
+
+    #[test]
+    fn a_host_without_timestamps_is_said_to_have_none() {
+        let mut os = os_report();
+        os.seq.ts_class = TsSequence::Unsupported;
+        let out = render_xml(&host_with_os(os), &meta(), None);
+        assert!(
+            out.contains("<tcptssequence class=\"none returned (unsupported)\"/>\n"),
+            "{out}"
+        );
     }
 
     // The value lists are bounded by the response count, not by the vector length —

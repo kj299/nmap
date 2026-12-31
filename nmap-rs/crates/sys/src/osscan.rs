@@ -75,7 +75,9 @@ pub struct RoundCapture {
     pub closed_tcp_ipids: Vec<u16>,
     /// IP IDs from the ICMP echo replies.
     pub icmp_ipids: Vec<u16>,
-    /// When each `SEQ` probe was actually sent, microseconds from scan start.
+    /// When each `SEQ` probe was sent, by its number, in microseconds since the scan of
+    /// the host began. One the system refused is in too, as in the C
+    /// (`osscan2.cc:1757`), so that the others keep their places.
     pub seq_send_times: Vec<u64>,
     /// Observed span of the six `SEQ` probes, for `timingRatio`.
     pub seq_span: Option<Duration>,
@@ -93,6 +95,8 @@ pub struct RoundCapture {
 pub struct Pace {
     /// `--scan-delay`, or that of `-T0` to `-T2`, in milliseconds.
     scan_delay_ms: u64,
+    /// When the scan of the host began.
+    began: Instant,
     /// When the last probe left; before the first, when the scan of the host began
     /// (`osscan2.cc:1001`).
     last_sent: Instant,
@@ -102,9 +106,11 @@ impl Pace {
     /// A pace that keeps `scan_delay_ms`, counted from now.
     #[must_use]
     pub fn new(scan_delay_ms: u64) -> Self {
+        let now = Instant::now();
         Pace {
             scan_delay_ms,
-            last_sent: Instant::now(),
+            began: now,
+            last_sent: now,
         }
     }
 
@@ -180,9 +186,9 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
 /// driver deliberately reads **no clock of its own**: `SystemTime::now()` is exactly the
 /// impurity `estimate_uptime` takes a parameter to avoid, and calling it here made every
 /// driver test unrunnable under Miri, whose isolation refuses a host clock. Passing it in
-/// keeps the round deterministic and the tests real. The C anchors on the first `SEQ`
-/// probe's send time; the difference is the few hundred milliseconds between scan start
-/// and that probe, against an uptime reported in days.
+/// keeps the round deterministic and the tests real. The boot time is counted back from
+/// when the round's first `SEQ` probe left, as in the C (`osscan2.cc:2511`): with a scan
+/// delay that can be hours after the scan started.
 #[must_use]
 pub fn seq_report(
     capture: &RoundCapture,
@@ -213,7 +219,11 @@ pub fn seq_report(
     };
 
     // Without a wall-clock anchor there is nothing to date a boot against.
-    let uptime = scan_epoch.and_then(|epoch| estimate_uptime(&inputs, epoch));
+    let uptime = scan_epoch.and_then(|epoch| {
+        let waited = capture.seq_send_times.first()? / 1_000_000;
+        let first_probe = epoch.saturating_add(i64::try_from(waited).ok()?);
+        estimate_uptime(&inputs, first_probe)
+    });
     (report, uptime)
 }
 
@@ -316,7 +326,6 @@ where
         scan_delay_ms: pace.scan_delay_ms,
         ..RoundCapture::default()
     };
-    let start = Instant::now();
 
     let mut first_seq = None;
     let mut last_seq = None;
@@ -351,17 +360,17 @@ where
 
         let sent_at = Instant::now();
         pace.last_sent = sent_at;
-        if sender.send(&pkt).is_err() {
-            out.unsent.push(probe);
-            continue;
-        }
         if matches!(probe, OsProbe::Seq(_)) {
             // Recorded because the ISN-rate analysis divides by the real elapsed
             // intervals, not the intended ones.
-            let usec = u64::try_from(sent_at.duration_since(start).as_micros()).unwrap_or(0);
-            out.seq_send_times.push(usec);
+            let since = sent_at.duration_since(pace.began).as_micros();
+            out.seq_send_times
+                .push(u64::try_from(since).unwrap_or(u64::MAX));
             first_seq.get_or_insert(sent_at);
             last_seq = Some(sent_at);
+        }
+        if sender.send(&pkt).is_err() {
+            out.unsent.push(probe);
         }
     }
     if let (Some(a), Some(b)) = (first_seq, last_seq) {
@@ -880,16 +889,23 @@ mod tests {
     /// (`osscan2.h:89-98`), refused or not, and also when nothing can be captured.
     #[tokio::test]
     async fn every_probe_keeps_its_distance_without_a_scan_delay() {
+        let mut pace = Pace::new(0);
         for refuse in [false, true] {
             let mut sender = Timed {
                 refuse,
                 ..Timed::default()
             };
-            run_round(&mut sender, Ended, &params(), false, &mut Pace::new(0)).await;
+            let out = run_round(&mut sender, Ended, &params(), false, &mut pace).await;
             let gaps = sender.gaps();
             assert_eq!(gaps.len(), 22);
             assert!(gaps[..5].iter().all(|g| *g >= SEQ_PROBE_DELAY), "{gaps:?}");
             assert!(gaps[5..].iter().all(|g| *g >= PROBE_DELAY), "{gaps:?}");
+            // A refused probe keeps its place among the send times.
+            assert_eq!(out.seq_send_times.len(), 6);
+            // They count from the start of the scan, not of the round.
+            let first = Duration::from_micros(out.seq_send_times[0]);
+            assert!(!refuse || first >= IDEAL_SEQ_SPAN, "{first:?}");
+            assert_eq!(out.unsent.len(), if refuse { 23 } else { 0 });
         }
     }
 
@@ -1066,6 +1082,14 @@ mod tests {
         let u = uptime.expect("a 100 Hz clock at 360000 ticks is one hour of uptime");
         assert_eq!(u.seconds, 3600);
         assert_eq!(u.lastboot, epoch - 3600);
+
+        // A round that started six minutes into the scan dates the boot from there.
+        let mut later = capture.clone();
+        for t in &mut later.seq_send_times {
+            *t += 360_000_000;
+        }
+        let u = seq_report(&later, &params, Some(epoch)).1.expect("uptime");
+        assert_eq!((u.seconds, u.lastboot), (3600, epoch + 360 - 3600));
 
         // Same inputs, same answer — no hidden clock.
         assert_eq!(seq_report(&capture, &params, Some(epoch)).1, uptime);

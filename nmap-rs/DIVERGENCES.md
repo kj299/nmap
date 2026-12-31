@@ -1135,16 +1135,28 @@ narrower *rendering* of the same result.
       a second leaves the ISNs unjudged (`:2333`; the port passed 0 there).
       *Measured* on loopback, smallest gap, 7.94 / port: no delay 25.0 /
       25.7 ms (0 before); `--scan-delay 300ms` 300.1 / 300.7, two rounds
-      each; `1100ms` 1100.2 / 1100.6; `-T2` 400.2 / 401.0. Kept apart from
-      the port scan by the same gap. `-6 -O` is not concerned: 7.94's
-      `FPEngine.cc` does not look at the delay either. Covered by
+      each; `1100ms` 1100.2 / 1100.6; `-T2` 400.2 / 401.0. `-6 -O` is not
+      concerned: 7.94's `FPEngine.cc` does not look at the delay either.
+      Two things that the longer rounds would have made worse went with it:
+      the boot time is counted from when the round's first `SEQ` probe left
+      (`:2511`), not from the start of the scan; and a `SEQ` probe the system
+      refuses keeps its place among the send times (`:1757`), where those
+      after it moved up one. Covered by
       `every_probe_keeps_its_distance_without_a_scan_delay`,
-      `a_scan_delay_holds_between_probes_and_between_rounds` and
-      `a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis`.
+      `a_scan_delay_holds_between_probes_and_between_rounds`,
+      `a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis` and
+      `seq_report_is_a_deterministic_function_of_its_inputs`.
+- [ ] `osscan-one-host-at-a-time` (`cli::run_os_detection`; ports
+      `doSeqTests`, `doTUITests`) — **OS detection finishes one host before
+      it starts the next.** 7.94 takes a group at once, each host with its
+      own gap, so the waits overlap. The port's add up: two rounds at
+      `-T1 -O` are some 11.5 minutes a host. No probe leaves too early.
+      Arithmetic, not measured. Open.
 - [ ] `osscan-probe-order` (`core::osprobe::build::OsProbe::all`,
       `sys::osscan::record`; ports `buildTUIProbeList`,
-      `osscan2.cc:2447-2461`) — **the `IE` probes go last, where 7.94 sends
-      them right after the `SEQ` ones**, "important for ipid generation
+      `osscan2.cc:2447-2461`) — **the `IE` and `U1` probes go last, where 7.94 sends
+      them right after the `SEQ` ones** (`build.rs` says its order is the
+      C's; it is not), "important for ipid generation
       algorithm test" in its words. `SS` asks whether the first ICMP reply's
       IP ID is within three steps of the last TCP one's; the port has `T5`
       to `T7` in between, and also counts the replies to `OPS`, `ECN` and

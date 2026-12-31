@@ -5313,8 +5313,8 @@
   {
     "name": "osscan-delay: a refused probe is not counted",
     "file": "crates/sys/src/osscan.rs",
-    "old": "        pace.last_sent = sent_at;\n        if sender.send(&pkt).is_err() {\n            out.unsent.push(probe);\n            continue;\n        }\n",
-    "new": "        if sender.send(&pkt).is_err() {\n            out.unsent.push(probe);\n            continue;\n        }\n        pace.last_sent = sent_at;\n",
+    "old": "            out.unsent.push(probe);\n        }\n    }\n",
+    "new": "            out.unsent.push(probe);\n            pace.last_sent = pace.began;\n        }\n    }\n",
     "cmd": [
       "cargo",
       "test",
@@ -5344,6 +5344,60 @@
     ],
     "expect": [
       "osscan::tests::a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis"
+    ]
+  },
+  {
+    "name": "osscan-delay: the boot time is counted from the start of the scan",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "epoch.saturating_add(i64::try_from(waited).ok()?)",
+    "new": "epoch.saturating_add(i64::try_from(waited.min(0)).ok()?)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::seq_report_is_a_deterministic_function_of_its_inputs"
+    ]
+  },
+  {
+    "name": "osscan-delay: a refused SEQ probe loses its place",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "            out.unsent.push(probe);\n        }\n    }\n",
+    "new": "            out.unsent.push(probe);\n            if matches!(probe, OsProbe::Seq(_)) { out.seq_send_times.pop(); }\n        }\n    }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
+    ]
+  },
+  {
+    "name": "osscan-delay: the send times count from the start of the round",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "    let mut first_seq = None;\n",
+    "new": "    pace.began = Instant::now();\n    let mut first_seq = None;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
     ]
   }
 ]

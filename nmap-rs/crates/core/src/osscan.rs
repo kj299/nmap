@@ -42,9 +42,9 @@ pub struct ProbePorts {
     pub closed_tcp: Option<u16>,
     /// A UDP port believed closed, for `U1`.
     pub closed_udp: Option<u16>,
-    /// Whether `closed_tcp` was guessed rather than observed.
+    /// Whether `closed_tcp` was not seen to be closed: made up, or only unfiltered.
     pub closed_tcp_guessed: bool,
-    /// Whether `closed_udp` was guessed rather than observed.
+    /// Whether `closed_udp` was not seen to be closed: made up, or only unfiltered.
     pub closed_udp_guessed: bool,
 }
 
@@ -69,7 +69,8 @@ pub fn guessed_closed_port(random: u32) -> u16 {
 ///   picks a random high one and assumes it is closed. That assumption can be wrong, and
 ///   the resulting `T5`–`T7`/`U1` evidence is then meaningless — so the choice is recorded
 ///   in `closed_tcp_guessed`/`closed_udp_guessed` rather than being silently indistinguishable
-///   from an observed one. The C keeps no such flag.
+///   from an observed one. The C keeps no such flag, but does not record such a port,
+///   nor an unfiltered one, as the closed port it found.
 #[must_use]
 pub fn select_probe_ports(ports: &[Port], random: u32) -> ProbePorts {
     // First matching port, preferring a non-zero one — the C's "if it is zero, try another".
@@ -89,19 +90,17 @@ pub fn select_probe_ports(ports: &[Port], random: u32) -> ProbePorts {
 
     let open_tcp = pick(Protocol::Tcp, PortState::Open);
 
-    let (closed_tcp, closed_tcp_guessed) = match pick(Protocol::Tcp, PortState::Closed)
+    let closed = pick(Protocol::Tcp, PortState::Closed);
+    let closed_tcp_guessed = closed.is_none();
+    let closed_tcp = closed
         .or_else(|| pick(Protocol::Tcp, PortState::Unfiltered))
-    {
-        Some(p) => (Some(p), false),
-        None => (Some(guessed_closed_port(random)), true),
-    };
+        .or_else(|| Some(guessed_closed_port(random)));
 
-    let (closed_udp, closed_udp_guessed) = match pick(Protocol::Udp, PortState::Closed)
+    let closed = pick(Protocol::Udp, PortState::Closed);
+    let closed_udp_guessed = closed.is_none();
+    let closed_udp = closed
         .or_else(|| pick(Protocol::Udp, PortState::Unfiltered))
-    {
-        Some(p) => (Some(p), false),
-        None => (Some(guessed_closed_port(random)), true),
-    };
+        .or_else(|| Some(guessed_closed_port(random)));
 
     ProbePorts {
         open_tcp,
@@ -317,6 +316,16 @@ pub fn rounds_allowed(max_tries: usize, unfit: Option<&str>) -> usize {
 }
 
 impl SubmissionInputs {
+    /// Take in which ports the scan found, as the C records them (`initScanStats`,
+    /// `osscan2.cc:1056-1135`) and asks after them: a TCP port 0 counts as none
+    /// (`<= 0`, `FingerPrintResults.cc:162-166`), a UDP one does not (`< 0`, `:187`).
+    pub fn found(&mut self, ports: &ProbePorts) {
+        self.have_open_tcp_port = ports.open_tcp.is_some_and(|p| p != 0);
+        self.have_closed_tcp_port =
+            !ports.closed_tcp_guessed && ports.closed_tcp.is_some_and(|p| p != 0);
+        self.have_closed_udp_port = !ports.closed_udp_guessed && ports.closed_udp.is_some();
+    }
+
     /// Take in what one more round showed, as the C keeps it on the target
     /// (`endRound`, `osscan2.cc:816-847`): the distance is the latest round's, the
     /// timing ratio the worst so far, and a UDP port once proven closed by a `U1`
@@ -828,7 +837,9 @@ mod tests {
         let ports = vec![port(4444, Protocol::Tcp, PortState::Unfiltered)];
         let p = select_probe_ports(&ports, 0);
         assert_eq!(p.closed_tcp, Some(4444));
-        assert!(!p.closed_tcp_guessed, "an observed port is not a guess");
+        // Probed, but the C does not record it as a closed port found
+        // (`osscan2.cc:1104-1110`), so it is no surer than a guess.
+        assert!(p.closed_tcp_guessed);
     }
 
     #[test]
@@ -948,6 +959,45 @@ mod tests {
         assert_eq!(rounds_allowed(1, Some("unfit")), 1);
         assert_eq!(rounds_allowed(8, None), 8);
         assert_eq!(rounds_allowed(5, None), 5);
+    }
+
+    /// *Measured*: with 18022 open and port 0 closed, 7.94 sent 2 rounds, "Missing a
+    /// closed TCP port so results incomplete".
+    #[test]
+    fn a_port_zero_or_unfiltered_is_not_one_found() {
+        let found = |open_tcp, closed_tcp, closed_udp, guessed| {
+            let mut i = SubmissionInputs::default();
+            i.found(&ProbePorts {
+                open_tcp,
+                closed_tcp,
+                closed_udp,
+                closed_tcp_guessed: guessed,
+                closed_udp_guessed: guessed,
+            });
+            (
+                i.have_open_tcp_port,
+                i.have_closed_tcp_port,
+                i.have_closed_udp_port,
+            )
+        };
+        let (a, b, c) = (Some(22), Some(1), Some(2));
+        assert_eq!(found(a, b, c, false), (true, true, true));
+        assert_eq!(found(a, b, c, true), (true, false, false));
+        assert_eq!(found(None, b, c, false), (false, true, true));
+        let zero = Some(0);
+        assert_eq!(found(zero, zero, zero, false), (false, false, true));
+        // An unfiltered port is probed, but is not known to be closed.
+        let port = |protocol| {
+            Port::new(
+                7,
+                protocol,
+                PortState::Unfiltered,
+                crate::model::Reason::Reset,
+            )
+        };
+        let p = select_probe_ports(&[port(Protocol::Tcp), port(Protocol::Udp)], 0);
+        assert_eq!((p.closed_tcp, p.closed_udp), (Some(7), Some(7)));
+        assert!(p.closed_tcp_guessed && p.closed_udp_guessed);
     }
 
     #[test]

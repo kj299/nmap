@@ -565,12 +565,7 @@ pub async fn os_scan_host(
     // The probe ports come from what the scan actually found, not from a guess, wherever
     // the scan found anything usable.
     let selected = select_probe_ports(ports, rand_u32());
-    // A guessed port is no port found. The C keeps -1 for it.
-    rules.submission.have_open_tcp_port = selected.open_tcp.is_some();
-    rules.submission.have_closed_tcp_port =
-        selected.closed_tcp.is_some() && !selected.closed_tcp_guessed;
-    rules.submission.have_closed_udp_port =
-        selected.closed_udp.is_some() && !selected.closed_udp_guessed;
+    rules.submission.found(&selected);
     let params = ProbeParams {
         src: route.src.octets(),
         dst: target.octets(),

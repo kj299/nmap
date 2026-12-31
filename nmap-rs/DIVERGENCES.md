@@ -1059,8 +1059,8 @@ narrower *rendering* of the same result.
       kind are still all named, where 7.94 names one. The checks 7.94 makes
       after every option are not made once one has failed. A second `-iL`,
       `-S` or `--exclude-ports`, refused late before, is now such a failure
-      too. No warning is printed by a run that is refused for its options,
-      where 7.94 prints those of the options before the one that failed.
+      too. A run refused at such an option, or for its host group bounds,
+      prints no warning, where 7.94 prints those of the options before it.
       *Measured* for each pair of kinds. Tests:
       `the_first_option_that_fails_is_the_one_complained_of`,
       `an_option_for_one_use_is_refused_a_second`,
@@ -1097,18 +1097,33 @@ narrower *rendering* of the same result.
       fingerprint as if by `-T3` with no scan delay and no `-sU`, in the
       report too, so `-T5` was never the reason given; it now goes by the
       options used. A UDP port that answered in any round counts, not only
-      in the one reported. *Measured* on loopback, rounds sent by 7.94, the
+      in the one reported; a TCP port 0, or a port only unfiltered, does not
+      count as found; and the distance is the last round's, all as in 7.94. *Measured* on loopback, rounds sent by 7.94, the
       port before, and now: `-T5` 2, 5, 2; `-T5 --max-os-tries 8` 2, 8, 2; no
-      closed TCP port 2, 5, 2; `--scan-delay 501ms` 2, 5, 2; none of these 5,
+      closed TCP port 2, 5, 2; port 0 the closed one 2, 5, 2;
+      `--scan-delay 501ms` 2, 5, 2; none of these 5,
       5, 5. The rounds start as far apart as 7.94's (2.1 s) but for the
       fourth, which 7.94 puts off 1.5 s more. Probes that failed to send still
       make the port call a fingerprint unfit in the report
       (`osscan-unsent-is-not-unanswered`), but do not cut the rounds, since
       7.94 counts them for IPv6 alone. Tests: `osscan::tests::` in `core`,
-      `an_unfit_fingerprint_gets_two_rounds_at_most` and
-      `what_each_round_showed_is_kept_as_the_c_keeps_it`; in `sys`,
+      `an_unfit_fingerprint_gets_two_rounds_at_most`,
+      `what_each_round_showed_is_kept_as_the_c_keeps_it` and
+      `a_port_zero_or_unfiltered_is_not_one_found`;
+      `options::tests::an_os_fingerprint_is_judged_by_the_options_in_use`; in `sys`,
       `an_unfit_fingerprint_is_not_tried_past_two_rounds` and
       `a_fit_fingerprint_gets_every_round`.
+- [ ] `osscan-distance-not-all-known` (`cli::run_os_detection`,
+      `core::osprobe::icmpreply`; `osscan2.cc:833-843`,
+      `FingerPrintResults.cc:172-175`) — **Two hosts are judged at the wrong
+      distance.** 7.94 puts a host whose MAC address it has at 1 hop; the port
+      always takes the hops from the TTL quoted in the answer to `U1`, so a
+      host on the same segment that quotes a low one is called more than five
+      hops away and gets 2 rounds, not 5. And a TTL quoted at least 3 above
+      the one sent makes 7.94's distance negative and the fingerprint unfit;
+      the port has it unknown (`u1-distance-never-negative`), so it sends
+      every round and may offer the fingerprint for submission. Both need a
+      target that alters the TTL. Read, not measured. Open.
 - [ ] `osscan-ignores-scan-delay` (`sys::osscan::run_round`) — **OS detection
       does not keep `--scan-delay`.** The port's probes go out as if none was
       given, faster than asked. 7.94 spaces them by it. *Measured* on

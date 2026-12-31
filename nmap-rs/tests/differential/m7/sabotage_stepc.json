@@ -5164,5 +5164,60 @@
     "expect": [
       "only_the_first_failed_option_is_spoken_of"
     ]
+  },
+  {
+    "name": "osscan-rounds: a closed TCP port 0 counts",
+    "file": "crates/core/src/osscan.rs",
+    "old": "!ports.closed_tcp_guessed && ports.closed_tcp.is_some_and(|p| p != 0)",
+    "new": "!ports.closed_tcp_guessed && ports.closed_tcp.is_some()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_port_zero_or_unfiltered_is_not_one_found"
+    ]
+  },
+  {
+    "name": "osscan-rounds: an unfiltered port counts as closed",
+    "file": "crates/core/src/osscan.rs",
+    "old": "let closed_tcp_guessed = closed.is_none();",
+    "new": "let closed_tcp_guessed =\n        closed.is_none() && pick(Protocol::Tcp, PortState::Unfiltered).is_none();",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_port_zero_or_unfiltered_is_not_one_found"
+    ]
+  },
+  {
+    "name": "osscan-rounds: the timing is not asked",
+    "file": "crates/core/src/options.rs",
+    "old": "                .timing_template\n                .unwrap_or(TimingTemplate::Normal)\n                .level(),",
+    "new": "                .timing_template\n                .map_or(3, |_| 3),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_os_fingerprint_is_judged_by_the_options_in_use"
+    ]
   }
 ]

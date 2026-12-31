@@ -224,6 +224,21 @@ impl RunConfig {
                 .any(|d| is_stdout_dest(d))
     }
 
+    /// What the options say of whether an OS fingerprint will be fit to submit
+    /// (`FingerPrintResults.cc:154-187`). `-T0` and `-T1` have a scan delay of their
+    /// own.
+    pub fn os_submission_inputs(&self) -> crate::osscan::SubmissionInputs {
+        crate::osscan::SubmissionInputs {
+            scan_delay_ms: u64::try_from(self.timing_params().scan_delay_ms).unwrap_or(0),
+            timing_level: self
+                .timing_template
+                .unwrap_or(TimingTemplate::Normal)
+                .level(),
+            udp_scan_requested: self.scan == ScanKind::Udp,
+            ..crate::osscan::SubmissionInputs::default()
+        }
+    }
+
     /// Expand the strftime escapes in the output names, as 7.94 does when it
     /// reads them (`logfilename`): a name that comes to `-` is then stdout to
     /// all that asks. Once for the run, against its start time, so
@@ -2270,6 +2285,19 @@ mod tests {
         let c = cfg(&["--max-rate", "abc", "--ttl"]);
         assert_eq!(c.invalid.len(), 2);
         assert_eq!(c.invalid[1], "option '--ttl' requires an argument");
+    }
+
+    #[test]
+    fn an_os_fingerprint_is_judged_by_the_options_in_use() {
+        let of = |args: &[&str]| {
+            let i = cfg(args).os_submission_inputs();
+            (i.scan_delay_ms, i.timing_level, i.udp_scan_requested)
+        };
+        assert_eq!(of(&["-O"]), (0, 3, false));
+        assert_eq!(of(&["-O", "-T5"]), (0, 5, false));
+        assert_eq!(of(&["-O", "-T1"]), (15_000, 1, false));
+        assert_eq!(of(&["-O", "--scan-delay", "501ms", "-T1"]).0, 501);
+        assert_eq!(of(&["-O", "-sU"]), (0, 3, true));
     }
 
     /// 7.94 quits at the first option it cannot use, so that is the one named,

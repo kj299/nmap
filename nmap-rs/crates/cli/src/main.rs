@@ -118,8 +118,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    // Said only by a run that goes on: some are of options after the one that
-    // failed, which 7.94 never reaches.
+    // Not before the refusals above: some of these are of options after the one
+    // that failed, which 7.94 never reaches.
     for msg in cfg.timing_warnings() {
         eprintln!("{msg}");
     }
@@ -1125,17 +1125,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
         return out;
     };
 
-    // `OmitSubmissionFP` reads the timing and the scan type (`FingerPrintResults.cc:154-187`).
-    let known = SubmissionInputs {
-        // `-T0` and `-T1` have a delay of their own.
-        scan_delay_ms: u64::try_from(cfg.timing_params().scan_delay_ms).unwrap_or(0),
-        timing_level: cfg
-            .timing_template
-            .unwrap_or(TimingTemplate::Normal)
-            .level(),
-        udp_scan_requested: cfg.scan == ScanKind::Udp,
-        ..SubmissionInputs::default()
-    };
+    let known = cfg.os_submission_inputs();
 
     for host in &mut results.hosts {
         if host.state != HostState::Up {
@@ -1203,7 +1193,8 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             ..result.submission
         });
 
-        let distance = attribute_distance(facts, observation.distance);
+        // The last round's, as in the C, and so the one `reason` speaks of.
+        let distance = attribute_distance(facts, result.submission.distance);
 
         // The driver now collects these per round; the C keeps them on the target as a
         // side effect of fingerprinting.

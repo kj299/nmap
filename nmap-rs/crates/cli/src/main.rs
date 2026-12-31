@@ -76,10 +76,6 @@ async fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-    for msg in cfg.timing_warnings() {
-        eprintln!("{msg}");
-    }
-
     if !cfg.unrecognized.is_empty() {
         for flag in &cfg.unrecognized {
             eprintln!("nmap-rs: unrecognized or unsupported option '{flag}'");
@@ -89,6 +85,12 @@ async fn main() -> ExitCode {
              beyond what you asked for, and its argument would be read as a target."
         );
         eprintln!("See the output of nmap-rs -h for a summary of supported options.");
+        return ExitCode::FAILURE;
+    }
+    // --min-hostgroup/--max-hostgroup bind the host groups (`core::hostgroup`);
+    // a value C would quit on is refused as C refuses it.
+    if let Some(msg) = cfg.hostgroup_error() {
+        eprintln!("nmap-rs: {msg}");
         return ExitCode::FAILURE;
     }
     // Fail closed where the knob cannot yet be honoured. The port scans keep a
@@ -116,18 +118,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    // --min-hostgroup/--max-hostgroup bind the host groups (`core::hostgroup`);
-    // a value C would quit on is refused as C refuses it.
-    if let Some(msg) = cfg.hostgroup_error() {
-        eprintln!("nmap-rs: {msg}");
-        return ExitCode::FAILURE;
-    }
-    // `-iL`: C allows exactly one (`fatal("Only one input filename allowed")`).
-    // Refuse rather than pick one — scanning the wrong list is worse than not
-    // scanning.
-    if cfg.input_file_repeated {
-        eprintln!("nmap-rs: only one input filename allowed (-iL given more than once)");
-        return ExitCode::FAILURE;
+    // Said only by a run that goes on: some are of options after the one that
+    // failed, which 7.94 never reaches.
+    for msg in cfg.timing_warnings() {
+        eprintln!("{msg}");
     }
     // Target specs from `-iL`, after the positional ones. That order is the C's:
     // `grab_next_host_spec` (libnetutil/netutil.cc:3786) returns argv entries
@@ -152,13 +146,6 @@ async fn main() -> ExitCode {
 
     // Exclusions from `--exclude` and `--excludefile`, which combine: C loads
     // both into one `exclude_group` (nmap.cc:2070-2074).
-    // `-S` once only, matching C's
-    // `fatal("You can only use the source option once!")`. Two source addresses
-    // is not a preference to resolve — it is an ambiguous command.
-    if cfg.spoof_source_repeated {
-        eprintln!("nmap-rs: you can only use the source option (-S) once");
-        return ExitCode::FAILURE;
-    }
     let overrides = match packet_overrides(&cfg) {
         Ok(o) => o,
         Err(e) => {
@@ -250,12 +237,6 @@ async fn main() -> ExitCode {
     if cfg.port_spec.is_some() && cfg.fast_scan {
         eprintln!(
             "nmap-rs: You cannot use -F (fast scan) with -p (explicit port selection) but see --top-ports and --port-ratio to fast scan a range of ports"
-        );
-        return ExitCode::FAILURE;
-    }
-    if cfg.exclude_ports_repeated {
-        eprintln!(
-            "nmap-rs: Only 1 --exclude-ports option allowed, separate multiple ranges with commas."
         );
         return ExitCode::FAILURE;
     }

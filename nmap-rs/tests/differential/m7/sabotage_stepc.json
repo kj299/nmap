@@ -5109,5 +5109,60 @@
     "expect": [
       "osscan::tests::a_fit_fingerprint_gets_every_round"
     ]
+  },
+  {
+    "name": "first-error: a second value replaces the first",
+    "file": "crates/core/src/options.rs",
+    "old": "        invalid.push(says.to_string());\n",
+    "new": "        let _ = (invalid, says);\n        *slot = Some(v);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "options::"
+    ],
+    "expect": [
+      "options::tests::an_option_for_one_use_is_refused_a_second"
+    ]
+  },
+  {
+    "name": "first-error: warnings before the refusals",
+    "file": "crates/cli/src/main.rs",
+    "old": "    if !cfg.unrecognized.is_empty() {\n",
+    "new": "    for msg in cfg.timing_warnings() {\n        eprintln!(\"{msg}\");\n    }\n    if !cfg.unrecognized.is_empty() {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--no-fail-fast",
+      "--test",
+      "fail_closed"
+    ],
+    "expect": [
+      "only_the_first_failed_option_is_spoken_of"
+    ]
+  },
+  {
+    "name": "first-error: the host timeout refusal hides the rest",
+    "file": "crates/cli/src/main.rs",
+    "old": "    if !cfg.unrecognized.is_empty() {\n",
+    "new": "    if cfg.host_timeout_ms.is_some() {\n        return ExitCode::FAILURE;\n    }\n    if !cfg.unrecognized.is_empty() {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--no-fail-fast",
+      "--test",
+      "fail_closed"
+    ],
+    "expect": [
+      "only_the_first_failed_option_is_spoken_of"
+    ]
   }
 ]

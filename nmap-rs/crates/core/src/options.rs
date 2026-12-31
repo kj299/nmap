@@ -107,22 +107,15 @@ pub struct RunConfig {
     pub exclude: Option<String>,
     /// `--excludefile <file>`: a list file of hosts to leave out.
     pub exclude_file: Option<String>,
-    /// `-iL <file>`: read target specs from a file (`-` = stdin). C allows one
-    /// only (`fatal("Only one input filename allowed")`), so a second is
-    /// recorded as a conflict rather than silently replacing the first.
+    /// `-iL <file>`: read target specs from a file (`-` = stdin). One only.
     pub input_file: Option<String>,
-    /// `-iL` given more than once — refused, matching C.
-    pub input_file_repeated: bool,
     /// `--ttl N`: IP time-to-live for raw probes. C: `atoi`, then
     /// `fatal` unless 0..=255, so an out-of-range value is a refusal here too.
     pub ttl: Option<u8>,
     /// `--badsum`: send a deliberately wrong L4 checksum.
     pub bad_sum: bool,
-    /// `-S <addr>`: claim this source address on raw probes, as given.
+    /// `-S <addr>`: claim this source address on raw probes, as given. One only.
     pub spoof_source: Option<String>,
-    /// `-S` given more than once — refused, matching C's
-    /// `fatal("You can only use the source option once!")`.
-    pub spoof_source_repeated: bool,
     /// An option that only affects raw packets was given (`--ttl`, `--badsum`,
     /// `-S`). C tracks the same thing as `delayed_options.raw_scan_options` so it
     /// can tell the operator when the chosen scan cannot honour them.
@@ -136,11 +129,8 @@ pub struct RunConfig {
     /// `-F`: fast scan — the top 100 ports. Empirically identical to
     /// `--top-ports 100` (`services.cc:421` sets `level = 100`).
     pub fast_scan: bool,
-    /// `--exclude-ports <spec>`: ports to drop from the list, as given.
+    /// `--exclude-ports <spec>`: ports to drop from the list, as given. One only.
     pub exclude_ports: Option<String>,
-    /// `--exclude-ports` given more than once — refused, matching C's
-    /// `fatal("Only 1 --exclude-ports option allowed, …")`.
-    pub exclude_ports_repeated: bool,
     /// `--open`: show only hosts and ports that are (or may be) open.
     ///
     /// Two effects in C, and the second is easy to miss: every non-open state
@@ -412,16 +402,13 @@ impl Default for RunConfig {
             ttl: None,
             bad_sum: false,
             spoof_source: None,
-            spoof_source_repeated: false,
             raw_scan_options: false,
             exclude: None,
             exclude_file: None,
             input_file: None,
-            input_file_repeated: false,
             top_port_level: None,
             fast_scan: false,
             exclude_ports: None,
-            exclude_ports_repeated: false,
             open_only: false,
             reason: false,
             allports: false,
@@ -974,11 +961,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let key = long_flag(s, "exclude-ports", &mut keybuf2).unwrap_or("--exclude-ports");
                 let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
-                if cfg.exclude_ports.is_some() {
-                    cfg.exclude_ports_repeated = true;
-                } else {
-                    cfg.exclude_ports = Some(v);
-                }
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.exclude_ports,
+                    v,
+                    "Only 1 --exclude-ports option allowed, separate multiple ranges with commas.",
+                );
             }
 
             // ---- the -T group (M7.7) ------------------------------------
@@ -1338,11 +1326,13 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let (v, adv) = opt_value(args, i, "-S");
                 consumed_extra = adv;
                 cfg.raw_scan_options = true;
-                if cfg.spoof_source.is_some() {
-                    cfg.spoof_source_repeated = true;
-                } else {
-                    cfg.spoof_source = Some(v);
-                }
+                // 7.94 goes on to say how to give decoys, which the port has not.
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.spoof_source,
+                    v,
+                    "You can only use the source option once!",
+                );
             }
             // Scope options. These take a value, so they MUST consume it: an
             // unimplemented value-taking option used to leave its argument in
@@ -1370,11 +1360,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ if s.starts_with("-iL") || s.starts_with("--iL") => {
                 let key = if s.starts_with("--") { "--iL" } else { "-iL" };
                 let (v, adv) = long_opt_value(args, i, key);
-                if cfg.input_file.is_some() {
-                    cfg.input_file_repeated = true;
-                } else {
-                    cfg.input_file = Some(v);
-                }
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.input_file,
+                    v,
+                    "Only one input filename allowed",
+                );
                 consumed_extra = adv;
             }
             // Both spellings, because C nmap accepts both. `getopt_long_only`
@@ -1438,7 +1429,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             _ if s.starts_with("-p") => {
                 let (v, adv) = opt_value(args, i, "-p");
-                cfg.port_spec = Some(v);
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.port_spec,
+                    v,
+                    "Only 1 -p option allowed, separate multiple ranges with commas.",
+                );
                 consumed_extra = adv;
             }
             _ if long_flag(s, "min-rate", &mut keybuf).is_some() => {
@@ -1510,6 +1506,17 @@ pub fn parse_args(args: &[String]) -> RunConfig {
         }
     }
     cfg
+}
+
+/// Keep the value of an option that may be given once. A second is refused with
+/// 7.94's words: to use either alone would scan, or leave out, something other than
+/// was asked.
+fn only_once(invalid: &mut Vec<String>, slot: &mut Option<String>, v: String, says: &str) {
+    if slot.is_some() {
+        invalid.push(says.to_string());
+    } else {
+        *slot = Some(v);
+    }
 }
 
 /// Which kind of complaint the options so far have drawn. There is at most one,
@@ -2623,14 +2630,28 @@ mod tests {
         }
     }
 
-    /// C: `fatal("Only one input filename allowed")`. Recorded rather than
-    /// silently overwriting, so the CLI can refuse — quietly dropping the first
-    /// list would scan a different set than the operator asked for.
+    /// `nmap.cc:924`, `:969`, `:1263`, `:1274`; each *measured*.
     #[test]
-    fn a_second_input_file_is_recorded_as_a_conflict() {
-        let c = cfg(&["-iL", "a.txt", "-iL", "b.txt"]);
-        assert!(c.input_file_repeated);
-        assert_eq!(c.input_file.as_deref(), Some("a.txt"), "the first is kept");
+    fn an_option_for_one_use_is_refused_a_second() {
+        for (option, says) in [
+            ("-iL", "Only one input filename allowed"),
+            ("-S", "You can only use the source option once!"),
+            (
+                "-p",
+                "Only 1 -p option allowed, separate multiple ranges with commas.",
+            ),
+            (
+                "--exclude-ports",
+                "Only 1 --exclude-ports option allowed, separate multiple ranges with commas.",
+            ),
+        ] {
+            assert!(cfg(&[option, "1"]).invalid.is_empty(), "{option}");
+            assert_eq!(cfg(&[option, "1", option, "2"]).invalid, [says]);
+            let c = cfg(&[option, "1", option, "2", "--bogus"]);
+            assert!(c.unrecognized.is_empty(), "{option}");
+            let c = cfg(&["--bogus", option, "1", option, "2"]);
+            assert!(c.invalid.is_empty(), "{option}");
+        }
     }
 
     /// A short option's attached form must NOT lose a leading `=`: `-p` is in
@@ -2713,18 +2734,6 @@ mod tests {
         // The boundaries are accepted.
         assert_eq!(cfg(&["--ttl", "0", "-sS", "127.0.0.1"]).ttl, Some(0));
         assert_eq!(cfg(&["--ttl", "255", "-sS", "127.0.0.1"]).ttl, Some(255));
-    }
-
-    /// C: `fatal("You can only use the source option once!")`.
-    #[test]
-    fn a_second_source_address_is_recorded_as_a_conflict() {
-        let c = cfg(&["-S", "1.1.1.1", "-S", "2.2.2.2", "-sS", "127.0.0.1"]);
-        assert!(c.spoof_source_repeated);
-        assert_eq!(
-            c.spoof_source.as_deref(),
-            Some("1.1.1.1"),
-            "the first is kept"
-        );
     }
 
     /// A scan that names none of them must not set the raw flag, or every

@@ -1057,9 +1057,26 @@ narrower *rendering* of the same result.
       the first kind. Nothing was scanned either way. Now the kind of the
       first complaint is kept and the others are dropped; more of the same
       kind are still all named, where 7.94 names one. The checks 7.94 makes
-      after every option are not made once one has failed. *Measured* for each
-      pair of kinds. Test:
-      `the_first_option_that_fails_is_the_one_complained_of`.
+      after every option are not made once one has failed. A second `-iL`,
+      `-S` or `--exclude-ports`, refused late before, is now such a failure
+      too. No warning is printed by a run that is refused for its options,
+      where 7.94 prints those of the options before the one that failed.
+      *Measured* for each pair of kinds. Tests:
+      `the_first_option_that_fails_is_the_one_complained_of`,
+      `an_option_for_one_use_is_refused_a_second`,
+      `only_the_first_failed_option_is_spoken_of`.
+- [x] `second-port-list-replaced-the-first` (`core::options`; ports
+      `nmap.cc:1262-1263`) — **`-p 1 -p 2` scanned port 2 alone.** 7.94
+      refuses a second `-p`, "Only 1 -p option allowed, separate multiple
+      ranges with commas."; the port dropped the first list without a word.
+      It now refuses as 7.94 does. *Measured*. Tests:
+      `an_option_for_one_use_is_refused_a_second`,
+      `only_the_first_failed_option_is_spoken_of`.
+- [ ] `input-file-opened-after-options` (`cli::main`; `nmap.cc:922-933`) —
+      **A missing `-iL` file is spoken of too late.** 7.94 opens it as it
+      reads the option, so it is named before a bad option after it; the port
+      opens it once every option is read, so `-iL missing --max-os-tries 0`
+      speaks of the tries. Nothing is scanned either way. *Measured*. Open.
 - [ ] `version-and-help-before-errors` (`cli::main`; `nmap.cc:1079-1081`,
       `:1404-1411`) — **`--version` and `-h` win over an earlier error.** 7.94
       takes the options in order, so `--bogus --version` is refused and exits
@@ -1068,7 +1085,8 @@ narrower *rendering* of the same result.
 - [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
       cut short is not known.** getopt takes any prefix that only one option
       has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
-      them as unknown options, and scans nothing. *Measured*. Open.
+      them, mostly as unknown options (`-port 0.5`, 7.94's `--port-ratio`, as
+      a bad `-p`), and scans nothing. *Measured*. Open.
 - [x] `osscan-tries-not-capped` (`core::osscan::rounds_allowed`,
       `sys::osscan`, `cli`; ports `osscan2.cc:926-928`,
       `FingerPrintResults.cc:151-201`) — **The OS scan took more rounds than

@@ -255,7 +255,7 @@ fn two_input_files_are_refused() {
     assert!(!ok);
     assert!(hosts_in(&stdout).is_empty());
     assert!(
-        stderr.contains("only one input filename allowed"),
+        stderr.contains("Only one input filename allowed"),
         "got: {stderr}"
     );
 }

@@ -236,3 +236,34 @@ fn an_option_missing_its_value_refuses_to_scan() {
         assert!(stdout.is_empty(), "{arg}: {stdout}");
     }
 }
+
+/// The first option that fails is the one named, before the port's own refusals
+/// and with no warning of an option after it, which 7.94 never reaches.
+/// *Measured*, but for the port's own message, which 7.94 has no part of.
+#[test]
+fn only_the_first_failed_option_is_spoken_of() {
+    const GROUP: &str = "Minimum host group size may not be set to greater than maximum size";
+    let group = ["--max-hostgroup", "1", "--min-hostgroup", "5"];
+    let timeout = ["--host-timeout", "5", "-sV"];
+    let parallel = ["--min-parallelism", "200"];
+    for (args, says) in [
+        ([&["--bogus"][..], &timeout].concat(), "'--bogus'"),
+        ([&group[..], &timeout].concat(), GROUP),
+        ([&group[..], &parallel].concat(), GROUP),
+        ([&["--bogus"][..], &parallel].concat(), "'--bogus'"),
+        (
+            vec!["-p", "2", "--bogus"],
+            "Only 1 -p option allowed, separate multiple ranges with commas.",
+        ),
+    ] {
+        let all = [&["-n", "-Pn", "-sT", "-p", "1", "127.0.0.1"][..], &args].concat();
+        let (stdout, stderr, ok) = run(&all);
+        assert!(!ok, "{args:?} must exit non-zero");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(
+            !stderr.contains("host-timeout") && !stderr.contains("Warning"),
+            "{args:?}: {stderr}"
+        );
+    }
+}

@@ -2,7 +2,7 @@
 //! `sendTOpsProbe`, `sendTEcnProbe`, `sendT1_7Probe`, `sendTIcmpProbe`, `sendTUdpProbe`
 //! and the three low-level senders they call.
 //!
-//! The probe battery, in the order the C sends it:
+//! The probe battery (the order it is sent in is [`OsProbe::all`]'s):
 //!
 //! | Probe | Packet | Target port |
 //! |-------|--------|-------------|
@@ -111,13 +111,19 @@ pub enum OsProbe {
 }
 
 impl OsProbe {
-    /// Every probe, in the order the C sends them.
+    /// Every probe, in the order the C sends them (`buildSeqProbeList`,
+    /// `buildTUIProbeList`). The `IE` pair follows the `SEQ` six at once because `SS`
+    /// compares their IP IDs: any other probe answered in between moves a shared counter
+    /// on, and it no longer looks shared.
     #[must_use]
     pub fn all() -> Vec<OsProbe> {
         let mut v = Vec::new();
         for i in 0..NUM_SEQ_SAMPLES {
             v.push(OsProbe::Seq(i));
         }
+        v.push(OsProbe::Ie(0));
+        v.push(OsProbe::Ie(1));
+        v.push(OsProbe::U1);
         for i in 0..NUM_SEQ_SAMPLES {
             v.push(OsProbe::Ops(i));
         }
@@ -125,9 +131,6 @@ impl OsProbe {
         for n in 1..=7u8 {
             v.push(OsProbe::T(n));
         }
-        v.push(OsProbe::Ie(0));
-        v.push(OsProbe::Ie(1));
-        v.push(OsProbe::U1);
         v
     }
 
@@ -512,6 +515,24 @@ mod tests {
         let offset = usize::from(ip.ihl).saturating_mul(4);
         let tcp = TcpHeader::parse(&bytes[offset..]).expect("tcp parses");
         (ip, tcp)
+    }
+
+    /// `osscan2.cc:1441-1490`.
+    #[test]
+    fn the_echo_probes_follow_the_seq_ones_at_once() {
+        let all = OsProbe::all();
+        assert_eq!(
+            all[5..10],
+            [
+                OsProbe::Seq(5),
+                OsProbe::Ie(0),
+                OsProbe::Ie(1),
+                OsProbe::U1,
+                OsProbe::Ops(0),
+            ]
+        );
+        assert_eq!(all[14..17], [OsProbe::Ops(5), OsProbe::Ecn, OsProbe::T(1)]);
+        assert_eq!(all.last(), Some(&OsProbe::T(7)));
     }
 
     #[test]

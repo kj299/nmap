@@ -67,7 +67,8 @@ pub enum TsClass {
 pub struct SeqInputs {
     /// Replies to the six `SEQ` probes, in probe order. `None` where no reply arrived.
     pub replies: Vec<Option<SeqReply>>,
-    /// IP IDs from replies on the **open** TCP port.
+    /// IP IDs of the SYN/ACKs to the `SEQ` probes, the only samples of the **open** TCP
+    /// port's counter.
     pub tcp_ipids: Vec<u16>,
     /// IP IDs from replies on a **closed** TCP port.
     pub closed_tcp_ipids: Vec<u16>,

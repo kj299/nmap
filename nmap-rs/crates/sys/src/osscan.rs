@@ -25,10 +25,12 @@
 //! `max_timing_ratio`. So this driver reuses the layer below the engine — [`AsyncCapture`],
 //! [`RawSender`] and the timeout math — with its own schedule.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use nmap_core::headers::tcp::{TH_ACK, TH_RST, TH_SYN};
 use nmap_core::ipid::get_ipid_sequence_16;
 use nmap_core::osdb::model::{FingerPrintDb, TestId};
 use nmap_core::osdb::score::{match_fingerprint, MatchResults, GUESS_THRESHOLD};
@@ -39,7 +41,7 @@ use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, NUM_SEQ_SAMPL
 use nmap_core::osprobe::demux::{demux, tcp_timestamp, Demuxed, ProbeReply};
 use nmap_core::osprobe::icmpreply::U1Sent;
 use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, Uptime};
-use nmap_core::osprobe::tcpreply::ProbeContext;
+use nmap_core::osprobe::tcpreply::{ProbeContext, TcpReply};
 use nmap_core::osscan::{
     best_round, rounds_allowed, submission_reason, HostFacts, Round, SeqReport, SubmissionInputs,
 };
@@ -69,12 +71,8 @@ const CAPTURE_CAPACITY: usize = 2048;
 pub struct RoundCapture {
     /// Replies collected, keyed by the probe each answers.
     pub replies: HashMap<OsProbe, ProbeReply>,
-    /// IP IDs from replies on the open TCP port, in probe order.
-    pub tcp_ipids: Vec<u16>,
-    /// IP IDs from replies on the closed TCP port.
-    pub closed_tcp_ipids: Vec<u16>,
-    /// IP IDs from the ICMP echo replies.
-    pub icmp_ipids: Vec<u16>,
+    /// The IP ID of each of those replies.
+    pub ip_ids: HashMap<OsProbe, u16>,
     /// When each `SEQ` probe was sent, by its number, in microseconds since the scan of
     /// the host began. One the system refused is in too, as in the C
     /// (`osscan2.cc:1757`), so that the others keep their places.
@@ -128,6 +126,25 @@ impl Pace {
 }
 
 impl RoundCapture {
+    /// The IP IDs of the replies to `probes`, in that order, whatever order they came in.
+    fn ip_ids_of(&self, probes: impl IntoIterator<Item = OsProbe>) -> Vec<u16> {
+        probes
+            .into_iter()
+            .filter_map(|p| self.ip_ids.get(&p).copied())
+            .collect()
+    }
+
+    /// The reply to the `SEQ` probe `i`, if it is a SYN/ACK. The C takes no sample from
+    /// any other (`processTSeqResp`).
+    fn seq_reply(&self, i: u8) -> Option<&TcpReply> {
+        match self.replies.get(&OsProbe::Seq(i))? {
+            ProbeReply::Tcp(t) if t.flags & (TH_RST | TH_SYN | TH_ACK) == TH_SYN | TH_ACK => {
+                Some(t)
+            }
+            _ => None,
+        }
+    }
+
     /// The C's `timingRatio()`: how much longer the `SEQ` probes actually took than they
     /// should have. Far from 1.0 means the ISN analysis cannot be trusted.
     ///
@@ -152,10 +169,7 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
     // the others, because the analysis reads the gaps between consecutive samples.
     let replies = (0..NUM_SEQ_SAMPLES)
         .map(|i| {
-            let t = match capture.replies.get(&OsProbe::Seq(i)) {
-                Some(ProbeReply::Tcp(t)) => t,
-                _ => return None,
-            };
+            let t = capture.seq_reply(i)?;
             Some(SeqReply {
                 isn: t.seq,
                 ip_id: 0,
@@ -167,9 +181,16 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
 
     SeqInputs {
         replies,
-        tcp_ipids: capture.tcp_ipids.clone(),
-        closed_tcp_ipids: capture.closed_tcp_ipids.clone(),
-        icmp_ipids: capture.icmp_ipids.clone(),
+        // Each counter is sampled by its own probes alone (`osscan2.cc:1921`, `:1964`,
+        // `:1984`): stacks commonly keep different ones for open-port TCP, closed-port TCP
+        // and ICMP, and comparing them is what `CI`, `II` and `SS` do.
+        tcp_ipids: capture.ip_ids_of(
+            (0..NUM_SEQ_SAMPLES)
+                .filter(|i| capture.seq_reply(*i).is_some())
+                .map(OsProbe::Seq),
+        ),
+        closed_tcp_ipids: capture.ip_ids_of((5..=7).map(OsProbe::T)),
+        icmp_ipids: capture.ip_ids_of((0..2).map(OsProbe::Ie)),
         ts_class: nmap_core::osprobe::seq::TsClass::Unknown,
         is_localhost: params.src == params.dst,
         scan_delay_ms: capture.scan_delay_ms,
@@ -204,12 +225,12 @@ pub fn seq_report(
         // sequence gates and all three value lists are bounded by it.
         responses: analysis.responses,
         seqs: samples.iter().map(|r| r.isn).collect(),
-        ipids: capture.tcp_ipids.clone(),
+        ipids: inputs.tcp_ipids.clone(),
         timestamps: samples.iter().map(|r| r.timestamp).collect(),
         // `si.index` is the same number the `SP` attribute hex-encodes.
         index: analysis.sp_index.unwrap_or(0),
         ipid_class: get_ipid_sequence_16(
-            &capture
+            &inputs
                 .tcp_ipids
                 .iter()
                 .map(|v| u32::from(*v))
@@ -396,21 +417,12 @@ fn record(out: &mut RoundCapture, frame: &[u8], eth_included: bool, params: &Pro
         return;
     };
 
-    // The IP-ID counters are kept apart on purpose: stacks commonly use a different
-    // counter for open-port TCP, closed-port TCP and ICMP, and comparing them is what the
-    // `CI`/`II`/`SS` attributes measure. Mixing them would erase the signal.
-    match probe {
-        OsProbe::Seq(_) | OsProbe::Ops(_) | OsProbe::Ecn | OsProbe::T(1..=4) => {
-            out.tcp_ipids.push(ip_id);
-        }
-        OsProbe::T(_) => out.closed_tcp_ipids.push(ip_id),
-        OsProbe::Ie(_) => out.icmp_ipids.push(ip_id),
-        OsProbe::U1 => {}
-    }
-
     // First reply wins: a retransmission or a duplicate must not overwrite the sample the
-    // timing analysis was measured against.
-    out.replies.entry(probe).or_insert(reply);
+    // timing analysis was measured against, nor add a second one of a counter.
+    if let Entry::Vacant(slot) = out.replies.entry(probe) {
+        slot.insert(reply);
+        out.ip_ids.insert(probe, ip_id);
+    }
 }
 
 /// Run one round and assemble the observed fingerprint.
@@ -1016,8 +1028,9 @@ mod tests {
             capture.replies.keys().collect::<Vec<_>>()
         );
         // T5 answers on the closed port, so its IP ID belongs to the closed-port counter.
-        assert_eq!(capture.closed_tcp_ipids, vec![0x2a]);
-        assert_eq!(capture.icmp_ipids, vec![0x2b]);
+        let inputs = seq_inputs(&capture, &p);
+        assert_eq!(inputs.closed_tcp_ipids, vec![0x2a]);
+        assert_eq!(inputs.icmp_ipids, vec![0x2b]);
 
         // T5 answered, so the fingerprint records a response for it...
         let t5 = observation.fingerprint.test(TestId::T5).expect("T5 test");
@@ -1055,6 +1068,38 @@ mod tests {
             urgent_ptr: 0,
             segment,
         }
+    }
+
+    /// A host with one counter for all it sends answers the battery in the order it is
+    /// sent, and `SS` says so. Only the `SEQ` probes sample the TCP counter, by their
+    /// number and only where a SYN/ACK came back.
+    #[test]
+    fn a_shared_ip_id_counter_is_seen_to_be_shared() {
+        let mut capture = RoundCapture::default();
+        for (n, probe) in OsProbe::all().into_iter().enumerate() {
+            let n = u16::try_from(n).expect("small");
+            capture.seq_send_times.push(u64::from(n) * 100_000);
+            capture
+                .replies
+                .insert(probe, ProbeReply::Tcp(seq_reply(1000 + u32::from(n), 0)));
+            capture.ip_ids.insert(probe, 500 + n);
+        }
+        let inputs = seq_inputs(&capture, &params());
+        assert_eq!(inputs.tcp_ipids, [500, 501, 502, 503, 504, 505]);
+        assert_eq!(inputs.icmp_ipids, [506, 507]);
+        assert_eq!(inputs.closed_tcp_ipids, [520, 521, 522]);
+        assert_eq!(analyze_seq(&inputs).ss.as_deref(), Some("S"));
+        assert_eq!(seq_report(&capture, &params(), None).0.ipids.len(), 6);
+
+        // A reset in answer to one is no sample of anything.
+        let mut reset = seq_reply(0, 0);
+        reset.flags = TH_RST | TH_ACK;
+        capture
+            .replies
+            .insert(OsProbe::Seq(1), ProbeReply::Tcp(reset));
+        let inputs = seq_inputs(&capture, &params());
+        assert_eq!(inputs.tcp_ipids, [500, 502, 503, 504, 505]);
+        assert_eq!(analyze_seq(&inputs).responses, 5);
     }
 
     // The uptime path, end to end through the driver, with a FIXED epoch — so it proves
@@ -1113,6 +1158,7 @@ mod tests {
             frames: Arc::new(Mutex::new(frames)),
         };
         let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
+        assert_eq!(seq_inputs(&capture, &p).closed_tcp_ipids, vec![1]);
         match capture.replies.get(&OsProbe::T(5)) {
             Some(ProbeReply::Tcp(t)) => {
                 assert_eq!(t.window, 111, "a duplicate overwrote the first")

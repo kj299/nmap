@@ -5399,5 +5399,113 @@
     "expect": [
       "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
     ]
+  },
+  {
+    "name": "osscan-order: the echo probes follow the others",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "        v.push(OsProbe::U1);\n        for i in 0..NUM_SEQ_SAMPLES {\n            v.push(OsProbe::Ops(i));\n        }\n",
+    "new": "        v.push(OsProbe::U1);\n        for i in 0..NUM_SEQ_SAMPLES {\n            v.insert(6, OsProbe::Ops(i));\n        }\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::the_echo_probes_follow_the_seq_ones_at_once"
+    ]
+  },
+  {
+    "name": "osscan-order: U1 goes last",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "        v.push(OsProbe::Ie(0));\n        v.push(OsProbe::Ie(1));\n        v.push(OsProbe::U1);\n",
+    "new": "        v.push(OsProbe::Ie(0));\n        v.push(OsProbe::Ie(1));\n        let _late = OsProbe::U1;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::the_echo_probes_follow_the_seq_ones_at_once"
+    ]
+  },
+  {
+    "name": "osscan-order: T4 samples the closed port counter",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "(5..=7).map(OsProbe::T)",
+    "new": "(4..=7).map(OsProbe::T)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_shared_ip_id_counter_is_seen_to_be_shared"
+    ]
+  },
+  {
+    "name": "osscan-order: a reset is a sample",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "t.flags & (TH_RST | TH_SYN | TH_ACK) == TH_SYN | TH_ACK",
+    "new": "t.flags & TH_ACK == TH_ACK",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_shared_ip_id_counter_is_seen_to_be_shared"
+    ]
+  },
+  {
+    "name": "osscan-order: a reset samples the counter",
+    "file": "crates/sys/src/osscan.rs",
+    "old": ".filter(|i| capture.seq_reply(*i).is_some())",
+    "new": ".filter(|i| *i < NUM_SEQ_SAMPLES)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_shared_ip_id_counter_is_seen_to_be_shared"
+    ]
+  },
+  {
+    "name": "osscan-order: a duplicate samples the counter anew",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        slot.insert(reply);\n        out.ip_ids.insert(probe, ip_id);\n    }\n",
+    "new": "        slot.insert(reply);\n    }\n    out.ip_ids.insert(probe, ip_id);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_duplicate_reply_does_not_replace_the_first"
+    ]
   }
 ]

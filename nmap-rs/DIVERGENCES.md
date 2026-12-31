@@ -1152,17 +1152,33 @@ narrower *rendering* of the same result.
       own gap, so the waits overlap. The port's add up: two rounds at
       `-T1 -O` are some 11.5 minutes a host. No probe leaves too early.
       Arithmetic, not measured. Open.
-- [ ] `osscan-probe-order` (`core::osprobe::build::OsProbe::all`,
-      `sys::osscan::record`; ports `buildTUIProbeList`,
-      `osscan2.cc:2447-2461`) — **the `IE` and `U1` probes go last, where 7.94 sends
-      them right after the `SEQ` ones** (`build.rs` says its order is the
-      C's; it is not), "important for ipid generation
-      algorithm test" in its words. `SS` asks whether the first ICMP reply's
-      IP ID is within three steps of the last TCP one's; the port has `T5`
-      to `T7` in between, and also counts the replies to `OPS`, `ECN` and
-      `T1` to `T4` as TCP samples, so a host with one counter for all can
-      come out as `SS=O`, not `S`, and match a wrong system. Read, not
-      measured: Linux loopback gives no `SS`. Open.
+- [x] `osscan-probe-order` (`core::osprobe::build::OsProbe::all`,
+      `sys::osscan::seq_inputs`; ports `buildTUIProbeList`,
+      `osscan2.cc:1921`, `:1964`, `:1984`, `:2447-2461`) — **a host with one
+      IP ID counter for all it sends came out as having two** (`SS=O`, where
+      7.94 has `SS=S`), and could so match a wrong system. `SS` asks whether
+      the first ICMP reply's IP ID is within three steps of the last `SEQ`
+      reply's. The port sent the `IE` probes last, 14 probes later, and took
+      the replies to `OPS`, `ECN` and `T1` to `T4` for samples of the TCP
+      counter too, in the order they came in, duplicates included. It now
+      sends `IE` and `U1` right after the `SEQ` six, as 7.94 does, and takes
+      from each counter only the samples 7.94 takes, by probe number, the
+      first reply to each. A `SEQ` probe answered by anything but a SYN/ACK
+      gives none, nor counts as answered (`processTSeqResp`). *Measured*
+      with `tests/differential/m5/ipid_target.py`, a host behind a TUN device
+      in a network namespace of its own: `TI`, `CI`, `II`, `SS`, the
+      `ipidsequence` and the order the probes arrive in agree with 7.94 for
+      one counter and for two. Covered by
+      `the_echo_probes_follow_the_seq_ones_at_once`,
+      `a_shared_ip_id_counter_is_seen_to_be_shared` and
+      `a_duplicate_reply_does_not_replace_the_first`.
+- [ ] `osscan-repeated-ipid-kept` (`sys::osscan::record`; ports
+      `osscan2.cc:2609-2613`) — **a host that puts the same IP ID, not zero,
+      in every packet gives 7.94 one `SEQ` reply, and the port six.** 7.94
+      takes a `SEQ` reply with the IP ID of the one before for a duplicate
+      and drops it, so it reports no `SP`, `GCD`, `ISR` or `TI` and no
+      `ipidsequence`; the port reports them all. The database was gathered
+      with 7.94's rule. *Measured* with `ipid_target.py` (`constant`). Open.
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
       `--max-os-tries`.** 7.94 sends a probe again up to that many times; the

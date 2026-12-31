@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""OS detection of a host whose IP IDs we choose, by 7.94 and by the port.
+
+The target is this script, behind a TUN device at 192.0.2.2 (TEST-NET-1), in a network
+namespace of its own with no other interface up, so nothing can leave the machine. Linux loopback answers with an IP ID of zero, which tells nothing of
+`SEQ`'s `TI`, `CI`, `II` and `SS`; here the counters are
+
+  shared   one for every packet sent
+  split    one for TCP and one, far ahead, for ICMP
+  constant the same IP ID in every packet
+
+The probes of both tools are compared too: the order in which each kind is first sent.
+
+Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
+Exits 0 when both tools agree in every mode.
+"""
+import ctypes
+import fcntl
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+US, TARGET = "192.0.2.1", "192.0.2.2"
+OPEN, CLOSED = 80, 81
+TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 0x0001, 0x1000
+SIOCSIFADDR, SIOCSIFNETMASK, SIOCGIFFLAGS, SIOCSIFFLAGS = 0x8916, 0x891C, 0x8913, 0x8914
+# One database for both, and 7.94 cannot read the tree's own, which is newer.
+DATA = os.environ.get("NMAPDIR", "/usr/share/nmap")
+
+
+def checksum(data):
+    data += b"\0" * (len(data) % 2)
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+class Target(threading.Thread):
+    """Answers as a plain TCP/IP stack would, and notes the probes it is sent."""
+
+    def __init__(self, mode, iface="ostun0"):
+        super().__init__(daemon=True)
+        self.mode, self.kinds, self.stop = mode, [], False
+        self.tcp_id, self.icmp_id = 1000, 30000
+        self.isn, self.began = 0x10000000, time.time()
+        self.tun = os.open("/dev/net/tun", os.O_RDWR)
+        name = iface.encode()
+        fcntl.ioctl(self.tun, TUNSETIFF, struct.pack("16sH", name, IFF_TUN | IFF_NO_PI))
+        ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for req, addr in (SIOCSIFADDR, US), (SIOCSIFNETMASK, "255.255.255.0"):
+            sa = struct.pack("=HH4s8x", socket.AF_INET, 0, socket.inet_aton(addr))
+            fcntl.ioctl(ctl, req, struct.pack("16s16s", name, sa))
+        flags = struct.unpack("16sH", fcntl.ioctl(ctl, SIOCGIFFLAGS, struct.pack("16sH", name, 0)))[1]
+        fcntl.ioctl(ctl, SIOCSIFFLAGS, struct.pack("16sH", name, flags | 1))
+        ctl.close()
+
+    def ip_id(self, proto):
+        if self.mode == "constant":
+            return 0x1234
+        if self.mode == "split" and proto == 1:
+            self.icmp_id += 1
+            return self.icmp_id
+        self.tcp_id += 1
+        return self.tcp_id
+
+    def send(self, dst, proto, body):
+        head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), self.ip_id(proto), 0, 128,
+                           proto, 0, socket.inet_aton(TARGET), dst)
+        os.write(self.tun, head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body)
+
+    def tcp(self, ip, seg):
+        sport, dport, seq, ack, off, flags = struct.unpack("!HHIIBB", seg[:14])
+        if flags & 4:
+            return
+        opts = seg[20:(off >> 4) * 4]
+        kind = (dport, flags, len(opts))
+        reply = None
+        if dport == OPEN and flags & 0x12 == 2:
+            # A probe of the port scan has an MSS option at most.
+            if len(opts) > 4:
+                self.kinds.append("ECN" if flags & 0xC0 else "SF" if flags & 1 else "SYN")
+            self.isn += 6400
+            ticks = int((time.time() - self.began) * 10) + 5000
+            o = b"\x02\x04\x05\xb4\x01\x01\x08\x0a" + struct.pack("!II", ticks, 0)
+            reply = (self.isn, seq + 1, 0x12, 16384, o)
+        elif flags & 0x10:
+            self.kinds.append("T-open" if dport == OPEN else "T-closed")
+            reply = (ack, 0, 4, 0, b"")
+        elif dport != OPEN:
+            if len(opts) > 4:
+                self.kinds.append("T-closed")
+            reply = (0, seq + (flags >> 1 & 1) + (flags & 1), 0x14, 0, b"")
+        elif opts:
+            self.kinds.append("T-open")
+        if reply:
+            s, a, fl, win, o = reply
+            t = struct.pack("!HHIIBBHHH", dport, sport, s & 0xFFFFFFFF, a & 0xFFFFFFFF,
+                            (20 + len(o)) // 4 << 4, fl, win, 0, 0) + o
+            pseudo = socket.inet_aton(TARGET) + ip[12:16] + struct.pack("!BBH", 0, 6, len(t))
+            t = t[:16] + struct.pack("!H", checksum(pseudo + t)) + t[18:]
+            self.send(ip[12:16], 6, t)
+
+    def run(self):
+        while not self.stop:
+            if not select.select([self.tun], [], [], 0.1)[0]:
+                continue
+            ip = os.read(self.tun, 65535)
+            if len(ip) < 28 or ip[0] >> 4 != 4 or ip[16:20] != socket.inet_aton(TARGET):
+                continue
+            l4 = ip[(ip[0] & 15) * 4:]
+            if ip[9] == 6 and len(l4) >= 20:
+                self.tcp(ip, l4)
+            elif ip[9] == 1 and l4[0] == 8:
+                self.kinds.append("IE")
+                e = b"\0" + l4[1:2] + b"\0\0" + l4[4:]
+                self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
+            elif ip[9] == 17:
+                self.kinds.append("U1")
+                e = b"\x03\x03\0\0\0\0\0\0" + ip[:28]
+                self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
+        os.close(self.tun)
+
+
+def scan(binary, mode, data):
+    target = Target(mode)
+    target.start()
+    cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", "1", "-oX", "-", TARGET]
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
+    target.stop = True
+    target.join()
+    out = run.stdout.replace("&#xa;", "\n").replace("&#x25;", "%")
+    joined = re.sub(r"\nOS:", "", out)
+    seq = re.search(r"SEQ\(([^)]*)\)", joined)
+    attrs = dict(a.split("=") for a in seq[1].split("%") if "=" in a) if seq else {}
+    if not seq or not target.kinds:
+        sys.exit(f"{binary} did not fingerprint the target:\n{out[-1500:]}{run.stderr[-1500:]}")
+    ids = re.search(r'<ipidsequence class="([^"]*)" values="([^"]*)"', out)
+    first = list(dict.fromkeys(target.kinds))
+    return {
+        "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
+        "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
+        "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
+        "probe order": first,
+    }, target.kinds, run.stderr
+
+
+def main():
+    # CLONE_NEWNET: from here on there is no way out of this process and its children.
+    if ctypes.CDLL(None, use_errno=True).unshare(0x40000000):
+        sys.exit(f"SKIP: no network namespace ({os.strerror(ctypes.get_errno())})")
+    port = os.path.abspath(sys.argv[1])
+    rest = sys.argv[2:]
+    nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
+    differ = 0
+    with tempfile.TemporaryDirectory() as data:
+        for mode in rest or ["shared", "split"]:
+            (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
+            for what in a:
+                same = a[what] == b[what]
+                differ += not same
+                print(f"{'ok  ' if same else 'DIFF'} {mode:8} {what}: nmap {a[what]}" + ("" if same else f"  port {b[what]}"))
+            if os.environ.get("V"):
+                print(" nmap", ka, "\n port", kb, "\n", eb)
+    print("MATCH" if not differ else f"{differ} differences")
+    return bool(differ)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

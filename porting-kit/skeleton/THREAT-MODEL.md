@@ -36,6 +36,15 @@ the option's *default* value, not from the branch that looks like the main path.
 | Claim | Read from (`rev:path:line`, incl. where the default is set) | Why unmeasured here | Step that will measure it |
 |---|---|---|---|
 
+### 2c. Resource bounds (LESSONS #040, #060)
+One row per size an untrusted party, or the caller's own arguments, can choose:
+bytes, items, nesting, a count on the command line. Each needs its own
+`scale_check.py` run in CI, holding the exponents declared here: one run scales
+one axis, and a cost nobody scaled is a cost nobody bounded. A row that is not
+gated says so and why.
+| Size axis | Command that scales it | Time n^ | Memory n^ | Gate |
+|---|---|---|---|---|
+
 ## 3. Privilege transitions
 Where does the tool gain/drop privilege, elevate, or act on another security
 principal's behalf? Each is an audit hotspot; keep privilege JUST-IN-TIME and

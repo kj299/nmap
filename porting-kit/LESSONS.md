@@ -1926,6 +1926,83 @@ reports, and four retrospective audits (history, harnesses, step e, consistency)
   "flat (+x.x%)", naming how far the cost moved, and a gate that must see
   finer growth widens its sizes or sets an absolute ceiling.
 
+## 060. The scaling gate's fit was wrong in both directions, and one axis stood for all of them
+
+- **Date:** 2026-12-31
+- **Codebase:** this kit's `scale_check.py`, with the primary line's rewrite of it
+  (its entry 070), and nmap-rs
+- **What happened:** the harness fitted the differences between successive sizes,
+  to cancel start-up without measuring it. Three sizes leave two differences. The
+  primary line ran it on millisecond programs and read a time that only doubled
+  per doubling as n^2.00, and a linear one as n^0.25. #059 patched one case of
+  that, a flat cost. The rewrite measures start-up, fits only what rises above
+  it, and says UNMEASURABLE, a failure, when the largest run is too short.
+  nmap-rs gated one axis, the number of targets. Scaling five more found one new
+  fact: `--exclude` is walked in full for each target, so 64,000 exclusions over
+  65,536 targets took 38 s. #059's quadratic in one group's hosts had a
+  measurement and no gate.
+- **Kit change:** the primary line's `scale_check.py`, whole. `--floor-size` now
+  defaults to 1, two sizes are refused, and a run with no bound needs
+  `--measure`. The threat model gains a section that lists every axis.
+  nmap-rs gains `tests/differential/scale_gate.sh`. The exclusion walk is
+  declared and in its backlog, not fixed.
+- **Section amended:** `harnesses/scaling/scale_check.py`; `RESOURCE-BOUNDS.md`;
+  `skeleton/THREAT-MODEL.md`; the kickoff and audit skills.
+
+## 061. Two tools that both printed nothing agreed
+
+- **Date:** 2026-12-31
+- **Codebase:** this kit's `diff_run.py`, with the primary line's change (its
+  entry 072, which began from #011 here)
+- **What happened:** the M1 differential runs both tools behind wrappers that
+  discard stderr, and passes `--ignore-exit`. A case where neither printed was
+  therefore a MATCH with nothing compared at all. In the lsof port the same rule
+  found three cases, out of 1,383, that had matched on silence since they were
+  written. Refusals to compare and crashes also exited 1, the status that means
+  "they differ".
+- **Kit change:** SILENT and NOT-SILENT verdicts and the `silent` key; exit 2 for
+  whatever was not judged; `--fixture-check`, which nmap-rs's script uses to ask
+  its banner port for the banner before the first case and after the last. No
+  case of nmap-rs's matrix needs the key: all 20 print and match, against 7.94.
+- **Section amended:** `harnesses/differential/diff_run.py`; PLAYBOOK Phase 4
+  step 2; the oracle and module skills; `PROMPTS/10-module-port.md`.
+
+## 062. The scanner could read nothing and report nothing
+
+- **Date:** 2026-12-31
+- **Codebase:** this kit's flaw scanner beside the primary line's, on nmap's C
+- **What happened:** the primary line's scanner grew from this one and #050's
+  rules. Run on the same 287 files of nmap it reports 318 hits more. 275 are
+  `memcpy` calls, the rule #020 measured here and rejected as noise, and the 22
+  from its rules for uninitialized reads and freed pointers look false from the
+  lines they name, which is as far as they were read. So it was not taken whole. Three things were missing here: a path
+  that does not exist, or holds no C, exited 0 with "0 potential flaw site(s)";
+  `strncpy` was in no rule; and a function whose return type is a macro call,
+  `PUBLIC(int) f(...)`, was not in the recursion inventory.
+- **Kit change:** those three. `strncpy-noterm` adds 10 hits on nmap, each read:
+  every one is terminated or bounded beside the call, so 0 confirmed. nmap has no
+  macro-wrapped function, so its inventory stays at 69.
+- **Section amended:** `harnesses/c-flaw-scan/scan_c_flaws.py`; the cflaw-scan
+  skill.
+
+## 063. Two rows of the control table had no command, and CI never ran the kit's own checks
+
+- **Date:** 2026-12-31
+- **Codebase:** this kit's CLAUDE.md and nmap-rs's workflow, with two harnesses
+  from the primary line (its entry 046 and its kit audit)
+- **What happened:** "unsafe contained" named an attribute, not a check. Deleting
+  `#![forbid(unsafe_code)]` from core failed nothing, since `audit_unsafe.py`
+  asks only that `unsafe` is documented. nmap-rs's CLI crate had no `unsafe` and
+  nothing that kept it so. The threat model had a template, and no gate that it
+  was filled in. And no workflow ran `make check-kit`, though every gate in the
+  workflow is one of the harnesses it tests.
+- **Kit change:** `check_forbid_unsafe.py` and `check_threat_model.py`, both in
+  the control table, the CI template and nmap-rs's workflow, with `check-kit`.
+  The CLI crate forbids `unsafe`. `sys` cannot, and is audited instead.
+- **Section amended:** `harnesses/unsafe-audit/check_forbid_unsafe.py`;
+  `harnesses/threat-model/check_threat_model.py`; `CLAUDE.md`; `Makefile`;
+  `harnesses/ci/porting-ci.template.yml`; the audit and kickoff skills.
+
 ## Meta — M6.6's gates were green and its reviews were not
 
 Every automated gate passed at every step commit, and every review found defects.

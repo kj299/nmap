@@ -49,6 +49,9 @@ semantic-comparison stage, not build time — "it builds" tells you almost nothi
 7. **Wire the differential** (used per module in `porting-kit-module`):
    `python3 porting-kit/harnesses/differential/diff_run.py --oracle <c> --rust <rust> --matrix <m> --ledger DIVERGENCES.md`
    The verdict is stdout **and** exit code; a per-case timeout is the liveness backstop.
+   A case where neither side prints fails as SILENT: look at why before writing
+   `silent = true`. If the cases observe a server, pass `--fixture-check CMD`; exit 2
+   means nothing was compared (LESSONS #061).
    For a C-ABI **library**, use a `cando`-style function-level harness (synthesis Step 0.5).
 
 ## Integrity

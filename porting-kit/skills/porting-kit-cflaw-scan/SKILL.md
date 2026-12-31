@@ -11,7 +11,8 @@ directive "the C may be buggy — don't re-port a CVE" (RETROSPECTIVE §9).
 ## Procedure
 1. **Scan** the C tree (confirm it read the target's languages — LESSONS #006):
    `python3 porting-kit/harnesses/c-flaw-scan/scan_c_flaws.py <c-src-dirs> --inventory recursion`
-   Categories: unbounded-copy (CWE-120), format-string (CWE-134),
+   Exit 2 means it read nothing: not a clean scan (LESSONS #062).
+   Categories: unbounded-copy (CWE-120), strncpy-noterm (CWE-170), format-string (CWE-134),
    int-overflow-mul (CWE-190), command-exec (CWE-78), toctou (CWE-367),
    stack-vla-alloca (CWE-770), unterminated-list (CWE-170),
    nonformatting-format (CWE-628), scanf-narrow-int (CWE-190),

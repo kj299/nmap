@@ -34,7 +34,7 @@ the oracle is at step 2 of 6, not done.
 
 | Control | Command |
 |---|---|
-| unsafe contained | `#![forbid(unsafe_code)]` on `core` |
+| unsafe contained | `harnesses/unsafe-audit/check_forbid_unsafe.py crates/core` — `#![forbid(unsafe_code)]` on every target root, **hard fail** |
 | unsafe documented | `harnesses/unsafe-audit/audit_unsafe.py crates/` — **hard fail** |
 | no UB | `harnesses/sanitizers/run_sanitizers.sh` (miri/asan/lsan/tsan) |
 | no panic on input | `harnesses/fuzz/` (cargo-fuzz) |
@@ -42,6 +42,7 @@ the oracle is at step 2 of 6, not done.
 | no silent drift | `harnesses/differential/diff_run.py` + `DIVERGENCES.md` |
 | don't re-port a vuln | `harnesses/c-flaw-scan/scan_c_flaws.py` at Phase 0 |
 | no super-linear cost | `harnesses/scaling/scale_check.py` vs the C oracle (`RESOURCE-BOUNDS.md`) |
+| threat model filled in | `harnesses/threat-model/check_threat_model.py THREAT-MODEL.md` — **hard fail** |
 | the gates actually ran | check runs on the head SHA, else `make -C porting-kit ci-local` |
 
 Smoke-test the harnesses anytime with `make -C porting-kit check-kit` (python3 +

@@ -260,7 +260,8 @@ Then the loop — each step is a gate:
 2. **Differential-test** against the oracle (`harnesses/differential/diff_run.py`).
    A divergence is a *triage*: {Rust bug → fix} vs {C bug → log in
    `DIVERGENCES.md`, keep the safe behavior}. The verdict is **stdout AND exit
-   code** (LESSONS #4; `--ignore-exit` opts out). The per-case timeout is the
+   code** (LESSONS #4; `--ignore-exit` opts out). Two sides that print nothing are
+   SILENT, a failure unless declared (LESSONS #061). The per-case timeout is the
    **liveness backstop** (LESSONS #1): a timeout is a design smell — avoid the
    blocking call, don't wrap it.
    - When the port **intentionally renders a subset** of the C output, diff a
@@ -360,7 +361,8 @@ published; C archived (not deleted until an overlap release proves parity).
 
 | Control | Harness / mechanism | Gate |
 |---|---|---|
-| No `unsafe` in pure logic | `#![forbid(unsafe_code)]` on `core` | compile |
+| No `unsafe` in pure logic | `#![forbid(unsafe_code)]` on `core`; `unsafe-audit/check_forbid_unsafe.py` | **hard-fail CI** |
+| Threat model filled in | `threat-model/check_threat_model.py` (LESSONS #063) | **hard-fail CI** |
 | Every `unsafe` justified | `unsafe-audit/audit_unsafe.py` | **hard-fail CI** |
 | No UB at the FFI boundary | `sanitizers/run_sanitizers.sh` (Miri, ASan/LSan/TSan) | CI |
 | No panics on untrusted input | `fuzz/` (`cargo-fuzz`) | CI smoke + nightly deep |

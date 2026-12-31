@@ -16,6 +16,8 @@ SH ?= bash
 
 PY_HARNESSES := \
 	harnesses/unsafe-audit/audit_unsafe.py \
+	harnesses/unsafe-audit/check_forbid_unsafe.py \
+	harnesses/threat-model/check_threat_model.py \
 	harnesses/differential/diff_run.py \
 	harnesses/differential/normalize.py \
 	harnesses/golden/golden.py \

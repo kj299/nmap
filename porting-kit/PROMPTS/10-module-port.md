@@ -32,7 +32,8 @@ requirement before merge:
    in `DIVERGENCES.md` (`- [x] <case>: <why + CWE>`). Never silently match a C
    bug. Stdout and exit code (LESSONS #004); projections for subsets and data-file
    lookups (LESSONS #007, #013); every tolerance scoped to its ledgered cases and
-   pinned (LESSONS #048).
+   pinned (LESSONS #048); a case that prints nothing on either side fails unless it
+   says `silent = true` (LESSONS #061).
 3. **Fuzz** the input surface (threat-model-scoped, LESSONS #009):
    `bash porting-kit/harnesses/fuzz/gen_fuzz_target.sh [MODULE] --crate <crate>`,
    then `cargo fuzz run [MODULE] -- -max_total_time=60`. Any panic/crash blocks;

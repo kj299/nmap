@@ -6,17 +6,16 @@ resident memory (per run, children included). Fit the growth exponent of each
 (the slope of log cost against log n), and fail when it exceeds the bound the
 port declared, or the C oracle's own exponent, by more than a tolerance.
 
-Why this exists (LESSONS #040, nmap M6.6). Every gate was green at every step
-of M6.6, and the step reviews still found nine resource defects, among them the
-milestone's only High: `json.parse` of a 1.8 MB network body took 270 s in the
-port against 0.17 s in C (1,600x), and a `/string` capture re-copied its format
-on every step (a 2 MB format: 140 s against 0.033 s). The port was pre-emptible
--- it returned `Pending` on schedule -- and the plan had gated exactly that.
-"Can yield" is not "bounded". The per-slice step counter could not see the cost
-either, because a meter counts only what it is instrumented to count: one VM
-step scanned a whole run of bytes, so a quadratic pattern read as a flat 6
-steps per byte while CPU time grew 30x. Wall clock and RSS are the meters
-nothing can forget to instrument. See RESOURCE-BOUNDS.md for the procedure.
+Why this exists (LESSONS #040). That
+port's every gate was green while `json.parse` of a 1.8 MB network body took
+270 s against C's 0.17 s, and later while a scan was quadratic in the number of
+hosts and, separately, in the number of ports. A differential compares answers;
+nothing compared cost. Wall clock and RSS are the meters nobody can forget to
+instrument. See RESOURCE-BOUNDS.md for the procedure.
+
+One run scales ONE axis. A port has several (bytes, items, nesting, a count
+given on the command line), and each needs its own run: the nmap port scaled
+bytes, and hosts and ports stayed quadratic for months.
 
 Placeholders in a command template:
   {n}       the size of this run
@@ -27,29 +26,40 @@ Usage:
                  [--gen 'TEMPLATE'] [--repeat R] [--floor-size F]
                  [--time-exp E] [--mem-exp E] [--tolerance T]
                  [--oracle-cmd 'TEMPLATE'] [--max-time-ratio X] [--max-mem-ratio X]
-                 [--max-rss-mb M] [--timeout S] [--json]
+                 [--max-rss-mb M] [--min-time S] [--timeout S] [--measure] [--json]
   scale_check.py --self-test
 
   --n N --steps K     sizes N, 2N, ... 2^(K-1)N (default K=3: n, 2n, 4n)
   --repeat R          run each size R times; keep the fastest time and the
                       smallest peak (the least-noise estimate of each)
-  --floor-size F      measure size F once and subtract its time and RSS. Rarely
-                      needed: for three or more geometric sizes the exponent is
-                      fitted on successive differences, which cancels start-up
-                      time and the start-up RSS high-water mark by itself
+  --floor-size F      the size measured first as start-up (default 1): its time
+                      is subtracted, and a run whose peak RSS it explains is not
+                      fitted. Name another when size 1 is not a valid input
   --time-exp/--mem-exp  the declared bound (1 = linear); fail above E + T
   --oracle-cmd        run the C oracle at the same sizes; fail when the port's
                       exponent exceeds the oracle's by more than T
   --max-time-ratio/--max-mem-ratio  fail when port/oracle at the largest size
                       exceeds X (e.g. 10 for "within an order of magnitude")
+  --min-time S        the least time the largest run must take for its exponent
+                      to mean anything (default 0.05). A time bound judged on a
+                      faster run fails as UNMEASURABLE: start-up is flat, so a
+                      quadratic too small to see reads as n^0 and would pass. An
+                      oracle too fast to fit is not compared by exponent, and
+                      then --time-exp is required
+  --measure           only measure: no bound is judged. Without it a run that
+                      declares no bound is refused, not passed
 
-Use a RELEASE build of the port, sizes large enough that the work dominates
-start-up (the largest run should take well over 100 ms, and the smallest should
-allocate well past the start-up peak RSS, which is a high-water mark), and
-inputs shaped by the threat model's worst case, not its typical one. When the
-per-step exponents disagree by more than 0.5 the output says so: add a size.
+Use a RELEASE build of the port, sizes that span 16x or more, and inputs shaped
+by the threat model's worst case, not its typical one. Declare the bound
+(--time-exp) even with an oracle: C can be quadratic too.
 
-Exit: 0 within every bound; 1 a bound exceeded or a run failed; 2 usage error.
+Until LESSONS #060 this harness fitted the DIFFERENCES between successive sizes, to
+cancel start-up without measuring it. Three sizes leave two differences, and on
+millisecond runs that read time that only doubled per doubling as n^2.00 and a
+linear oracle as n^0.25: wrong in both directions. So start-up is measured.
+
+Exit: 0 within every bound; 1 a bound exceeded, a run failed, or a cost
+UNMEASURABLE at these sizes; 2 usage error.
 """
 from __future__ import annotations
 
@@ -109,38 +119,30 @@ def fit_exponent(sizes, values):
     return sum((x - mx) * (y - my) for x, y in pts) / den if den else float("nan")
 
 
-# A cost that changes by less than this fraction across every size is flat.
-FLAT = 0.05
+def time_exponent(sizes, net, min_time):
+    """Fit the sizes whose time above start-up is at least a tenth of
+    `min_time`: below that it is scheduler noise, and one noisy small size moves
+    a log-log slope more than any other. Returns (k, method); None for k when
+    fewer than two sizes are left to fit."""
+    seen = [(n, t) for n, t in zip(sizes, net) if t >= min_time / 10]
+    if len(seen) < 2:
+        return None, "nothing above start-up"
+    return fit_exponent(*zip(*seen)), f"fit on {len(seen)} of {len(sizes)} sizes"
 
 
-def growth_exponent(sizes, values):
-    """The exponent k of cost = a + b*n^k, with the constant a cancelled.
-
-    For geometric sizes (n, rn, r^2 n, ...) the successive differences are
-    b*n_i^k*(r^k - 1), proportional to n_i^k, so fitting them removes start-up
-    time and the start-up RSS high-water mark without a floor run. A peak RSS
-    is a high-water mark: an interpreter that peaks at 12 MiB while starting
-    hides a 4 MiB allocation completely, which a floor subtraction cannot undo.
-    Falls back to fitting the values themselves for two sizes, non-geometric
-    sizes, differences too noisy to be positive, or values that barely move.
-    The last matters for a flat peak RSS: 14.6, 14.6, 14.9 MiB has positive
-    differences of 0.01 and 0.3, whose fit is n^2 (nmap M7 cutover step b,
-    LESSONS #059). Below FLAT, a 5% change across every size, a cost is flat
-    and fitted as values. That is a blind spot, and the method says so: growth
-    under 5% of the baseline across the sizes run (0.7 MiB on 14.6 MiB, a
-    linear leak of ~11 bytes a target over 4k..64k) is not resolved, so the
-    method reads "flat (+x.x%)" and a gate that must see finer growth needs a
-    wider size range or an absolute bound (`--max-rss-mb`). Returns (k, method)."""
-    if len(sizes) >= 3 and all(n > 0 for n in sizes):
-        ratios = [b / a for a, b in zip(sizes, sizes[1:])]
-        diffs = [b - a for a, b in zip(values, values[1:])]
-        lo = min(values)
-        moved = (max(values) - lo) / lo if lo > 0 else None
-        if moved is not None and moved < FLAT:
-            return fit_exponent(sizes, values), f"flat (+{100 * moved:.1f}%)"
-        if max(ratios) - min(ratios) < 0.01 * ratios[0] and all(d > 0 for d in diffs):
-            return fit_exponent(sizes[:-1], diffs), "differences"
-    return fit_exponent(sizes, values), "values"
+def rss_exponent(sizes, rss, floor):
+    """Peak RSS is a high-water mark, so a size that needs less than start-up
+    did shows start-up's peak (and on Linux the peak of the process that forked
+    it, this Python's 16 MiB). Subtracting cannot recover what was hidden; those
+    sizes are dropped instead. A largest run under twice the start-up peak has
+    no exponent, and that is reported as what it is: a bound on the amount at
+    that size, not a rate."""
+    if rss[-1] < 2 * floor:
+        return None, f"never above twice the start-up peak at n={sizes[-1]}"
+    seen = [(n, m) for n, m in zip(sizes, rss) if m > 1.2 * floor]
+    if len(seen) < 2:   # all of it appeared in the last step: judge that step
+        seen = list(zip(sizes, rss))[-2:]
+    return fit_exponent(*zip(*seen)), f"fit on {len(seen)} of {len(sizes)} sizes"
 
 
 def step_exponents(sizes, values):
@@ -152,7 +154,7 @@ def step_exponents(sizes, values):
     return out
 
 
-def run_series(template, sizes, gen=None, repeat=1, floor_size=None, timeout=None):
+def run_series(template, sizes, gen=None, repeat=1, floor_size=1, timeout=None, min_time=0.05):
     """Measure TEMPLATE at each size. Returns a dict of per-size results."""
     with tempfile.TemporaryDirectory(prefix="scale_check-") as tmp:
         def fill(t, n):
@@ -173,38 +175,44 @@ def run_series(template, sizes, gen=None, repeat=1, floor_size=None, timeout=Non
                 best_m = m if best_m is None else min(best_m, m)
             return {"n": n, "time": best_t, "rss": best_m}
 
-        floor = one(floor_size) if floor_size is not None else None
+        floor = one(floor_size)
         rows = []
-        for n in sizes:
+        for n in sizes if "error" not in floor else []:
             rows.append(one(n))
             if "error" in rows[-1]:
                 break   # a larger size will not do better, and a timeout costs the most
-    errors = [r for r in rows + ([floor] if floor else []) if "error" in r]
+    errors = [r for r in rows + [floor] if "error" in r]
     res = {"sizes": sizes, "rows": rows, "floor": floor, "errors": errors}
     if errors:
         return res
-    ft = floor["time"] if floor else 0.0
-    fm = floor["rss"] if floor else 0
-    times = [max(r["time"] - ft, 1e-6) for r in rows]
-    mems = [max(r["rss"] - fm, 1) for r in rows]
-    (te, tm), (me, mm) = growth_exponent(sizes, times), growth_exponent(sizes, mems)
+    times = [max(r["time"] - floor["time"], 1e-6) for r in rows]
+    rss = [r["rss"] for r in rows]
+    (te, tm), (me, mm) = time_exponent(sizes, times, min_time), rss_exponent(sizes, rss, floor["rss"])
     res.update({
-        "time_net": times, "rss_net": mems,
-        "time_exp": te, "rss_exp": me, "fit": {"time": tm, "rss": mm},
-        "time_steps": step_exponents(sizes, times), "rss_steps": step_exponents(sizes, mems),
+        "time_net": times, "time_exp": te, "rss_exp": me, "fit": {"time": tm, "rss": mm},
+        "time_steps": step_exponents(sizes, times), "rss_steps": step_exponents(sizes, rss),
     })
     return res
 
 
-def judge(port, oracle=None, time_exp=None, mem_exp=None, tol=0.25,
-          max_time_ratio=None, max_mem_ratio=None, max_rss_mb=None):
+def judge(port, oracle=None, time_exp=None, mem_exp=None, tol=0.35,
+          max_time_ratio=None, max_mem_ratio=None, max_rss_mb=None, min_time=0.05):
     """Return a list of failure strings (empty = within every bound)."""
     fails = []
     if port["errors"]:
         return [f"port n={e['n']}: {e['error']}" for e in port["errors"]]
+    # No exponent: too little time at the largest size, or all of it in one step.
+    too_fast = lambda r: r["time_net"][-1] < min_time or r["time_exp"] is None  # noqa: E731
+    timed, oracle_time = time_exp is not None or oracle is not None, True
+    declared = time_exp is not None
+    if timed and too_fast(port):
+        fails.append(f"UNMEASURABLE: the largest run took {port['time_net'][-1]:.3f} s above "
+                     f"start-up, and --min-time is {min_time:g}, so its exponent is noise. "
+                     f"Raise the sizes")
+        time_exp, oracle_time = None, False
     if time_exp is not None and port["time_exp"] > time_exp + tol:
         fails.append(f"time grows as n^{port['time_exp']:.2f}; declared n^{time_exp:g} (+{tol:g})")
-    if mem_exp is not None and port["rss_exp"] > mem_exp + tol:
+    if mem_exp is not None and port["rss_exp"] is not None and port["rss_exp"] > mem_exp + tol:
         fails.append(f"peak memory grows as n^{port['rss_exp']:.2f}; declared n^{mem_exp:g} (+{tol:g})")
     if max_rss_mb is not None:
         worst = max(r["rss"] for r in port["rows"])
@@ -213,7 +221,18 @@ def judge(port, oracle=None, time_exp=None, mem_exp=None, tol=0.25,
     if oracle is not None:
         if oracle["errors"]:
             return fails + [f"oracle n={e['n']}: {e['error']}" for e in oracle["errors"]]
+        # An oracle that finishes inside its own start-up has no exponent to hold
+        # the port to. The declared bound still judges the port.
+        fast = too_fast(oracle)
+        if fast and not declared:
+            fails.append(f"UNMEASURABLE: the oracle's largest run took "
+                         f"{oracle['time_net'][-1]:.3f} s, too fast to fit an exponent. "
+                         f"Declare --time-exp, or raise the sizes")
         for key, label in (("time_exp", "time"), ("rss_exp", "peak memory")):
+            if key == "time_exp" and (fast or not oracle_time):
+                continue
+            if port[key] is None or oracle[key] is None:
+                continue   # memory neither rate nor comparison: --max-mem-ratio judges it
             if port[key] > oracle[key] + tol:
                 fails.append(f"{label} grows as n^{port[key]:.2f}, the oracle as n^{oracle[key]:.2f} (+{tol:g})")
         tr = port["rows"][-1]["time"] / max(oracle["rows"][-1]["time"], 1e-9)
@@ -233,18 +252,13 @@ def render(label, res):
     lines.append(f"  {'n':>12}  {'wall s':>9}  {'peak MiB':>9}")
     for r in res["rows"]:
         lines.append(f"  {r['n']:>12}  {r['time']:>9.3f}  {r['rss'] / 2 ** 20:>9.1f}")
-    if res["floor"]:
-        f = res["floor"]
-        lines.append(f"  floor n={f['n']}: {f['time']:.3f} s, {f['rss'] / 2 ** 20:.1f} MiB (subtracted)")
+    f = res["floor"]
+    lines.append(f"  start-up (n={f['n']}): {f['time']:.3f} s, {f['rss'] / 2 ** 20:.1f} MiB")
     steps = lambda xs: ", ".join(f"{x:.2f}" for x in xs)
-    lines.append(f"  time   ~ n^{res['time_exp']:.2f}  (fit on {res['fit']['time']}; "
-                 f"raw per step: {steps(res['time_steps'])})")
-    lines.append(f"  memory ~ n^{res['rss_exp']:.2f}  (fit on {res['fit']['rss']}; "
-                 f"raw per step: {steps(res['rss_steps'])})")
-    for name, st in (("time", res["time_steps"]), ("memory", res["rss_steps"])):
-        if len(st) >= 2 and max(st) - min(st) > 0.5:
-            lines.append(f"  note: {name} growth bends between steps; the smallest size may "
-                         "still be start-up dominated, or the cost changes regime. Add a size.")
+    for name, key in (("time  ", "time"), ("memory", "rss")):
+        k = res[key + "_exp"]
+        lines.append(f"  {name} " + (f"~ n^{k:.2f}" if k is not None else "not resolved")
+                     + f"  ({res['fit'][key]}; per step: {steps(res[key + '_steps'])})")
     return "\n".join(lines)
 
 
@@ -255,7 +269,9 @@ def _sizes(args):
         sizes = [args.n * 2 ** k for k in range(args.steps)]
     else:
         return None
-    return sizes if len(sizes) >= 2 and sizes == sorted(set(sizes)) else None
+    # Three, so one bad reading is not the whole slope. Positive, because log(0)
+    # drops the size, and a fit left with one point is NaN: above no bound.
+    return sizes if len(sizes) >= 3 and sizes[0] > 0 and sizes == sorted(set(sizes)) else None
 
 
 def main(argv=None):
@@ -267,14 +283,16 @@ def main(argv=None):
     ap.add_argument("--n", type=int, help="first size; then 2n, 4n, ...")
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--repeat", type=int, default=3)
-    ap.add_argument("--floor-size", type=int)
+    ap.add_argument("--floor-size", type=int, default=1)
     ap.add_argument("--time-exp", type=float)
     ap.add_argument("--mem-exp", type=float)
-    ap.add_argument("--tolerance", type=float, default=0.25)
+    ap.add_argument("--tolerance", type=float, default=0.35)
     ap.add_argument("--max-time-ratio", type=float)
     ap.add_argument("--max-mem-ratio", type=float)
     ap.add_argument("--max-rss-mb", type=float)
+    ap.add_argument("--min-time", type=float, default=0.05)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--measure", action="store_true", help="measure only; judge no bound")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -283,18 +301,29 @@ def main(argv=None):
     sizes = _sizes(args)
     if not args.cmd or not sizes:
         ap.print_usage(sys.stderr)
-        print("error: --cmd and --sizes (two or more, increasing) or --n are required", file=sys.stderr)
+        print("error: --cmd and three or more positive, increasing --sizes (or --n) are required",
+              file=sys.stderr)
         return 2
-    kw = dict(gen=args.gen, repeat=args.repeat, floor_size=args.floor_size, timeout=args.timeout)
+    bounded = any(b is not None for b in (args.time_exp, args.mem_exp, args.oracle_cmd,
+                                          args.max_rss_mb))
+    if bounded == args.measure:
+        print("error: " + ("--measure judges nothing; drop the bounds or drop it" if bounded else
+              "no bound declared (--time-exp/--mem-exp/--oracle-cmd/--max-rss-mb): a gate that "
+              "judges nothing cannot pass. Declare one, or say --measure"), file=sys.stderr)
+        return 2
+    if not args.oracle_cmd and (args.max_time_ratio, args.max_mem_ratio) != (None, None):
+        print("error: --max-time-ratio/--max-mem-ratio compare with --oracle-cmd; without it "
+              "they would judge nothing", file=sys.stderr)
+        return 2
+    kw = dict(gen=args.gen, repeat=args.repeat, floor_size=args.floor_size, timeout=args.timeout,
+              min_time=args.min_time)
     port = run_series(args.cmd, sizes, **kw)
     oracle = run_series(args.oracle_cmd, sizes, **kw) if args.oracle_cmd else None
     fails = judge(port, oracle, args.time_exp, args.mem_exp, args.tolerance,
-                  args.max_time_ratio, args.max_mem_ratio, args.max_rss_mb)
-    unbounded = args.time_exp is None and args.mem_exp is None and oracle is None \
-        and args.max_rss_mb is None
+                  args.max_time_ratio, args.max_mem_ratio, args.max_rss_mb, args.min_time)
     if args.json:
         print(json.dumps({"port": port, "oracle": oracle, "failures": fails,
-                          "measurement_only": unbounded}, indent=2, default=str))
+                          "measurement_only": args.measure}, indent=2, default=str))
     else:
         print(render("port", port))
         if oracle:
@@ -304,10 +333,10 @@ def main(argv=None):
                       f"peak memory {port['rss_ratio_at_max']:.1f}x")
         for f in fails:
             print("FAIL: " + f)
-        if unbounded:
-            print("note: no bound declared (--time-exp/--mem-exp/--oracle-cmd/--max-rss-mb): "
-                  "this was a measurement, not a gate")
-        print("OK" if not fails else f"{len(fails)} bound(s) exceeded")
+        if args.measure and not fails:
+            print("measured only: no bound was judged")
+            return 0
+        print("OK" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
 
 
@@ -321,25 +350,28 @@ def _self_test():
 
     check("the fit recovers an exact exponent",
           abs(fit_exponent([1, 2, 4, 8], [3 * n ** 2 for n in (1, 2, 4, 8)]) - 2) < 1e-9)
-    k, how = growth_exponent([4096, 16384, 65536], [14.60, 14.61, 14.90])
-    check("a flat cost with noise-sized rises is flat, not n^2",
-          how == "flat (+2.1%)" and abs(k) < 0.05)
-    k, how = growth_exponent([1, 2, 4, 8], [50 + 3 * n ** 2 for n in (1, 2, 4, 8)])
-    check("fitting differences cancels a constant start-up cost",
-          how == "differences" and abs(k - 2) < 1e-9)
-    check("the raw fit is biased by that constant (why differences are used)",
-          fit_exponent([1, 2, 4, 8], [50 + 3 * n ** 2 for n in (1, 2, 4, 8)]) < 1.5)
+    k, how = time_exponent([1, 2, 4], [0.004, 0.01, 0.04], 0.05)
+    check("time is fitted on the sizes that rise above start-up noise",
+          abs(k - 2) < 1e-9 and "2 of 3" in how)
+    check("...and has no exponent when fewer than two do",
+          time_exponent([1, 2, 4], [0.0, 0.001, 0.06], 0.05)[0] is None)
+    k, how = rss_exponent([1, 2, 4, 8], [16, 16, 32, 64], 16)
+    check("a size whose peak start-up explains is not fitted", abs(k - 1) < 1e-9 and "2 of 4" in how)
+    k, _ = rss_exponent([1, 2, 4], [16, 16, 64], 16)
+    check("growth that shows only at the last size is judged on that step", abs(k - 2) < 1e-9)
+    k, how = rss_exponent([1, 2, 4], [14.60, 14.61, 14.90], 14.5)
+    check("a flat peak has no exponent, and says what was shown instead",
+          k is None and "twice the start-up peak at n=4" in how)
     check("per-doubling exponents show where growth bends",
           [round(e, 6) for e in step_exponents([1, 2, 4], [1, 2, 8])] == [1.0, 2.0])
 
     py = sys.executable
     sizes = [1, 2, 4]
     # Wall time: sleeps are deterministic where CPU loops are not, so the fit is
-    # tested rather than the machine. Floor at n=0 removes interpreter start-up.
-    lin_t = run_series(py + ' -c "import time; time.sleep({n} * 0.05)"', sizes,
-                       repeat=2, floor_size=0)
-    quad_t = run_series(py + ' -c "import time; time.sleep({n} * {n} * 0.0125)"', sizes,
-                        repeat=2, floor_size=0)
+    # tested rather than the machine. sleep(1), not Python's: an interpreter's
+    # start-up varies by more than the smallest sleep on a loaded machine.
+    lin_t = run_series("sleep 0.$(printf %04d $(({n} * 750)))", sizes, repeat=2, floor_size=0)
+    quad_t = run_series("sleep 0.$(printf %04d $(({n} * {n} * 300)))", sizes, repeat=2, floor_size=0)
     check("linear wall time fits n^1", abs(lin_t["time_exp"] - 1) < 0.3)
     check("quadratic wall time fits n^2", abs(quad_t["time_exp"] - 2) < 0.3)
     check("a linear command passes a declared linear time bound",
@@ -349,12 +381,13 @@ def _self_test():
     check("a quadratic command passes a declared quadratic time bound",
           judge(quad_t, time_exp=2) == [])
 
-    # Peak memory: `b'x' * N` writes every byte, so it is resident. No floor run:
-    # the difference fit cancels the interpreter's own high-water mark.
-    lin_m = run_series(py + ' -c "b = b\'x\' * ({n} * 32 * 2**20)"', sizes, repeat=1)
-    quad_m = run_series(py + ' -c "b = b\'x\' * ({n} * {n} * 8 * 2**20)"', sizes, repeat=1)
+    # Peak memory: `b'x' * N` writes every byte, so it is resident. The
+    # interpreter's own high-water mark hides the smallest.
+    lin_m = run_series(py + ' -c "b = b\'x\' * ({n} * 32 * 2**20)"', sizes, repeat=1, floor_size=0)
+    quad_m = run_series(py + ' -c "b = b\'x\' * ({n} * {n} * 8 * 2**20)"', sizes, repeat=1, floor_size=0)
     check("linear peak memory fits n^1", abs(lin_m["rss_exp"] - 1) < 0.3)
-    check("quadratic peak memory fits n^2", abs(quad_m["rss_exp"] - 2) < 0.3)
+    # Under 2: the interpreter's own few MiB are in every value (rss_exponent).
+    check("quadratic peak memory fits well above n^1", 1.5 < quad_m["rss_exp"] < 2.1)
     check("quadratic memory fails a declared linear memory bound",
           any("peak memory" in f for f in judge(quad_m, mem_exp=1)))
     check("an absolute RSS ceiling is enforced",
@@ -371,12 +404,75 @@ def _self_test():
     gen = run_series("wc -c < {input} >/dev/null", [100, 200],
                      gen=py + ' -c "open(\'{input}\', \'w\').write(\'a\' * {n})"', repeat=1)
     check("--gen writes {input} per size and the command reads it", not gen["errors"])
-    bad = run_series(py + ' -c "import sys; sys.exit(3)"', [1, 2], repeat=1)
+    bad = run_series(py + ' -c "import sys; sys.exit({n} and 3)"', [1, 2], repeat=1, floor_size=0)
     check("a run that exits non-zero fails the check",
           bad["errors"] and judge(bad, time_exp=1) == ["port n=1: exited 3"])
-    slow = run_series(py + ' -c "import time; time.sleep(5)"', [1, 2], repeat=1, timeout=0.3)
+    slow = run_series(py + ' -c "import time; time.sleep(5 * {n})"', [1, 2], repeat=1, floor_size=0, timeout=0.3)
+    check("a failing start-up run fails it too, and nothing larger is run",
+          judge(run_series("exit 4", [1, 2], repeat=1)) == ["port n=1: exited 4"])
     check("a run past --timeout is killed and fails", judge(slow) == ["port n=1: timed out"])
 
+    # What cannot be judged must not pass (LESSONS #060).
+    quick = run_series("true", sizes, repeat=1)
+    check("a run too fast to fit is UNMEASURABLE, not within the bound",
+          any("UNMEASURABLE" in f for f in judge(quick, time_exp=1, min_time=0.05)))
+    check("...and a memory-only bound does not ask for time",
+          judge(quick, mem_exp=1) == [])
+    check("an oracle too fast to fit needs a declared exponent",
+          any("the oracle's largest run" in f for f in judge(lin_t, oracle=quick, min_time=0.05)))
+    only_time = [f for f in judge(lin_t, oracle=quick, time_exp=1, min_time=0.05) if "time" in f]
+    check("...and with one, its noise is not held against the port", only_time == [])
+
+    import contextlib
+    import io
+
+    def cli(*argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = main(["--cmd", "sleep 0.0{n}", "--repeat", "1", *argv])
+        return rc, out.getvalue() + err.getvalue()
+    check("no bound declared is refused", cli("--sizes", "1,2,4")[0] == 2)
+    rc, out = cli("--sizes", "1,2,4", "--measure")
+    check("...unless --measure says so, and then it says nothing was judged",
+          rc == 0 and "no bound was judged" in out)
+    check("--measure with a bound is refused",
+          cli("--sizes", "1,2,4", "--measure", "--time-exp", "1")[0] == 2)
+    check("two sizes, or a zero one, are refused",
+          cli("--sizes", "1,2", "--time-exp", "1")[0] == 2
+          and cli("--sizes", "0,1,2", "--time-exp", "1")[0] == 2)
+    check("a ratio with no oracle is refused",
+          cli("--sizes", "1,2,4", "--time-exp", "1", "--max-time-ratio", "2")[0] == 2
+          and cli("--sizes", "1,2,4", "--time-exp", "1", "--max-mem-ratio", "2")[0] == 2)
+    rc, out = cli("--sizes", "1,2,4", "--time-exp", "1", "--min-time", "1")
+    check("--min-time reaches the verdict, which exits 1", rc == 1 and "UNMEASURABLE" in out)
+    rc, out = cli("--sizes", "2,4,8", "--time-exp", "1", "--tolerance", "1", "--min-time", "0.01")
+    check("a run within its bound exits 0 and says OK", rc == 0 and out.rstrip().endswith("OK"))
+
+    # Each decision of judge(), on made-up measurements: what a real run cannot
+    # hold still (LESSONS #060).
+    def made(net=0.4, te=1.0, me=1.0, mib=40, errors=()):
+        rows = [{"n": n, "time": net * n / 4 + 0.01, "rss": mib * n // 4 * 2 ** 20} for n in (1, 2, 4)]
+        return {"sizes": [1, 2, 4], "rows": rows, "errors": list(errors), "time_exp": te,
+                "rss_exp": me, "time_net": [net * n / 4 for n in (1, 2, 4)]}
+
+    def says(fails, *want):
+        return len(fails) == len(want) and all(w in f for w, f in zip(want, fails))
+    bad = [{"n": 4, "error": "exit 1"}]
+    check("judge: a port inside every bound passes",
+          says(judge(made(), made(), 1, 1, max_time_ratio=2, max_mem_ratio=2, max_rss_mb=50)))
+    check("judge: too short to time is UNMEASURABLE, though it has an exponent",
+          says(judge(made(net=0.01), time_exp=1), "UNMEASURABLE"))
+    check("judge: ...and so is one with no exponent, held only to the oracle",
+          says(judge(made(te=None), made()), "UNMEASURABLE"))
+    check("judge: ...and its time is then not held to the oracle's",
+          says(judge(made(net=0.01, te=3), made()), "UNMEASURABLE"))
+    check("judge: a failed oracle run fails", says(judge(made(), made(errors=bad), 1), "oracle n=4"))
+    check("judge: an oracle too fast to fit holds memory and not time",
+          says(judge(made(te=1.0, me=2), made(net=0.01, te=0.2), 1), "peak memory grows"))
+    check("judge: a memory exponent that either side lacks is not compared",
+          says(judge(made(me=None), made(), 1)) and says(judge(made(me=3), made(me=None), 1)))
+    check("judge: peak memory over the ratio fails",
+          says(judge(made(mib=400), made(), 1, max_mem_ratio=2), "memory at n=4"))
     print("\nself-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 

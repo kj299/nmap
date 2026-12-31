@@ -8,8 +8,11 @@ namespace of its own with no other interface up, so nothing can leave the machin
   shared   one for every packet sent
   split    one for TCP and one, far ahead, for ICMP
   constant the same IP ID in every packet
+  no-ts    as shared, and the host does not know TCP timestamps
+  reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
 
-The probes of both tools are compared too: the order in which each kind is first sent.
+The probes of both tools are compared too: the order in which each kind is first sent
+(`SEQ`, `OPS` and `T1` are one kind here, "SYN").
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode.
@@ -90,6 +93,10 @@ class Target(threading.Thread):
             self.isn += 6400
             ticks = int((time.time() - self.began) * 10) + 5000
             o = b"\x02\x04\x05\xb4\x01\x01\x08\x0a" + struct.pack("!II", ticks, 0)
+            if self.mode == "no-ts":
+                o = o[:4]
+            if self.mode == "reset" and len(opts) > 4:
+                self.reply(ip, dport, sport, 0, seq + 1, 0x14, 0, b"")
             reply = (self.isn, seq + 1, 0x12, 16384, o)
         elif flags & 0x10:
             self.kinds.append("T-open" if dport == OPEN else "T-closed")
@@ -101,12 +108,14 @@ class Target(threading.Thread):
         elif opts:
             self.kinds.append("T-open")
         if reply:
-            s, a, fl, win, o = reply
-            t = struct.pack("!HHIIBBHHH", dport, sport, s & 0xFFFFFFFF, a & 0xFFFFFFFF,
-                            (20 + len(o)) // 4 << 4, fl, win, 0, 0) + o
-            pseudo = socket.inet_aton(TARGET) + ip[12:16] + struct.pack("!BBH", 0, 6, len(t))
-            t = t[:16] + struct.pack("!H", checksum(pseudo + t)) + t[18:]
-            self.send(ip[12:16], 6, t)
+            self.reply(ip, dport, sport, *reply)
+
+    def reply(self, ip, sport, dport, seq, ack, flags, window, opts):
+        t = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
+                        (20 + len(opts)) // 4 << 4, flags, window, 0, 0) + opts
+        pseudo = socket.inet_aton(TARGET) + ip[12:16] + struct.pack("!BBH", 0, 6, len(t))
+        t = t[:16] + struct.pack("!H", checksum(pseudo + t)) + t[18:]
+        self.send(ip[12:16], 6, t)
 
     def run(self):
         while not self.stop:
@@ -146,6 +155,8 @@ def scan(binary, mode, data):
     first = list(dict.fromkeys(target.kinds))
     return {
         "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
+        "TS": attrs.get("TS"),
+        "uptime": "<uptime " in out,
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
@@ -161,7 +172,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split"]:
+        for mode in rest or ["shared", "split", "reset"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 same = a[what] == b[what]

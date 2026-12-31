@@ -41,7 +41,7 @@ use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, NUM_SEQ_SAMPL
 use nmap_core::osprobe::demux::{demux, tcp_timestamp, Demuxed, ProbeReply};
 use nmap_core::osprobe::icmpreply::U1Sent;
 use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, Uptime};
-use nmap_core::osprobe::tcpreply::{ProbeContext, TcpReply};
+use nmap_core::osprobe::tcpreply::ProbeContext;
 use nmap_core::osscan::{
     best_round, rounds_allowed, submission_reason, HostFacts, Round, SeqReport, SubmissionInputs,
 };
@@ -134,17 +134,6 @@ impl RoundCapture {
             .collect()
     }
 
-    /// The reply to the `SEQ` probe `i`, if it is a SYN/ACK. The C takes no sample from
-    /// any other (`processTSeqResp`).
-    fn seq_reply(&self, i: u8) -> Option<&TcpReply> {
-        match self.replies.get(&OsProbe::Seq(i))? {
-            ProbeReply::Tcp(t) if t.flags & (TH_RST | TH_SYN | TH_ACK) == TH_SYN | TH_ACK => {
-                Some(t)
-            }
-            _ => None,
-        }
-    }
-
     /// The C's `timingRatio()`: how much longer the `SEQ` probes actually took than they
     /// should have. Far from 1.0 means the ISN analysis cannot be trusted.
     ///
@@ -169,7 +158,9 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
     // the others, because the analysis reads the gaps between consecutive samples.
     let replies = (0..NUM_SEQ_SAMPLES)
         .map(|i| {
-            let t = capture.seq_reply(i)?;
+            let Some(ProbeReply::Tcp(t)) = capture.replies.get(&OsProbe::Seq(i)) else {
+                return None;
+            };
             Some(SeqReply {
                 isn: t.seq,
                 ip_id: 0,
@@ -184,11 +175,7 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
         // Each counter is sampled by its own probes alone (`osscan2.cc:1921`, `:1964`,
         // `:1984`): stacks commonly keep different ones for open-port TCP, closed-port TCP
         // and ICMP, and comparing them is what `CI`, `II` and `SS` do.
-        tcp_ipids: capture.ip_ids_of(
-            (0..NUM_SEQ_SAMPLES)
-                .filter(|i| capture.seq_reply(*i).is_some())
-                .map(OsProbe::Seq),
-        ),
+        tcp_ipids: capture.ip_ids_of((0..NUM_SEQ_SAMPLES).map(OsProbe::Seq)),
         closed_tcp_ipids: capture.ip_ids_of((5..=7).map(OsProbe::T)),
         icmp_ipids: capture.ip_ids_of((0..2).map(OsProbe::Ie)),
         ts_class: nmap_core::osprobe::seq::TsClass::Unknown,
@@ -416,6 +403,14 @@ fn record(out: &mut RoundCapture, frame: &[u8], eth_included: bool, params: &Pro
     else {
         return;
     };
+
+    // Only a SYN/ACK answers a `SEQ` probe. The C passes over a reset (`processTSeqResp`),
+    // so that a SYN/ACK behind it still counts.
+    if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {
+        if t.flags & (TH_RST | TH_SYN | TH_ACK) != TH_SYN | TH_ACK {
+            return;
+        }
+    }
 
     // First reply wins: a retransmission or a duplicate must not overwrite the sample the
     // timing analysis was measured against, nor add a second one of a counter.
@@ -1072,7 +1067,7 @@ mod tests {
 
     /// A host with one counter for all it sends answers the battery in the order it is
     /// sent, and `SS` says so. Only the `SEQ` probes sample the TCP counter, by their
-    /// number and only where a SYN/ACK came back.
+    /// number.
     #[test]
     fn a_shared_ip_id_counter_is_seen_to_be_shared() {
         let mut capture = RoundCapture::default();
@@ -1090,16 +1085,28 @@ mod tests {
         assert_eq!(inputs.closed_tcp_ipids, [520, 521, 522]);
         assert_eq!(analyze_seq(&inputs).ss.as_deref(), Some("S"));
         assert_eq!(seq_report(&capture, &params(), None).0.ipids.len(), 6);
+    }
 
-        // A reset in answer to one is no sample of anything.
-        let mut reset = seq_reply(0, 0);
-        reset.flags = TH_RST | TH_ACK;
-        capture
-            .replies
-            .insert(OsProbe::Seq(1), ProbeReply::Tcp(reset));
-        let inputs = seq_inputs(&capture, &params());
-        assert_eq!(inputs.tcp_ipids, [500, 502, 503, 504, 505]);
-        assert_eq!(analyze_seq(&inputs).responses, 5);
+    /// A reset in answer to a `SEQ` probe is no sample of anything, and does not keep out
+    /// the SYN/ACK behind it.
+    #[test]
+    fn a_reset_does_not_answer_a_seq_probe() {
+        let p = params();
+        let mut capture = RoundCapture::default();
+        let mut answer = |i: u8, flags: u8, id: u16| {
+            let port = nmap_core::osprobe::build::source_port(OsProbe::Seq(i), &p).expect("port");
+            let ack = p.tcp_seq_base + u32::from(i) + 1;
+            let frame = ipv4(&p, 6, 61, id, true, &tcp(port, 7, ack, flags, 0));
+            record(&mut capture, &frame, false, &p);
+        };
+        answer(0, TH_RST | TH_ACK, 50);
+        answer(0, TH_SYN | TH_ACK, 51);
+        answer(0, TH_SYN | TH_ACK, 52);
+        answer(1, TH_RST | TH_ACK, 53);
+        capture.seq_send_times = vec![0, 100_000];
+        let inputs = seq_inputs(&capture, &p);
+        assert_eq!(inputs.tcp_ipids, [51]);
+        assert_eq!(analyze_seq(&inputs).responses, 1);
     }
 
     // The uptime path, end to end through the driver, with a FIXED epoch — so it proves

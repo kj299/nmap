@@ -5419,10 +5419,10 @@
     ]
   },
   {
-    "name": "osscan-order: U1 goes last",
+    "name": "osscan-order: U1 is not sent",
     "file": "crates/core/src/osprobe/build.rs",
     "old": "        v.push(OsProbe::Ie(0));\n        v.push(OsProbe::Ie(1));\n        v.push(OsProbe::U1);\n",
-    "new": "        v.push(OsProbe::Ie(0));\n        v.push(OsProbe::Ie(1));\n        let _late = OsProbe::U1;\n",
+    "new": "        v.push(OsProbe::Ie(0));\n        v.push(OsProbe::Ie(1));\n",
     "cmd": [
       "cargo",
       "test",
@@ -5455,10 +5455,10 @@
     ]
   },
   {
-    "name": "osscan-order: a reset is a sample",
+    "name": "osscan-order: a reset answers a SEQ probe",
     "file": "crates/sys/src/osscan.rs",
-    "old": "t.flags & (TH_RST | TH_SYN | TH_ACK) == TH_SYN | TH_ACK",
-    "new": "t.flags & TH_ACK == TH_ACK",
+    "old": "t.flags & (TH_RST | TH_SYN | TH_ACK) != TH_SYN | TH_ACK",
+    "new": "t.flags & TH_ACK != TH_ACK",
     "cmd": [
       "cargo",
       "test",
@@ -5469,14 +5469,14 @@
       "osscan::tests"
     ],
     "expect": [
-      "osscan::tests::a_shared_ip_id_counter_is_seen_to_be_shared"
+      "osscan::tests::a_reset_does_not_answer_a_seq_probe"
     ]
   },
   {
-    "name": "osscan-order: a reset samples the counter",
+    "name": "osscan-order: the OPS replies sample the counter too",
     "file": "crates/sys/src/osscan.rs",
-    "old": ".filter(|i| capture.seq_reply(*i).is_some())",
-    "new": ".filter(|i| *i < NUM_SEQ_SAMPLES)",
+    "old": "capture.ip_ids_of((0..NUM_SEQ_SAMPLES).map(OsProbe::Seq))",
+    "new": "capture.ip_ids_of((0..NUM_SEQ_SAMPLES).map(OsProbe::Seq).chain((0..NUM_SEQ_SAMPLES).map(OsProbe::Ops)))",
     "cmd": [
       "cargo",
       "test",

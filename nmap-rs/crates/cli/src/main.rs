@@ -1169,7 +1169,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             },
         )
         .await;
-        let (result, selected, _params) = match outcome {
+        let (result, selected) = match outcome {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 eprintln!("nmap-rs: -O requires root/CAP_NET_RAW; skipping OS detection");

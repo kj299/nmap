@@ -37,7 +37,7 @@ use nmap_core::osdb::score::{match_fingerprint, MatchResults, GUESS_THRESHOLD};
 use nmap_core::osprobe::assemble::{
     assemble, IeReplies, Observation, Responses, TcpProbeReply, NUM_T_PROBES,
 };
-use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, NUM_SEQ_SAMPLES};
+use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, RoundNumbers, NUM_SEQ_SAMPLES};
 use nmap_core::osprobe::demux::{demux, tcp_timestamp, Demuxed, ProbeReply};
 use nmap_core::osprobe::icmpreply::U1Sent;
 use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, TsClass, Uptime};
@@ -518,13 +518,17 @@ pub struct OsScanRules {
 /// across all attempts is reported (`findBestFPs`). These decisions live in
 /// [`nmap_core::osscan`] and are called here rather than re-derived.
 ///
-/// `open_source` is called once per round to obtain a fresh capture — a round consumes its
-/// capture, so it cannot be shared. Whether its frames carry an Ethernet header is the
+/// `params` are those of the first round, and every later one has ports and numbers of its
+/// own, the latter from `fresh` ([`ProbeParams::next_round`]).
+///
+/// `open_source` is called once per round, with the round's parameters, to obtain a fresh
+/// capture — a round consumes its capture, so it cannot be shared. Whether its frames carry an Ethernet header is the
 /// capture's to say ([`PacketSource::eth_included`]): `lo0` on FreeBSD does not.
-pub async fn scan_host_rounds<S, P, F>(
+pub async fn scan_host_rounds<S, P, F, R>(
     sender: &mut S,
     mut open_source: F,
-    params: &ProbeParams,
+    mut params: ProbeParams,
+    mut fresh: R,
     db: &FingerPrintDb,
     rules: &OsScanRules,
     scan_epoch: Option<i64>,
@@ -532,7 +536,8 @@ pub async fn scan_host_rounds<S, P, F>(
 where
     S: RawSender,
     P: PacketSource,
-    F: FnMut() -> std::io::Result<P>,
+    F: FnMut(&ProbeParams) -> std::io::Result<P>,
+    R: FnMut() -> RoundNumbers,
 {
     let mut rounds: Vec<Observation> = Vec::new();
     let mut matches: Vec<MatchResults> = Vec::new();
@@ -544,10 +549,12 @@ where
     let mut pace = Pace::new(rules.submission.scan_delay_ms);
 
     loop {
-        let Ok(source) = open_source() else { break };
+        let Ok(source) = open_source(&params) else {
+            break;
+        };
         let eth_included = source.eth_included();
         let (observation, capture) =
-            scan_host(sender, source, params, eth_included, &mut pace).await;
+            scan_host(sender, source, &params, eth_included, &mut pace).await;
 
         let u1 = observation.fingerprint.test(TestId::U1);
         submission.learn(
@@ -565,7 +572,7 @@ where
         };
         let conclusive = round.is_conclusive();
 
-        let (round_seq, round_uptime) = seq_report(&capture, params, scan_epoch);
+        let (round_seq, round_uptime) = seq_report(&capture, &params, scan_epoch);
         seq.push(round_seq);
         uptime.push(round_uptime);
 
@@ -578,6 +585,7 @@ where
         if conclusive || rounds.len() >= rounds_allowed(rules.max_tries, unfit.as_deref()) {
             break;
         }
+        params = params.next_round(fresh());
     }
 
     let best = best_round(&policy_rounds).unwrap_or(0);
@@ -608,10 +616,11 @@ pub async fn os_scan_host(
     ports: &[nmap_core::model::Port],
     db: &FingerPrintDb,
     mut rules: OsScanRules,
-) -> std::io::Result<(OsScanResult, nmap_core::osscan::ProbePorts, ProbeParams)> {
+) -> std::io::Result<(OsScanResult, nmap_core::osscan::ProbePorts)> {
     use crate::capture::pcap_source::PcapSource;
     use crate::rawio::RawIpv4Sender;
     use crate::route::route_for;
+    use nmap_core::osprobe::build::{port_base, udp_ttl_at};
     use nmap_core::osscan::select_probe_ports;
 
     let mut sender = RawIpv4Sender::new()?;
@@ -623,18 +632,28 @@ pub async fn os_scan_host(
     // the scan found anything usable.
     let selected = select_probe_ports(ports, rand_u32());
     rules.submission.found(&selected);
+    let fresh = || RoundNumbers {
+        tcp_seq_base: rand_u32(),
+        tcp_ack: rand_u32(),
+        icmp_echo_id: u16::try_from(rand_u32() & 0xffff).unwrap_or(0x1234),
+        udp_ttl: udp_ttl_at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        ),
+    };
+    let first = fresh();
     let params = ProbeParams {
         src: route.src.octets(),
         dst: target.octets(),
         ttl: 64,
-        // The C randomises the U1 TTL separately as `(time % 14) + 51`.
-        udp_ttl: 57,
+        udp_ttl: first.udp_ttl,
         ip_id: 0x1042,
-        tcp_port_base: 33000u16.wrapping_add(u16::try_from(rand_u32() % 32261).unwrap_or(0)),
-        udp_port_base: 33000u16.wrapping_add(u16::try_from(rand_u32() % 32261).unwrap_or(0)),
-        tcp_seq_base: rand_u32(),
-        tcp_ack: rand_u32(),
-        icmp_echo_id: u16::try_from(rand_u32() & 0xffff).unwrap_or(0x1234),
+        tcp_port_base: port_base(rand_u32()),
+        udp_port_base: port_base(rand_u32()),
+        tcp_seq_base: first.tcp_seq_base,
+        tcp_ack: first.tcp_ack,
+        icmp_echo_id: first.icmp_echo_id,
         icmp_echo_seq: nmap_core::osprobe::build::ICMP_ECHO_SEQ,
         open_tcp_port: selected.open_tcp,
         closed_tcp_port: selected.closed_tcp,
@@ -642,7 +661,6 @@ pub async fn os_scan_host(
     };
 
     let iface = route.iface.clone();
-    let filter = bpf_filter(&params);
     // The one clock read on this path, taken here rather than inside the round so the
     // driver itself stays deterministic and Miri-testable.
     let scan_epoch = std::time::SystemTime::now()
@@ -651,14 +669,15 @@ pub async fn os_scan_host(
         .and_then(|d| i64::try_from(d.as_secs()).ok());
     let result = scan_host_rounds(
         &mut sender,
-        || PcapSource::open(&iface, 65535, 100, Some(&filter)),
-        &params,
+        |params: &ProbeParams| PcapSource::open(&iface, 65535, 100, Some(&bpf_filter(params))),
+        params,
+        fresh,
         db,
         &rules,
         scan_epoch,
     )
     .await;
-    Ok((result, selected, params))
+    Ok((result, selected))
 }
 
 /// A scan-scoped random value. The probe identifiers must be unpredictable to a target
@@ -709,6 +728,16 @@ mod tests {
             open_tcp_port: Some(22),
             closed_tcp_port: Some(1),
             closed_udp_port: Some(65000),
+        }
+    }
+
+    /// The numbers of every round after the first.
+    fn numbers() -> RoundNumbers {
+        RoundNumbers {
+            tcp_seq_base: 0x2000_0000,
+            tcp_ack: 5,
+            icmp_echo_id: 0x4321,
+            udp_ttl: 60,
         }
     }
 
@@ -777,7 +806,7 @@ mod tests {
     /// An OS scan that nothing answers.
     async fn silent_scan(max_tries: usize, submission: SubmissionInputs) -> OsScanResult {
         let mut sender = MockSender::default();
-        let silent = || {
+        let silent = |_: &ProbeParams| {
             Ok(Scripted {
                 frames: Arc::new(Mutex::new(Vec::new())),
             })
@@ -788,7 +817,7 @@ mod tests {
             host: HostFacts::default(),
         };
         let db = FingerPrintDb::default();
-        let r = scan_host_rounds(&mut sender, silent, &params(), &db, &rules, None).await;
+        let r = scan_host_rounds(&mut sender, silent, params(), numbers, &db, &rules, None).await;
         assert_eq!(sender.sent.len(), r.rounds.len().saturating_mul(23));
         r
     }
@@ -813,6 +842,34 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Each round goes out from ports of its own, with numbers of its own, and its capture
+    /// is opened for those.
+    #[tokio::test]
+    async fn every_round_has_ports_and_numbers_of_its_own() {
+        let mut sender = MockSender::default();
+        let mut captures = Vec::new();
+        let rules = OsScanRules {
+            max_tries: 2,
+            submission: SubmissionInputs::default(),
+            host: HostFacts::default(),
+        };
+        let open = |p: &ProbeParams| {
+            captures.push(bpf_filter(p));
+            Ok(Ended)
+        };
+        let db = FingerPrintDb::default();
+        scan_host_rounds(&mut sender, open, params(), numbers, &db, &rules, None).await;
+
+        assert_eq!(sender.sent.len(), 46);
+        let first = |round: usize| &sender.sent[round * 23];
+        assert_eq!(first(0)[20..22], 40000u16.to_be_bytes());
+        assert_eq!(first(1)[20..22], 40256u16.to_be_bytes());
+        assert_eq!(first(0)[24..28], 0x1000_0000u32.to_be_bytes());
+        assert_eq!(first(1)[24..28], 0x2000_0000u32.to_be_bytes());
+        assert!(captures[0].contains("portrange 40000-40019"));
+        assert!(captures[1].contains("portrange 40256-40275"));
     }
 
     /// No answer to `U1` counts against a fingerprint only if no closed UDP port was
@@ -943,7 +1000,7 @@ mod tests {
         let mut sender = Timed::default();
         let db = FingerPrintDb::default();
         let began = Instant::now();
-        let r = scan_host_rounds(&mut sender, || Ok(Ended), &p, &db, &rules, None).await;
+        let r = scan_host_rounds(&mut sender, |_| Ok(Ended), p, numbers, &db, &rules, None).await;
         assert_eq!(r.rounds.len(), 2);
         assert_eq!(sender.left.len(), 6);
         assert!(sender.left[0].duration_since(began) >= delay);

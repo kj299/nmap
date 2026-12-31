@@ -1220,14 +1220,13 @@ narrower *rendering* of the same result.
       first answered, which a long scan delay sets apart. Found in the same
       review. Covered by `the_sequence_facts_are_the_last_rounds` and
       `seq_report_is_a_deterministic_function_of_its_inputs`.
-- [ ] `osscan-rounds-reuse-ports` (`sys::osscan::scan_host_rounds`; ports
-      `reInitScanSystem`, `osscan2.cc:1378-1397`) — **every round uses the
-      same source ports, sequence numbers and echo ID**, where 7.94 draws new
-      ones. Its reason: the target is still in SYN-RECEIVED from the round
-      before and answers a new SYN on that port with the old numbers, unless
-      our system reset the connection, and "some (including Windows)" do not.
-      So a scan from Windows is the one to suffer from the second round on.
-      Read, not measured. Open.
+- [ ] `osscan-probe-ttl-and-ip-id-fixed` (`sys::osscan::os_scan_host`; ports
+      `build_ip_raw`, `tcpip.cc:532-535`, and `get_random_u16` in
+      `send_tcp_probe`, `osscan2.cc:2119`) — **the IPv4 OS probes all go out
+      with TTL 64 and IP ID 0x1042**, where 7.94 draws a TTL from 37 to 59
+      and an IP ID for every packet, and `--ttl` does not reach them. The
+      battery is easy to tell by it. *Measured* with `ipid_target.py`
+      (`V=1`). Open.
 - [ ] `osscan-battery-always-whole` (`sys::osscan::run_round`; ports
       `buildTUIProbeList`, `osscan2.cc:1467-1487`) — **the `OPS` six and `T1`
       go out in every round**, where 7.94 sends them only if the `SEQ`
@@ -2358,14 +2357,12 @@ reserved bits (`osprobe_differential.rs`, oracle mode `osprobe`). Fuzzed
       making construction a pure function — which is what allows the differential above
       to pin every byte, and the fuzz target to assert determinism. A continuation of the
       M4 entry `build-explicit-fields-no-magic`.
-- [x] `osprobe-default-ttl-is-255` (`core::osprobe::build`): **not a divergence** —
-      recorded because it is surprising and easy to "fix" by mistake. nmap's `o.ttl`
-      defaults to `-1`, and `fill_ip_raw` assigns it straight into the 8-bit `ip_ttl`
-      field with no translation, so the TCP and ICMP OS-detection probes go out with
-      **TTL 255** unless `--ttl` says otherwise. `ProbeParams::ttl` is a `u8` with no
-      sentinel, so the driver must pass 255 to match the C default; a "sensible" 64 would
-      silently change what the probes measure, since the reply's TTL is part of the
-      fingerprint.
+- [x] `osprobe-default-ttl-is-random` (`core::osprobe::build`): **this entry said
+      that 7.94's OS probes go out with TTL 255; they do not.** `o.ttl` is `-1` without
+      `--ttl`, and `build_ip_raw` turns that into a random TTL from 37 to 59
+      (`tcpip.cc:532-535`), as *measured* on the wire. `ProbeParams::ttl` is a `u8` with
+      no sentinel, so the choice is the driver's; what it sends today is in
+      `osscan-probe-ttl-and-ip-id-fixed`.
 
 ### Response analysis — the TCP option summary
 
@@ -6406,6 +6403,24 @@ are closed by gates added in the review.
       parser, that the shipped file has no line for 255;
       `getprotbynum_255_answers_from_the_table` pins a file that does name
       255.
+
+- [x] `osscan-rounds-reuse-ports` (`core::osprobe::build::ProbeParams::next_round`,
+      `sys::osscan::scan_host_rounds`; ports `reInitScanSystem`,
+      `osscan2.cc:1378-1397`) — **every round of IPv4 OS detection used the
+      same source ports, sequence numbers and echo ID.** 7.94 draws new
+      numbers for a round, and a new `U1` TTL, but keeps the ports
+      (`3be01efb1:osscan2.cc:1380-1387`); 7.95 and this tree also move the
+      ports on by 256. The port does as the tree. Its reason: to the target
+      the old ports are connections still half open, and it answers a new SYN
+      on one with the old numbers unless our system reset it, which "some
+      (including Windows)" do not. *Measured* with `ipid_target.py`
+      (`half-open`, a host that takes no notice of resets): in its second
+      round 7.94 gets the first round's ISNs again and `T1` with `A=O`; the
+      port gets new ISNs and `A=S+`. The capture filter names the ports, so
+      each round has its own. An earlier version of this entry said that 7.94
+      changes the ports too. Covered by
+      `a_new_round_has_ports_and_numbers_of_its_own` and
+      `every_round_has_ports_and_numbers_of_its_own`.
 
 ### Faithfully reproduced (deliberately *not* "fixed")
 

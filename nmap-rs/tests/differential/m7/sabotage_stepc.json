@@ -5219,5 +5219,131 @@
     "expect": [
       "options::tests::an_os_fingerprint_is_judged_by_the_options_in_use"
     ]
+  },
+  {
+    "name": "osscan-delay: the scan delay is ignored",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "least.max(Duration::from_millis(self.scan_delay_ms))",
+    "new": "least",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_scan_delay_holds_between_probes_and_between_rounds"
+    ]
+  },
+  {
+    "name": "osscan-delay: a scan delay shortens the SEQ gap",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "least.max(Duration::from_millis(self.scan_delay_ms))",
+    "new": "if self.scan_delay_ms > 0 { Duration::from_millis(self.scan_delay_ms) } else { least }",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis"
+    ]
+  },
+  {
+    "name": "osscan-delay: only the SEQ probes are spaced",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        } else {\n            PROBE_DELAY\n        };",
+    "new": "        } else {\n            Duration::ZERO\n        };",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
+    ]
+  },
+  {
+    "name": "osscan-delay: an ended capture ends the wait",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "Ok(None) => tokio::time::sleep(remaining).await,",
+    "new": "Ok(None) => break,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
+    ]
+  },
+  {
+    "name": "osscan-delay: each round starts a new count of the gap",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        let Ok(source) = open_source() else { break };\n",
+    "new": "        let Ok(source) = open_source() else { break };\n        pace.last_sent = Instant::now().checked_sub(DRAIN_TIMEOUT).unwrap_or(pace.last_sent);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_scan_delay_holds_between_probes_and_between_rounds"
+    ]
+  },
+  {
+    "name": "osscan-delay: a refused probe is not counted",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        pace.last_sent = sent_at;\n        if sender.send(&pkt).is_err() {\n            out.unsent.push(probe);\n            continue;\n        }\n",
+    "new": "        if sender.send(&pkt).is_err() {\n            out.unsent.push(probe);\n            continue;\n        }\n        pace.last_sent = sent_at;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::every_probe_keeps_its_distance_without_a_scan_delay"
+    ]
+  },
+  {
+    "name": "osscan-delay: the SEQ analysis is not told the delay",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "scan_delay_ms: capture.scan_delay_ms,",
+    "new": "scan_delay_ms: 0,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis"
+    ]
   }
 ]

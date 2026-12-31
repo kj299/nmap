@@ -1124,13 +1124,33 @@ narrower *rendering* of the same result.
       the port has it unknown (`u1-distance-never-negative`), so it sends
       every round and may offer the fingerprint for submission. Both need a
       target that alters the TTL. Read, not measured. Open.
-- [ ] `osscan-ignores-scan-delay` (`sys::osscan::run_round`) — **OS detection
-      does not keep `--scan-delay`.** The port's probes go out as if none was
-      given, faster than asked. 7.94 spaces them by it. *Measured* on
-      loopback with `--scan-delay 500ms`: 7.94's rounds started 27.5 s apart
-      and it called the fingerprint unfit for its timing ratio of 5; the
-      port's started 2.1 s apart. The same holds for the delay `-T0` to `-T2`
-      set (read, not measured). Open.
+- [x] `osscan-ignores-scan-delay` (`sys::osscan::Pace`; ports
+      `osscan2.cc:1000-1001`, `hostSendOK`, `hostSeqSendOK`) — **OS detection
+      did not keep `--scan-delay`**, nor the delay `-T0` to `-T2` set: 17 of
+      a round's 23 probes went out with no gap between them, the `SEQ` six
+      100 ms apart. Each now leaves no sooner after the one before than the
+      scan delay, or 25 ms (`SEQ`: 100 ms) if that is longer, across rounds
+      and before the first, as in 7.94. A delay of 141 ms or more so makes
+      the timing ratio unfit and stops the scan at two rounds, and one past
+      a second leaves the ISNs unjudged (`:2333`; the port passed 0 there).
+      *Measured* on loopback, smallest gap, 7.94 / port: no delay 25.0 /
+      25.7 ms (0 before); `--scan-delay 300ms` 300.1 / 300.7, two rounds
+      each; `1100ms` 1100.2 / 1100.6; `-T2` 400.2 / 401.0. Kept apart from
+      the port scan by the same gap. `-6 -O` is not concerned: 7.94's
+      `FPEngine.cc` does not look at the delay either. Covered by
+      `every_probe_keeps_its_distance_without_a_scan_delay`,
+      `a_scan_delay_holds_between_probes_and_between_rounds` and
+      `a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis`.
+- [ ] `osscan-probe-order` (`core::osprobe::build::OsProbe::all`,
+      `sys::osscan::record`; ports `buildTUIProbeList`,
+      `osscan2.cc:2447-2461`) — **the `IE` probes go last, where 7.94 sends
+      them right after the `SEQ` ones**, "important for ipid generation
+      algorithm test" in its words. `SS` asks whether the first ICMP reply's
+      IP ID is within three steps of the last TCP one's; the port has `T5`
+      to `T7` in between, and also counts the replies to `OPS`, `ECN` and
+      `T1` to `T4` as TCP samples, so a host with one counter for all can
+      come out as `SS=O`, not `S`, and match a wrong system. Read, not
+      measured: Linux loopback gives no `SS`. Open.
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
       `--max-os-tries`.** 7.94 sends a probe again up to that many times; the

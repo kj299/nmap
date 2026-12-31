@@ -53,6 +53,8 @@ use crate::rawio::RawSender;
 /// ISN-rate and timestamp-frequency analysis is computed from the real send times, so
 /// sending faster produces a *wrong* fingerprint rather than a faster one.
 pub const SEQ_PROBE_DELAY: Duration = Duration::from_millis(100);
+/// Minimum spacing between any two probes to a host, from the C's `OS_PROBE_DELAY`.
+pub const PROBE_DELAY: Duration = Duration::from_millis(25);
 /// The ideal total span of the six `SEQ` probes — five gaps of [`SEQ_PROBE_DELAY`].
 /// `timingRatio` is the observed span divided by this.
 pub const IDEAL_SEQ_SPAN: Duration = Duration::from_millis(500);
@@ -79,6 +81,44 @@ pub struct RoundCapture {
     pub seq_span: Option<Duration>,
     /// Probes that could not be sent at all.
     pub unsent: Vec<OsProbe>,
+    /// The scan delay the probes kept, in milliseconds. Past a second the `SEQ` analysis
+    /// says nothing of the ISNs (`osscan2.cc:2333`).
+    pub scan_delay_ms: u64,
+}
+
+/// How fast the probes to one host may go: the C's `sendDelayMs` and `lastProbeSent`.
+/// One serves all the rounds, so that the first probe of a round keeps its distance from
+/// the last one of the round before.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// `--scan-delay`, or that of `-T0` to `-T2`, in milliseconds.
+    scan_delay_ms: u64,
+    /// When the last probe left; before the first, when the scan of the host began
+    /// (`osscan2.cc:1001`).
+    last_sent: Instant,
+}
+
+impl Pace {
+    /// A pace that keeps `scan_delay_ms`, counted from now.
+    #[must_use]
+    pub fn new(scan_delay_ms: u64) -> Self {
+        Pace {
+            scan_delay_ms,
+            last_sent: Instant::now(),
+        }
+    }
+
+    /// The least time between `probe` and the one before it. A longer scan delay is kept
+    /// even between the `SEQ` probes, though it spoils their analysis
+    /// (`osscan2.cc:1616-1620`).
+    fn gap(&self, probe: OsProbe) -> Duration {
+        let least = if matches!(probe, OsProbe::Seq(_)) {
+            SEQ_PROBE_DELAY
+        } else {
+            PROBE_DELAY
+        };
+        least.max(Duration::from_millis(self.scan_delay_ms))
+    }
 }
 
 impl RoundCapture {
@@ -126,7 +166,7 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
         icmp_ipids: capture.icmp_ipids.clone(),
         ts_class: nmap_core::osprobe::seq::TsClass::Unknown,
         is_localhost: params.src == params.dst,
-        scan_delay_ms: 0,
+        scan_delay_ms: capture.scan_delay_ms,
     }
 }
 
@@ -257,85 +297,75 @@ fn udp_checksum_of_probe(params: &ProbeParams) -> u16 {
 
 /// Run one round of the probe battery against a host and collect what comes back.
 ///
-/// The `SEQ` probes go first and are paced at [`SEQ_PROBE_DELAY`]; the rest follow as fast
-/// as they can be written. Then the capture is drained until `DRAIN_TIMEOUT` passes with
-/// nothing arriving.
+/// The `SEQ` probes go first, then the rest, each no sooner after the one before than
+/// `pace` allows. Then the capture is drained until `DRAIN_TIMEOUT` passes with nothing
+/// arriving.
 pub async fn run_round<S, P>(
     sender: &mut S,
     source: P,
     params: &ProbeParams,
     eth_included: bool,
+    pace: &mut Pace,
 ) -> RoundCapture
 where
     S: RawSender,
     P: PacketSource,
 {
     let mut capture = AsyncCapture::spawn(source, CAPTURE_CAPACITY);
-    let mut out = RoundCapture::default();
+    let mut out = RoundCapture {
+        scan_delay_ms: pace.scan_delay_ms,
+        ..RoundCapture::default()
+    };
     let start = Instant::now();
 
-    // The six SEQ probes, paced. Their send times are recorded because the ISN-rate
-    // analysis divides by the real elapsed intervals, not the intended ones.
     let mut first_seq = None;
-    let mut last_seq: Option<Instant> = None;
-    for i in 0..NUM_SEQ_SAMPLES {
-        // Wait until 100 ms have passed *since the previous probe left*, not 100 ms plus
-        // however long the intervening work took. The C gates on exactly this
-        // (`hostSeqSendOK`: `packTime = now - lastProbeSent; if (packTime < maxWait) wait
-        // until lastProbeSent + maxWait`). Sleeping a flat 100 ms and then draining makes
+    let mut last_seq = None;
+    for probe in OsProbe::all() {
+        // One with no port to go to is not sent, so nothing waits for it.
+        let Ok(pkt) = build_probe(probe, params) else {
+            out.unsent.push(probe);
+            continue;
+        };
+
+        // Wait until the gap has passed *since the previous probe left*, not for the gap
+        // on top of however long the work in between took. The C gates on exactly this
+        // (`hostSeqSendOK`, `hostSendOK`: `now - lastProbeSent`). A flat sleep would make
         // every interval overshoot, which inflates `timingRatio` — and a ratio above 1.4
         // makes the run reject its own fingerprint as untrustworthy.
-        if let Some(previous) = last_seq {
-            // Checked throughout: `Instant` addition can overflow, and subtracting a
-            // later instant from an earlier one would panic.
-            if let Some(deadline) = previous.checked_add(SEQ_PROBE_DELAY) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
+        //
+        // Replies are read meanwhile, so that a long delay cannot lose them to a full
+        // channel.
+        let gap = pace.gap(probe);
+        loop {
+            let remaining = gap.saturating_sub(pace.last_sent.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, capture.recv()).await {
+                Ok(Some(frame)) => record(&mut out, &frame.data, eth_included, params),
+                // The capture has ended: there is nothing to read, but the gap still holds.
+                Ok(None) => tokio::time::sleep(remaining).await,
+                Err(_) => {}
             }
         }
-        let probe = OsProbe::Seq(i);
-        match build_probe(probe, params) {
-            Ok(pkt) => {
-                let sent_at = Instant::now();
-                if sender.send(&pkt).is_err() {
-                    out.unsent.push(probe);
-                    continue;
-                }
-                let usec = u64::try_from(sent_at.duration_since(start).as_micros()).unwrap_or(0);
-                out.seq_send_times.push(usec);
-                first_seq.get_or_insert(sent_at);
-                last_seq = Some(sent_at);
-            }
-            Err(_) => out.unsent.push(probe),
+
+        let sent_at = Instant::now();
+        pace.last_sent = sent_at;
+        if sender.send(&pkt).is_err() {
+            out.unsent.push(probe);
+            continue;
         }
-        // Drain what has already arrived, so replies to early SEQ probes are not lost to
-        // channel backpressure during the pacing window. This happens inside the interval
-        // — the next probe's deadline is measured from the send above, not from here.
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(Duration::from_millis(0), capture.recv()).await
-        {
-            record(&mut out, &frame.data, eth_included, params);
+        if matches!(probe, OsProbe::Seq(_)) {
+            // Recorded because the ISN-rate analysis divides by the real elapsed
+            // intervals, not the intended ones.
+            let usec = u64::try_from(sent_at.duration_since(start).as_micros()).unwrap_or(0);
+            out.seq_send_times.push(usec);
+            first_seq.get_or_insert(sent_at);
+            last_seq = Some(sent_at);
         }
     }
     if let (Some(a), Some(b)) = (first_seq, last_seq) {
         out.seq_span = Some(b.duration_since(a));
-    }
-
-    // Everything else, back to back.
-    for probe in OsProbe::all() {
-        if matches!(probe, OsProbe::Seq(_)) {
-            continue;
-        }
-        match build_probe(probe, params) {
-            Ok(pkt) => {
-                if sender.send(&pkt).is_err() {
-                    out.unsent.push(probe);
-                }
-            }
-            Err(_) => out.unsent.push(probe),
-        }
     }
 
     // Drain until nothing has arrived for DRAIN_TIMEOUT (or the capture ended).
@@ -380,12 +410,13 @@ pub async fn scan_host<S, P>(
     source: P,
     params: &ProbeParams,
     eth_included: bool,
+    pace: &mut Pace,
 ) -> (Observation, RoundCapture)
 where
     S: RawSender,
     P: PacketSource,
 {
-    let capture = run_round(sender, source, params, eth_included).await;
+    let capture = run_round(sender, source, params, eth_included, pace).await;
     let ctx = ProbeContext {
         sent_seq: params.tcp_seq_base,
         sent_ack: params.tcp_ack,
@@ -448,7 +479,8 @@ pub struct OsScanRules {
     /// `--max-os-tries`.
     pub max_tries: usize,
     /// What is known before the first round of whether the fingerprint will be fit to
-    /// submit: the timing options and the ports found. The rounds fill in the rest.
+    /// submit: the timing options and the ports found. The rounds fill in the rest. Its
+    /// scan delay is also the one the probes keep.
     pub submission: SubmissionInputs,
     /// What we know of the host's distance ourselves.
     pub host: HostFacts,
@@ -486,11 +518,13 @@ where
     let mut policy_rounds: Vec<Round> = Vec::new();
     let mut submission = rules.submission;
     let mut unsent = Vec::new();
+    let mut pace = Pace::new(rules.submission.scan_delay_ms);
 
     loop {
         let Ok(source) = open_source() else { break };
         let eth_included = source.eth_included();
-        let (observation, capture) = scan_host(sender, source, params, eth_included).await;
+        let (observation, capture) =
+            scan_host(sender, source, params, eth_included, &mut pace).await;
 
         let u1 = observation.fingerprint.test(TestId::U1);
         submission.learn(
@@ -709,7 +743,7 @@ mod tests {
         let source = Scripted {
             frames: Arc::new(Mutex::new(Vec::new())),
         };
-        let capture = run_round(&mut sender, source, &p, false).await;
+        let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
 
         // All 23 probes, and nothing failed to build with every port available.
         assert_eq!(sender.sent.len(), 23, "expected the full battery");
@@ -783,7 +817,7 @@ mod tests {
             frames: Arc::new(Mutex::new(Vec::new())),
         };
         let started = Instant::now();
-        let capture = run_round(&mut sender, source, &p, false).await;
+        let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
         let elapsed = started.elapsed();
 
         // Five gaps of 100 ms is the floor; sending faster would corrupt the ISN-rate and
@@ -803,6 +837,116 @@ mod tests {
         );
     }
 
+    /// A sender that notes when each probe left, and may refuse them.
+    #[derive(Default)]
+    struct Timed {
+        left: Vec<Instant>,
+        refuse: bool,
+    }
+
+    impl RawSender for Timed {
+        fn send(&mut self, packet: &[u8]) -> io::Result<usize> {
+            self.left.push(Instant::now());
+            if self.refuse {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(packet.len())
+        }
+    }
+
+    impl Timed {
+        /// The gaps before each probe but the first, a little widened: the driver reads
+        /// its clock just before the probe is noted here, so one gap can come out short
+        /// by the time that took.
+        fn gaps(&self) -> Vec<Duration> {
+            let slack = Duration::from_millis(5);
+            self.left
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).saturating_add(slack))
+                .collect()
+        }
+    }
+
+    /// A capture that ends at once.
+    struct Ended;
+
+    impl PacketSource for Ended {
+        fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        }
+    }
+
+    /// 7.94 leaves 25 ms between probes and 100 ms between the `SEQ` ones
+    /// (`osscan2.h:89-98`), refused or not, and also when nothing can be captured.
+    #[tokio::test]
+    async fn every_probe_keeps_its_distance_without_a_scan_delay() {
+        for refuse in [false, true] {
+            let mut sender = Timed {
+                refuse,
+                ..Timed::default()
+            };
+            run_round(&mut sender, Ended, &params(), false, &mut Pace::new(0)).await;
+            let gaps = sender.gaps();
+            assert_eq!(gaps.len(), 22);
+            assert!(gaps[..5].iter().all(|g| *g >= SEQ_PROBE_DELAY), "{gaps:?}");
+            assert!(gaps[5..].iter().all(|g| *g >= PROBE_DELAY), "{gaps:?}");
+        }
+    }
+
+    /// The scan delay holds between all probes, before the first and between two rounds:
+    /// here it is longer than the round's own wait for stragglers.
+    #[tokio::test]
+    async fn a_scan_delay_holds_between_probes_and_between_rounds() {
+        // Only the three probes that need no TCP port, so that it is soon over.
+        let mut p = params();
+        p.open_tcp_port = None;
+        p.closed_tcp_port = None;
+        let delay = DRAIN_TIMEOUT.saturating_add(Duration::from_millis(200));
+        let rules = OsScanRules {
+            max_tries: 2,
+            submission: SubmissionInputs {
+                scan_delay_ms: u64::try_from(delay.as_millis()).expect("small"),
+                ..SubmissionInputs::default()
+            },
+            host: HostFacts::default(),
+        };
+        let mut sender = Timed::default();
+        let db = FingerPrintDb::default();
+        let began = Instant::now();
+        let r = scan_host_rounds(&mut sender, || Ok(Ended), &p, &db, &rules, None).await;
+        assert_eq!(r.rounds.len(), 2);
+        assert_eq!(sender.left.len(), 6);
+        assert!(sender.left[0].duration_since(began) >= delay);
+        let gaps = sender.gaps();
+        assert!(gaps.iter().all(|g| *g >= delay), "{gaps:?}");
+    }
+
+    /// A delay longer than the `SEQ` gap is kept there too, and shows in the ratio. One
+    /// past a second leaves the ISNs unjudged, as in 7.94 (`osscan2.cc:2333`).
+    #[test]
+    fn a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis() {
+        let pace = Pace::new(300);
+        assert_eq!(pace.gap(OsProbe::Seq(1)), Duration::from_millis(300));
+        assert_eq!(pace.gap(OsProbe::U1), Duration::from_millis(300));
+        let pace = Pace::new(50);
+        assert_eq!(pace.gap(OsProbe::Seq(1)), SEQ_PROBE_DELAY);
+        assert_eq!(pace.gap(OsProbe::U1), Duration::from_millis(50));
+
+        let mut capture = RoundCapture::default();
+        for i in 0..NUM_SEQ_SAMPLES {
+            let n = u32::from(i);
+            capture.seq_send_times.push(u64::from(n) * 1_001_000);
+            capture.replies.insert(
+                OsProbe::Seq(i),
+                ProbeReply::Tcp(seq_reply(1000 + n * n * 999, 0)),
+            );
+        }
+        capture.scan_delay_ms = 1000;
+        assert!(analyze_seq(&seq_inputs(&capture, &params())).sp.is_some());
+        capture.scan_delay_ms = 1001;
+        assert!(analyze_seq(&seq_inputs(&capture, &params())).sp.is_none());
+    }
+
     #[tokio::test]
     async fn a_missing_open_port_leaves_those_probes_unsent_rather_than_silent() {
         // Without an open TCP port the SEQ/OPS/ECN/T1-T4 probes cannot be built. They must
@@ -813,7 +957,7 @@ mod tests {
         let source = Scripted {
             frames: Arc::new(Mutex::new(Vec::new())),
         };
-        let capture = run_round(&mut sender, source, &p, false).await;
+        let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
 
         assert!(capture.unsent.contains(&OsProbe::Seq(0)));
         assert!(capture.unsent.contains(&OsProbe::Ecn));
@@ -847,7 +991,8 @@ mod tests {
         let source = Scripted {
             frames: Arc::new(Mutex::new(frames)),
         };
-        let (observation, capture) = scan_host(&mut sender, source, &p, false).await;
+        let (observation, capture) =
+            scan_host(&mut sender, source, &p, false, &mut Pace::new(0)).await;
 
         assert!(
             capture.replies.contains_key(&OsProbe::T(5)),
@@ -943,7 +1088,7 @@ mod tests {
         let source = Scripted {
             frames: Arc::new(Mutex::new(frames)),
         };
-        let capture = run_round(&mut sender, source, &p, false).await;
+        let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
         match capture.replies.get(&OsProbe::T(5)) {
             Some(ProbeReply::Tcp(t)) => {
                 assert_eq!(t.window, 111, "a duplicate overwrote the first")

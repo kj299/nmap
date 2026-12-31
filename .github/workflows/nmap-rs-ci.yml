@@ -196,6 +196,19 @@ jobs:
       # root against the workspace crates.
       - run: python3 porting-kit/harnesses/unsafe-audit/audit_unsafe.py nmap-rs/crates/
         working-directory: .
+      # The kit's own harnesses are gates of this workflow, and nothing here ran
+      # their self-tests (porting-kit LESSONS #063). python3 and bash only.
+      - run: make -C porting-kit check-kit
+        working-directory: .
+      # Contained first, then documented: the audit above passes on `unsafe` in core
+      # as long as it carries a // SAFETY: comment, and nothing failed when the
+      # forbid line was deleted (porting-kit LESSONS #063).
+      - run: python3 porting-kit/harnesses/unsafe-audit/check_forbid_unsafe.py nmap-rs/crates/core nmap-rs/crates/cli
+        working-directory: .
+      # Required sections present, no template placeholder left, and a Resource
+      # bounds section for the scaling steps in the differential job to hold.
+      - run: python3 porting-kit/harnesses/threat-model/check_threat_model.py nmap-rs/THREAT-MODEL.md
+        working-directory: .
       # Vendored third-party source must stay EXACTLY `upstream commit + patches/`.
       # Without this, someone fixes a bug directly in crates/vendor/piccolo/src/, the
       # patch series stops describing the delta, and from then on nobody can tell our
@@ -603,6 +616,10 @@ jobs:
           python3 ../porting-kit/harnesses/scaling/scale_check.py --sizes 4096,16384,65536
           --cmd "sh -c 'exec target/release/nmap-rs -sT -Pn -n -p 1 127.0.0.0/\$(python3 -c \"import math;print(32-int(math.log2({n})))\") >/dev/null 2>&1'"
           --repeat 3 --mem-exp 0.25 --time-exp 1 --tolerance 0.25 --max-rss-mb 64 --timeout 1200
+      # The other sizes a command line can choose: ports, -p items, -iL and
+      # --excludefile lines, one group's hosts. One run scales one axis
+      # (THREAT-MODEL.md §9, porting-kit LESSONS #060).
+      - run: bash tests/differential/scale_gate.sh
       - run: sudo -E env "PATH=$PATH" bash tests/differential/m5/run_os_differential.sh
       # FreeBSD step d: the host's own non-loopback address, which C nmap scans over
       # the loopback (`route_dst`) at distance 0 (`islocalhost`); before step d the

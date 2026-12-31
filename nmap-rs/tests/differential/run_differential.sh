@@ -160,6 +160,10 @@ EOF
 chmod +x "$WRAP_DIR/oracle" "$WRAP_DIR/rust"
 
 # --- Run the differential ---------------------------------------------------
+# --fixture-check: every case observes the listeners above, and with
+# --ignore-exit two tools that both failed would agree on nothing at all
+# (porting-kit LESSONS #061). It asks for the SSH banner, so the port is known
+# to be served and not only bound.
 # --ignore-exit: the projection is the fidelity contract; process exit codes are
 # a separate concern tracked in DIVERGENCES.md (nmap-rs exit-code parity is M2).
 python3 "$KIT_DIFF/diff_run.py" \
@@ -167,4 +171,5 @@ python3 "$KIT_DIFF/diff_run.py" \
   --rust "$WRAP_DIR/rust" \
   --matrix "$MATRIX" \
   --ledger "$LEDGER" \
-  --ignore-exit
+  --ignore-exit \
+  --fixture-check "python3 -c 'import socket; assert socket.create_connection((\"127.0.0.1\", $BANNER_PORT), 5).recv(4) == b\"SSH-\"'"

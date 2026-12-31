@@ -1,7 +1,7 @@
 # Threat model — nmap-rs
 
 > Sections 1–6 are the Milestone 1 model, kept as written; later sections extend
-> it per milestone: §7 traffic obfuscation (M7.5), §8 NSE (M6). Per-milestone
+> it per milestone: §7 traffic obfuscation (M7.5), §8 NSE (M6), §9 resource bounds. Per-milestone
 > Phase-0 analyses in `docs/` carry their own threat notes; this file collects
 > the decisions.
 
@@ -277,3 +277,31 @@ Here:
 brute-force or exploit whatever its arguments point at. That is the tool's
 purpose, as in §5. What the port removes is the step from "a script ran" to
 "the host running nmap is compromised".
+
+## 9. Resource bounds
+
+How time and peak memory may grow with each size a target list or a command
+line can choose (1 = linear). The gates hold these exponents, so the two change
+together. NSE's limits on a script are in §8. Measured 2026-12-31 over loopback
+with a build without `pcap`, times above start-up.
+
+| Size axis | Command | Time n^ | Memory | Gate | Measured |
+|---|---|---|---|---|---|
+| target addresses | `-p 1 127.0.0.0/N` | 1 | under 64 MiB | the workflow's own step | n^0.91, 17 MiB at 65,536 |
+| ports of one target | `-p 1-N` | 1 | under 64 MiB | `tests/differential/scale_gate.sh` | n^0.92 to 32,767; 32 MiB at 65,535 |
+| items of a `-p` list | `-p N,N,...` | 1 | under 64 MiB | the same | n^0.70 |
+| lines of an `-iL` file | `-iL FILE` | 1 | under 64 MiB | the same | n^0.86 |
+| lines of an `--excludefile`, targets fixed | `--excludefile FILE` | 1 | n^1 | the same | 273 MiB at 256,000 |
+| hosts of one group | `--min-hostgroup N` | **2** | n^1 | the same | n^1.99, 1.4 s at 16,384 |
+
+- **Exclusions and targets multiply.** `ExcludeSet::contains` walks the whole
+  list for each address, where nmap's `nbase_addrset.c` keeps a trie. 64,000
+  exclusions over 65,536 targets took 38 s, nearly all of it that walk. The
+  operator writes both lists, so this is a cost and not an attack; it is open
+  work in `BACKLOG.md`.
+- **One group is quadratic**, as LESSONS #059 found: the connect engine walks
+  every host of its group on each completion. A run is linear because groups
+  hold at most 1,024 hosts unless `--min-hostgroup` asks for more.
+- **Not scaled:** what a scanned host sends. Banners and fingerprints for
+  `-sV`, packets for the raw scans, and NSE input are bounded by the caps and
+  watchdogs of §8 and fuzzed, and no gate measures how their cost grows.

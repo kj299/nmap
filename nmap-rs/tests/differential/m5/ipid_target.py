@@ -12,6 +12,7 @@ namespace of its own with no other interface up, so nothing can leave the machin
   some-ts  as shared, and only every other SYN/ACK has one
   zero-ts  as shared, and the timestamps are zero
   eol-ts   as shared, and the timestamp comes after an end-of-options marker
+  bad-ts   as shared, and the SYN/ACKs to OS probes have a timestamp of a wrong length
   reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
 
 The probes of both tools are compared too: the order in which each kind is first sent
@@ -102,6 +103,8 @@ class Target(threading.Thread):
                 o = o[:4]
             elif self.mode == "zero-ts":
                 o = o[:8] + b"\0" * 8
+            elif self.mode == "bad-ts" and len(opts) > 4:
+                o = o[:7] + b"\x0c" + o[8:]
             elif self.mode == "eol-ts":
                 o = o[:4] + b"\x01\x00" + o[6:]
             if self.mode == "reset" and len(opts) > 4:
@@ -183,7 +186,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 same = a[what] == b[what]

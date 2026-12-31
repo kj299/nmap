@@ -23,6 +23,7 @@ use super::build::{source_port, OsProbe, ProbeParams};
 use super::icmpreply::{EchoReply, UdpErrorReply};
 use super::tcpreply::TcpReply;
 use crate::packet_parser::{parse_packet, Header};
+use crate::recv_validate::validate_packet;
 
 /// ICMP type for an echo reply.
 const ICMP_ECHO_REPLY: u8 = 0;
@@ -118,6 +119,9 @@ pub fn tcp_timestamp(segment: &[u8]) -> Option<u32> {
 pub fn demux(frame: &[u8], eth_included: bool, params: &ProbeParams) -> Option<Demuxed> {
     let off = outer_ipv4_offset(frame, eth_included)?;
     let ip = frame.get(off..)?;
+    // The C reads with `readipv4_pcap(..., true)`, which drops a malformed packet
+    // (`osscan2.cc:562`, `:736`): one whose TCP options are wrong is no reply at all.
+    validate_packet(ip).ok()?;
 
     // The reply must come from the host we probed; otherwise it belongs to someone else's
     // conversation and attributing it here would corrupt this host's fingerprint.

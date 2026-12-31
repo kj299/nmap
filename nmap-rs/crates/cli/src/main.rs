@@ -1196,15 +1196,14 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
         // The last round's, as in the C, and so the one `reason` speaks of.
         let distance = attribute_distance(facts, result.submission.distance);
 
-        // The driver now collects these per round; the C keeps them on the target as a
-        // side effect of fingerprinting.
-        let seq = result.best_seq().cloned().unwrap_or_default();
+        // The last round's, too.
+        let seq = result.last_seq().cloned().unwrap_or_default();
 
         // `Uptime guess:` — the C recomputes the elapsed time at print time rather than
         // reusing the derived uptime, and omits the `(since ...)` clause when it cannot
         // format the boot time. Both are reproduced here; formatting needs a clock and a
         // calendar, which is why `core` takes them as data.
-        let uptime = result.best_uptime().and_then(|u| {
+        let uptime = result.last_uptime().and_then(|u| {
             if u.lastboot == 0 {
                 return None;
             }

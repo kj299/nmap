@@ -73,6 +73,8 @@ pub struct RoundCapture {
     pub replies: HashMap<OsProbe, ProbeReply>,
     /// The IP ID of each of those replies.
     pub ip_ids: HashMap<OsProbe, u16>,
+    /// What the timestamps of the `SEQ` replies come to so far.
+    pub ts_class: TsClass,
     /// When each `SEQ` probe was sent, by its number, in microseconds since the scan of
     /// the host began. One the system refused is in too, as in the C
     /// (`osscan2.cc:1757`), so that the others keep their places.
@@ -156,18 +158,15 @@ impl RoundCapture {
 pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
     // The SEQ samples, in probe order. A missing reply leaves a hole rather than shifting
     // the others, because the analysis reads the gaps between consecutive samples.
-    let mut timestamps = Vec::new();
     let replies = (0..NUM_SEQ_SAMPLES)
         .map(|i| {
             let Some(ProbeReply::Tcp(t)) = capture.replies.get(&OsProbe::Seq(i)) else {
                 return None;
             };
-            let timestamp = tcp_timestamp(&t.segment);
-            timestamps.push(timestamp);
             Some(SeqReply {
                 isn: t.seq,
                 ip_id: 0,
-                timestamp: timestamp.unwrap_or(0),
+                timestamp: tcp_timestamp(&t.segment).unwrap_or(0),
                 sent_usec: capture.seq_send_times.get(usize::from(i)).copied()?,
             })
         })
@@ -181,7 +180,7 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
         tcp_ipids: capture.ip_ids_of((0..NUM_SEQ_SAMPLES).map(OsProbe::Seq)),
         closed_tcp_ipids: capture.ip_ids_of((5..=7).map(OsProbe::T)),
         icmp_ipids: capture.ip_ids_of((0..2).map(OsProbe::Ie)),
-        ts_class: TsClass::of(timestamps),
+        ts_class: capture.ts_class,
         is_localhost: params.src == params.dst,
         scan_delay_ms: capture.scan_delay_ms,
     }
@@ -198,8 +197,8 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
 /// impurity `estimate_uptime` takes a parameter to avoid, and calling it here made every
 /// driver test unrunnable under Miri, whose isolation refuses a host clock. Passing it in
 /// keeps the round deterministic and the tests real. The boot time is counted back from
-/// when the round's first `SEQ` probe left, as in the C (`osscan2.cc:2511`): with a scan
-/// delay that can be hours after the scan started.
+/// when the first `SEQ` probe to get an answer left, as in the C (`osscan2.cc:2309-2315`,
+/// `:2511`): with a scan delay that can be hours after the scan started.
 #[must_use]
 pub fn seq_report(
     capture: &RoundCapture,
@@ -232,7 +231,7 @@ pub fn seq_report(
 
     // Without a wall-clock anchor there is nothing to date a boot against.
     let uptime = scan_epoch.and_then(|epoch| {
-        let waited = capture.seq_send_times.first()? / 1_000_000;
+        let waited = samples.first()?.sent_usec / 1_000_000;
         let first_probe = epoch.saturating_add(i64::try_from(waited).ok()?);
         estimate_uptime(&inputs, first_probe)
     });
@@ -419,6 +418,9 @@ fn record(out: &mut RoundCapture, frame: &[u8], eth_included: bool, params: &Pro
     // First reply wins: a retransmission or a duplicate must not overwrite the sample the
     // timing analysis was measured against, nor add a second one of a counter.
     if let Entry::Vacant(slot) = out.replies.entry(probe) {
+        if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {
+            out.ts_class = out.ts_class.after(tcp_timestamp(&t.segment));
+        }
         slot.insert(reply);
         out.ip_ids.insert(probe, ip_id);
     }
@@ -476,15 +478,16 @@ impl OsScanResult {
     pub fn observation(&self) -> Option<&Observation> {
         self.rounds.get(self.best)
     }
-    /// The reported round's sequence-prediction facts.
+    /// The sequence-prediction facts to report: the last round's, whichever fingerprint is
+    /// (`osscan2.cc:822`, `:864`).
     #[must_use]
-    pub fn best_seq(&self) -> Option<&SeqReport> {
-        self.seq.get(self.best)
+    pub fn last_seq(&self) -> Option<&SeqReport> {
+        self.seq.last()
     }
-    /// The reported round's inferred uptime.
+    /// The uptime to report, the last round's too.
     #[must_use]
-    pub fn best_uptime(&self) -> Option<Uptime> {
-        self.uptime.get(self.best).copied().flatten()
+    pub fn last_uptime(&self) -> Option<Uptime> {
+        self.uptime.last().copied().flatten()
     }
     /// The reported round's match results.
     #[must_use]
@@ -948,6 +951,35 @@ mod tests {
         assert!(gaps.iter().all(|g| *g >= delay), "{gaps:?}");
     }
 
+    /// 7.94 reports the last round's sequence facts, though the fingerprint may be another
+    /// round's (`osscan2.cc:864`).
+    #[test]
+    fn the_sequence_facts_are_the_last_rounds() {
+        let of = |responses| SeqReport {
+            responses,
+            ..SeqReport::default()
+        };
+        let boot = |lastboot| {
+            Some(Uptime {
+                seconds: 0,
+                lastboot,
+            })
+        };
+        let mut r = OsScanResult {
+            best: 0,
+            rounds: Vec::new(),
+            matches: Vec::new(),
+            seq: vec![of(6), of(5)],
+            uptime: vec![boot(1), boot(2)],
+            submission: SubmissionInputs::default(),
+            unsent: Vec::new(),
+        };
+        assert_eq!(r.last_seq().map(|s| s.responses), Some(5));
+        assert_eq!(r.last_uptime(), boot(2));
+        r.uptime[1] = None;
+        assert_eq!(r.last_uptime(), None);
+    }
+
     /// A delay longer than the `SEQ` gap is kept there too, and shows in the ratio. One
     /// past a second leaves the ISNs unjudged, as in 7.94 (`osscan2.cc:2333`).
     #[test]
@@ -1113,6 +1145,35 @@ mod tests {
         assert_eq!(analyze_seq(&inputs).responses, 1);
     }
 
+    /// The class goes by the order the replies came in, and only by those that count. A
+    /// reply with malformed options is none.
+    #[test]
+    fn the_last_reply_to_arrive_decides_the_timestamp_class() {
+        let p = params();
+        let mut capture = RoundCapture::default();
+        let mut answer = |i: u8, options: &[u8]| {
+            let port = nmap_core::osprobe::build::source_port(OsProbe::Seq(i), &p).expect("port");
+            let ack = p.tcp_seq_base + u32::from(i) + 1;
+            let mut segment = tcp(port, 7, ack, TH_SYN | TH_ACK, 0);
+            segment.truncate(20);
+            segment.extend_from_slice(options);
+            segment[12] = u8::try_from(segment.len() / 4).expect("small") << 4;
+            let frame = ipv4(&p, 6, 61, 50 + u16::from(i), true, &segment);
+            record(&mut capture, &frame, false, &p);
+            (capture.ts_class, capture.replies.len())
+        };
+        let zero = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        let seven = [1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0];
+        assert_eq!(answer(2, &seven), (TsClass::Unknown, 1));
+        assert_eq!(answer(1, &zero), (TsClass::Zero, 2));
+        assert_eq!(answer(0, &[]), (TsClass::Unsupported, 3));
+        assert_eq!(answer(1, &zero), (TsClass::Unsupported, 3), "a duplicate");
+        let long = [8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(answer(3, &long), (TsClass::Unsupported, 3), "malformed");
+        assert_eq!(answer(3, &seven), (TsClass::Unsupported, 4));
+        assert_eq!(seq_inputs(&capture, &p).ts_class, TsClass::Unsupported);
+    }
+
     // The uptime path, end to end through the driver, with a FIXED epoch — so it proves
     // determinism as well as correctness. Reading a clock here is what broke Miri.
     #[test]
@@ -1147,6 +1208,15 @@ mod tests {
         let u = seq_report(&later, &params, Some(epoch)).1.expect("uptime");
         assert_eq!((u.seconds, u.lastboot), (3600, epoch + 360 - 3600));
 
+        // Counted from the first probe answered, not from the first sent.
+        let mut unanswered = later.clone();
+        unanswered.replies.remove(&OsProbe::Seq(0));
+        for t in unanswered.seq_send_times.iter_mut().skip(1) {
+            *t += 10_000_000;
+        }
+        let u = seq_report(&unanswered, &params, Some(epoch)).1;
+        assert_eq!(u.expect("uptime").lastboot, epoch + 370 - 3600);
+
         // Same inputs, same answer — no hidden clock.
         assert_eq!(seq_report(&capture, &params, Some(epoch)).1, uptime);
         // A reply without the option: no frequency, and no uptime to go by.
@@ -1156,6 +1226,7 @@ mod tests {
         let mut some = capture.clone();
         some.replies
             .insert(OsProbe::Seq(2), ProbeReply::Tcp(without));
+        some.ts_class = TsClass::Unsupported;
         assert_eq!(
             analyze_seq(&seq_inputs(&some, &params)).ts.as_deref(),
             Some("U")

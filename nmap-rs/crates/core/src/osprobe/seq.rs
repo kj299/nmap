@@ -59,18 +59,16 @@ pub enum TsClass {
 }
 
 impl TsClass {
-    /// What the `SEQ` replies' timestamps come to: `None` for a reply without the option.
-    /// One zero or missing timestamp decides for all of them, the last such one if there
-    /// are both, as in the C (`osscan2.cc:2649-2655`).
+    /// The class once one more reply has come, with `timestamp`, `None` for one without the
+    /// option. A zero or missing timestamp decides for the round, and of several the last
+    /// to arrive (`osscan2.cc:2649-2655`).
     #[must_use]
-    pub fn of(timestamps: impl IntoIterator<Item = Option<u32>>) -> Self {
-        timestamps
-            .into_iter()
-            .fold(TsClass::Unknown, |class, ts| match ts {
-                None => TsClass::Unsupported,
-                Some(0) => TsClass::Zero,
-                Some(_) => class,
-            })
+    pub fn after(self, timestamp: Option<u32>) -> Self {
+        match timestamp {
+            None => TsClass::Unsupported,
+            Some(0) => TsClass::Zero,
+            Some(_) => self,
+        }
     }
 }
 
@@ -529,8 +527,8 @@ const MAX_PLAUSIBLE_UPTIME_SECS: u64 = 63_072_000;
 
 /// Infer the target's uptime from the `SEQ` replies' timestamps.
 ///
-/// `first_probe_epoch` is the wall-clock second at which the first `SEQ` probe was
-/// *sent* (the C's `seq_send_times[0].tv_sec`); it is a parameter rather than a clock
+/// `first_probe_epoch` is the wall-clock second at which the first `SEQ` probe that got
+/// an answer was *sent* (the C's `seq_send_times[0].tv_sec`); it is a parameter rather than a clock
 /// read so this stays a pure function.
 ///
 /// Returns `None` exactly where the C leaves `si.lastboot` at 0 and so prints no
@@ -579,8 +577,8 @@ pub fn estimate_uptime(inputs: &SeqInputs, first_probe_epoch: i64) -> Option<Upt
             // is at least 6. Checked anyway so the argument need not be trusted.
             first_ts.checked_div(divisor)?
         }
-        // No detectable increment: the C leaves the class unknown, so no uptime and —
-        // because `lastboot` is only assigned inside this block — no boot time either.
+        // No detectable increment: the C leaves the uptime at 0 and still sets the boot
+        // time.
         _ => 0,
     };
 
@@ -890,12 +888,12 @@ mod tests {
     /// `osscan2.cc:2649-2655`: the last zero or missing timestamp decides.
     #[test]
     fn one_missing_or_zero_timestamp_decides_the_class() {
-        assert_eq!(TsClass::of([]), TsClass::Unknown);
-        assert_eq!(TsClass::of([Some(7), Some(8)]), TsClass::Unknown);
-        assert_eq!(TsClass::of([Some(7), None, Some(9)]), TsClass::Unsupported);
-        assert_eq!(TsClass::of([Some(0), Some(8)]), TsClass::Zero);
-        assert_eq!(TsClass::of([None, Some(0)]), TsClass::Zero);
-        assert_eq!(TsClass::of([Some(0), None]), TsClass::Unsupported);
+        let of = |all: &[Option<u32>]| all.iter().fold(TsClass::Unknown, |c, ts| c.after(*ts));
+        assert_eq!(of(&[Some(7), Some(8)]), TsClass::Unknown);
+        assert_eq!(of(&[Some(7), None, Some(9)]), TsClass::Unsupported);
+        assert_eq!(of(&[Some(0), Some(8)]), TsClass::Zero);
+        assert_eq!(of(&[None, Some(0)]), TsClass::Zero);
+        assert_eq!(of(&[Some(0), None]), TsClass::Unsupported);
     }
 
     /// `osscan2.cc:2482-2498`, with its strict bounds, and `tsseqclass2ascii`.

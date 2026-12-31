@@ -5511,8 +5511,8 @@
   {
     "name": "osscan-ts: the class is never set",
     "file": "crates/sys/src/osscan.rs",
-    "old": "ts_class: TsClass::of(timestamps),",
-    "new": "ts_class: TsClass::of(timestamps.into_iter().filter(|_| false)),",
+    "old": "ts_class: capture.ts_class,",
+    "new": "ts_class: TsClass::Unknown,",
     "cmd": [
       "cargo",
       "test",
@@ -5530,7 +5530,7 @@
     "name": "osscan-ts: a zero timestamp is a timestamp",
     "file": "crates/core/src/osprobe/seq.rs",
     "old": "Some(0) => TsClass::Zero,",
-    "new": "Some(0) => class,",
+    "new": "Some(0) => self,",
     "cmd": [
       "cargo",
       "test",
@@ -5614,6 +5614,78 @@
     ],
     "expect": [
       "osprobe::demux::tests::the_timestamp_option_is_found_wherever_it_sits"
+    ]
+  },
+  {
+    "name": "osscan-ts: a duplicate sets the class",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "    if let Entry::Vacant(slot) = out.replies.entry(probe) {\n        if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {\n            out.ts_class = out.ts_class.after(tcp_timestamp(&t.segment));\n        }\n",
+    "new": "    if let (OsProbe::Seq(_), ProbeReply::Tcp(t)) = (probe, &reply) {\n        out.ts_class = out.ts_class.after(tcp_timestamp(&t.segment));\n    }\n    if let Entry::Vacant(slot) = out.replies.entry(probe) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_last_reply_to_arrive_decides_the_timestamp_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: a malformed reply counts",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "    validate_packet(ip).ok()?;\n",
+    "new": "    let _ = validate_packet(ip);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_last_reply_to_arrive_decides_the_timestamp_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: the first round is reported",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "self.seq.last()",
+    "new": "self.seq.first()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_sequence_facts_are_the_last_rounds"
+    ]
+  },
+  {
+    "name": "osscan-ts: the boot is counted from the first probe sent",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "samples.first()?.sent_usec",
+    "new": "capture.seq_send_times.first()?",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::seq_report_is_a_deterministic_function_of_its_inputs"
     ]
   }
 ]

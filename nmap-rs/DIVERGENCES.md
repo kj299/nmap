@@ -1182,27 +1182,43 @@ narrower *rendering* of the same result.
       `ipidsequence`; the port reports them all. A reset ahead of the reply sets the IP ID compared with
       too. The database was gathered with 7.94's rule. *Measured* with
       `ipid_target.py` (`constant`). Open.
-- [x] `osscan-no-timestamp-not-said` (`core::osprobe::seq::TsClass::of`,
-      `TsSequence`, `core::osprobe::demux::tcp_timestamp`, `core::output`;
-      ports `osscan2.cc:2649-2655`, `:2482-2498`, `:2514-2560`,
-      `output.cc:2041-2059`) — **a host without TCP timestamps got no `TS`
-      at all, where 7.94 says `TS=U`, and an uptime 7.94 does not report.**
-      A missing timestamp was taken for zero and never said to be missing.
-      Nor was `TS=0` ever given to a host that sends zero, and one that
-      leaves the option out of some replies got a wrong frequency. One
-      missing or zero timestamp now decides for the round, as in 7.94. The
-      XML `<tcptssequence>` had no `class`; it has 7.94's, and no `values`
-      when there are no timestamps. An option of kind 8 that is not ten bytes
-      long, or runs past the end, is no timestamp; one in a segment the
-      capture cut short is. *Measured* with `ipid_target.py`: `no-ts`,
-      `some-ts`, `zero-ts` and `eol-ts` agree with 7.94 in `TS`, the uptime
-      and `<tcptssequence>`. Behind an end-of-options marker 7.94 looks no
-      further, nor does the port; the later source in this tree does.
-      Covered by `one_missing_or_zero_timestamp_decides_the_class`,
+- [x] `osscan-no-timestamp-not-said` (`core::osprobe::seq::TsClass::after`,
+      `TsSequence`, `core::osprobe::demux::tcp_timestamp`, `core::output`,
+      `sys::osscan::record`; ports `osscan2.cc:2649-2655`, `:2482-2498`,
+      `:2514-2560`, `output.cc:2041-2059`) — **a host without TCP
+      timestamps got no `TS` at all, where 7.94 says `TS=U`, and an uptime
+      7.94 does not report.** A missing timestamp was taken for zero and
+      never said to be missing. Nor was `TS=0` ever given to a host that
+      sends zero, and one that leaves the option out of some replies got a
+      wrong frequency. One missing or zero timestamp now decides for the
+      round, the last to arrive if there are both, as in 7.94. The XML
+      `<tcptssequence>` had no `class`; it has 7.94's, and no `values` when
+      there are no timestamps. *Measured* with `ipid_target.py`: `no-ts`,
+      `some-ts`, `zero-ts`, `eol-ts` and `bad-ts` agree with 7.94 in `TS`,
+      the uptime and `<tcptssequence>`. Behind an end-of-options marker 7.94
+      looks no further, nor does the port; the later source in this tree
+      does. Covered by `one_missing_or_zero_timestamp_decides_the_class`,
+      `the_last_reply_to_arrive_decides_the_timestamp_class`,
       `the_reported_timestamp_class_is_the_c_one`,
       `a_host_without_timestamps_is_said_to_have_none`,
       `seq_report_is_a_deterministic_function_of_its_inputs` and the tests of
       `tcp_timestamp`.
+- [x] `osscan-takes-malformed-replies` (`core::osprobe::demux::demux`; ports
+      `readipv4_pcap(..., true)`, `osscan2.cc:562`, `:736`, and
+      `validatepkt`, `tcpip.cc:1274`) — **a reply 7.94 drops as malformed
+      was fingerprinted**, for one a SYN/ACK whose timestamp option is not
+      ten bytes long. The IPv4 OS scan now drops what `validate_packet`
+      refuses. *Measured* with `ipid_target.py` (`bad-ts`). Found in review
+      of `osscan-no-timestamp-not-said`. Covered by
+      `the_last_reply_to_arrive_decides_the_timestamp_class`.
+- [x] `osscan-sequence-of-best-round` (`sys::osscan::OsScanResult::last_seq`,
+      `last_uptime`, `seq_report`; ports `osscan2.cc:822`, `:864`,
+      `:2309-2315`, `:2511`) — **the sequence lines, their XML and the uptime
+      came from the round with the best match; 7.94 gives the last round's.**
+      And the boot time was counted from the first `SEQ` probe sent, not the
+      first answered, which a long scan delay sets apart. Found in the same
+      review. Covered by `the_sequence_facts_are_the_last_rounds` and
+      `seq_report_is_a_deterministic_function_of_its_inputs`.
 - [ ] `osscan-rounds-reuse-ports` (`sys::osscan::scan_host_rounds`; ports
       `reInitScanSystem`, `osscan2.cc:1378-1397`) — **every round uses the
       same source ports, sequence numbers and echo ID**, where 7.94 draws new

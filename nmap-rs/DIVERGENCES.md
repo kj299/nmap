@@ -1182,14 +1182,27 @@ narrower *rendering* of the same result.
       `ipidsequence`; the port reports them all. A reset ahead of the reply sets the IP ID compared with
       too. The database was gathered with 7.94's rule. *Measured* with
       `ipid_target.py` (`constant`). Open.
-- [ ] `osscan-no-timestamp-not-said` (`sys::osscan::seq_inputs`; ports
-      `osscan2.cc:2649-2655`, `:2514-2520`) — **a host without TCP timestamps
-      gets no `TS` at all, where 7.94 says `TS=U`, and an uptime 7.94 does
-      not report.** Nothing sets `ts_class`: a missing timestamp is taken for
-      zero. `TS=0`, for a host that sends zero, is missing too, and a host
-      that leaves the option out of some replies gets a wrong frequency.
-      *Measured* with `ipid_target.py` (`no-ts`): `U` and no uptime against
-      none and one. The uptime is read from the XML. Open.
+- [x] `osscan-no-timestamp-not-said` (`core::osprobe::seq::TsClass::of`,
+      `TsSequence`, `core::osprobe::demux::tcp_timestamp`, `core::output`;
+      ports `osscan2.cc:2649-2655`, `:2482-2498`, `:2514-2560`,
+      `output.cc:2041-2059`) — **a host without TCP timestamps got no `TS`
+      at all, where 7.94 says `TS=U`, and an uptime 7.94 does not report.**
+      A missing timestamp was taken for zero and never said to be missing.
+      Nor was `TS=0` ever given to a host that sends zero, and one that
+      leaves the option out of some replies got a wrong frequency. One
+      missing or zero timestamp now decides for the round, as in 7.94. The
+      XML `<tcptssequence>` had no `class`; it has 7.94's, and no `values`
+      when there are no timestamps. An option of kind 8 that is not ten bytes
+      long, or runs past the end, is no timestamp; one in a segment the
+      capture cut short is. *Measured* with `ipid_target.py`: `no-ts`,
+      `some-ts`, `zero-ts` and `eol-ts` agree with 7.94 in `TS`, the uptime
+      and `<tcptssequence>`. Behind an end-of-options marker 7.94 looks no
+      further, nor does the port; the later source in this tree does.
+      Covered by `one_missing_or_zero_timestamp_decides_the_class`,
+      `the_reported_timestamp_class_is_the_c_one`,
+      `a_host_without_timestamps_is_said_to_have_none`,
+      `seq_report_is_a_deterministic_function_of_its_inputs` and the tests of
+      `tcp_timestamp`.
 - [ ] `osscan-rounds-reuse-ports` (`sys::osscan::scan_host_rounds`; ports
       `reInitScanSystem`, `osscan2.cc:1378-1397`) — **every round uses the
       same source ports, sequence numbers and echo ID**, where 7.94 draws new

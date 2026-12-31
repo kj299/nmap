@@ -5507,5 +5507,113 @@
     "expect": [
       "osscan::tests::a_duplicate_reply_does_not_replace_the_first"
     ]
+  },
+  {
+    "name": "osscan-ts: the class is never set",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "ts_class: TsClass::of(timestamps),",
+    "new": "ts_class: TsClass::of(timestamps.into_iter().filter(|_| false)),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::seq_report_is_a_deterministic_function_of_its_inputs"
+    ]
+  },
+  {
+    "name": "osscan-ts: a zero timestamp is a timestamp",
+    "file": "crates/core/src/osprobe/seq.rs",
+    "old": "Some(0) => TsClass::Zero,",
+    "new": "Some(0) => class,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::seq"
+    ],
+    "expect": [
+      "osprobe::seq::tests::one_missing_or_zero_timestamp_decides_the_class"
+    ]
+  },
+  {
+    "name": "osscan-ts: 100 Hz takes in its bounds",
+    "file": "crates/core/src/osprobe/seq.rs",
+    "old": "hz > 70.0 && hz < 150.0",
+    "new": "hz >= 70.0 && hz <= 150.0",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::seq"
+    ],
+    "expect": [
+      "osprobe::seq::tests::the_reported_timestamp_class_is_the_c_one"
+    ]
+  },
+  {
+    "name": "osscan-ts: a missing timestamp has values",
+    "file": "crates/core/src/output.rs",
+    "old": "if os.seq.ts_class != TsSequence::Unsupported {",
+    "new": "if os.seq.ts_class != TsSequence::Zero {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_host_without_timestamps_is_said_to_have_none"
+    ]
+  },
+  {
+    "name": "osscan-ts: a longer option is a timestamp",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "if *kind == 8 && len == 10 {",
+    "new": "if *kind == 8 && len >= 10 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::demux"
+    ],
+    "expect": [
+      "osprobe::demux::tests::the_timestamp_option_is_found_wherever_it_sits"
+    ]
+  },
+  {
+    "name": "osscan-ts: the walk goes past the end of options",
+    "file": "crates/core/src/osprobe/demux.rs",
+    "old": "            0 => return None,\n            // No-op: one byte, no length field.\n",
+    "new": "            0 => 1,\n            // No-op: one byte, no length field.\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::demux"
+    ],
+    "expect": [
+      "osprobe::demux::tests::the_timestamp_option_is_found_wherever_it_sits"
+    ]
   }
 ]

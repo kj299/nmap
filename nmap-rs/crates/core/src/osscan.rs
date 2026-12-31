@@ -18,6 +18,7 @@ use crate::ipid::IpidSequence;
 use crate::model::{Port, PortState, Protocol};
 use crate::osdb::model::FingerPrint;
 use crate::osdb::score::{MatchResults, ScanOutcome};
+use crate::osprobe::seq::TsSequence;
 
 /// Perfect matches above this count are too many to name individually; the C prints a
 /// "too many fingerprints match" line instead (unless debugging).
@@ -410,6 +411,8 @@ pub struct SeqReport {
     pub index: u32,
     /// How the IP-ID counter behaves.
     pub ipid_class: IpidSequence,
+    /// How the timestamp clock behaves.
+    pub ts_class: TsSequence,
 }
 
 /// The `Uptime guess:` line's inputs.
@@ -1489,6 +1492,7 @@ mod tests {
             timestamps: vec![9, 8, 7, 6],
             index: 7,
             ipid_class: IpidSequence::Incr,
+            ts_class: TsSequence::Hz100,
         };
         let mut r = report_for(&m, &fp, &seq, None);
         // Quiet by default.

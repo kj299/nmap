@@ -16,10 +16,11 @@ use libfuzzer_sys::fuzz_target;
 use nmap_core::ipid::IpidSequence;
 use nmap_core::osdb::model::FingerPrint;
 use nmap_core::osdb::score::{MatchResults, OsMatch, ScanOutcome};
+use nmap_core::osprobe::seq::TsSequence;
 use nmap_core::osscan::{
     attribute_distance, best_round, listed_guesses, render, seq_value_lists, submission_reason,
-    DistanceMethod, HostFacts, Report, Round, SeqReport, SubmissionInputs,
-    GUESS_ACCURACY_WINDOW, MAX_LISTED_GUESSES,
+    DistanceMethod, HostFacts, Report, Round, SeqReport, SubmissionInputs, GUESS_ACCURACY_WINDOW,
+    MAX_LISTED_GUESSES,
 };
 
 struct Cursor<'a> {
@@ -104,6 +105,11 @@ fuzz_target!(|data: &[u8]| {
         timestamps: (0..usize::from(c.u8() % 40)).map(|_| c.u32()).collect(),
         index: c.u32(),
         ipid_class: ipid_class(c.u8()),
+        ts_class: match c.u8() % 3 {
+            0 => TsSequence::Unsupported,
+            1 => TsSequence::Other,
+            _ => TsSequence::Unknown,
+        },
     };
 
     // The value lists must be produced without the C's fatal(), at any length, and
@@ -159,10 +165,14 @@ fuzz_target!(|data: &[u8]| {
         distance.method != DistanceMethod::None
     );
 
-    // The guess list must respect both bounds even with NaN accuracies present.
-    let listed = listed_guesses(&results);
-    assert!(listed.len() <= MAX_LISTED_GUESSES);
-    if let Some(best) = results.matches.first() {
+    // Perfect matches are listed whole and alone. Otherwise the guess list must respect
+    // both bounds, even with NaN accuracies present.
+    let debugging = c.bool();
+    let listed = listed_guesses(&results, debugging);
+    if results.outcome == Some(ScanOutcome::Success) && results.num_perfect_matches > 0 {
+        assert!(listed.is_empty() || listed.len() == results.num_perfect_matches);
+    } else if let Some(best) = results.matches.first() {
+        assert!(listed.len() <= MAX_LISTED_GUESSES);
         let floor = best.accuracy - GUESS_ACCURACY_WINDOW;
         for m in &listed {
             assert!(m.accuracy > floor, "a guess outside the window was listed");
@@ -198,6 +208,7 @@ fuzz_target!(|data: &[u8]| {
         reliable: c.bool(),
         verbose: c.bool(),
         always_show_fingerprint: c.bool(),
+        debugging,
     };
 
     let out = render(&report);

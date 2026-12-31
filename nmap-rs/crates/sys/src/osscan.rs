@@ -40,7 +40,7 @@ use nmap_core::osprobe::assemble::{
 use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, NUM_SEQ_SAMPLES};
 use nmap_core::osprobe::demux::{demux, tcp_timestamp, Demuxed, ProbeReply};
 use nmap_core::osprobe::icmpreply::U1Sent;
-use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, Uptime};
+use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, TsClass, Uptime};
 use nmap_core::osprobe::tcpreply::ProbeContext;
 use nmap_core::osscan::{
     best_round, rounds_allowed, submission_reason, HostFacts, Round, SeqReport, SubmissionInputs,
@@ -156,15 +156,18 @@ impl RoundCapture {
 pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
     // The SEQ samples, in probe order. A missing reply leaves a hole rather than shifting
     // the others, because the analysis reads the gaps between consecutive samples.
+    let mut timestamps = Vec::new();
     let replies = (0..NUM_SEQ_SAMPLES)
         .map(|i| {
             let Some(ProbeReply::Tcp(t)) = capture.replies.get(&OsProbe::Seq(i)) else {
                 return None;
             };
+            let timestamp = tcp_timestamp(&t.segment);
+            timestamps.push(timestamp);
             Some(SeqReply {
                 isn: t.seq,
                 ip_id: 0,
-                timestamp: tcp_timestamp(&t.segment).unwrap_or(0),
+                timestamp: timestamp.unwrap_or(0),
                 sent_usec: capture.seq_send_times.get(usize::from(i)).copied()?,
             })
         })
@@ -178,7 +181,7 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
         tcp_ipids: capture.ip_ids_of((0..NUM_SEQ_SAMPLES).map(OsProbe::Seq)),
         closed_tcp_ipids: capture.ip_ids_of((5..=7).map(OsProbe::T)),
         icmp_ipids: capture.ip_ids_of((0..2).map(OsProbe::Ie)),
-        ts_class: nmap_core::osprobe::seq::TsClass::Unknown,
+        ts_class: TsClass::of(timestamps),
         is_localhost: params.src == params.dst,
         scan_delay_ms: capture.scan_delay_ms,
     }
@@ -224,6 +227,7 @@ pub fn seq_report(
                 .collect::<Vec<u32>>(),
             inputs.is_localhost,
         ),
+        ts_class: analysis.ts_sequence,
     };
 
     // Without a wall-clock anchor there is nothing to date a boot against.
@@ -1145,6 +1149,22 @@ mod tests {
 
         // Same inputs, same answer — no hidden clock.
         assert_eq!(seq_report(&capture, &params, Some(epoch)).1, uptime);
+        // A reply without the option: no frequency, and no uptime to go by.
+        let mut without = seq_reply(1002, 0);
+        without.segment.truncate(20);
+        without.segment[12] = 5 << 4;
+        let mut some = capture.clone();
+        some.replies
+            .insert(OsProbe::Seq(2), ProbeReply::Tcp(without));
+        assert_eq!(
+            analyze_seq(&seq_inputs(&some, &params)).ts.as_deref(),
+            Some("U")
+        );
+        let (report3, none) = seq_report(&some, &params, Some(epoch));
+        assert_eq!(none, None);
+        assert_eq!(report3.ts_class.as_str(), "none returned (unsupported)");
+        assert_eq!(report.ts_class.as_str(), "100HZ");
+
         // No anchor, no boot time: the report still stands, the uptime does not.
         let (report2, none) = seq_report(&capture, &params, None);
         assert_eq!(none, None);

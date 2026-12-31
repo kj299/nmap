@@ -4,6 +4,8 @@
 //! unprivileged connect-scan MVP: `nmap-rs [-sT] [-p SPEC] [-6] [-Pn]
 //! [-oN/-oX/-oG FILE|-] [-v|-d] TARGET...`.
 
+#![forbid(unsafe_code)]
+
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::Arc;

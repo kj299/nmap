@@ -53,11 +53,17 @@ it is instrumented to count. Wall clock and RSS count everything.
        --n 100000 --steps 3 --time-exp 1 --mem-exp 1 --max-time-ratio 10
    ```
 
-   The harness fits each exponent on successive differences, which cancels
-   start-up time and the start-up RSS high-water mark. It fails when an exponent
+   The harness measures start-up at `--floor-size` (default 1), subtracts its
+   time, and fits the sizes that rise above it. It fails when an exponent
    exceeds the declared bound or C's own exponent by more than the tolerance, or
    when the port/C ratio at the largest size exceeds `--max-time-ratio` or
-   `--max-mem-ratio`. Commit each check as a test or a CI step. A scale check
+   `--max-mem-ratio`. A largest run under `--min-time` above start-up is
+   UNMEASURABLE and fails: raise the sizes. A peak never above twice start-up's
+   has no exponent, so give it a ceiling (`--max-rss-mb`). Three or more sizes
+   and a bound are required; `--measure` prints the growth and judges nothing
+   (LESSONS #060). One run scales one axis: bytes, targets and ports are three.
+   Have nothing else alive that the command also reads, or every size pays for
+   it and the curve is flat. Commit each check as a test or a CI step. A scale check
    that only ever ran once is a measurement, not a gate.
 
 3. **Self-metering code gates work, not yielding.** Some code charges fuel,

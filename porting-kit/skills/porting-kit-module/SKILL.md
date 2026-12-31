@@ -31,6 +31,7 @@ they are authoritative and this skill only sequences them.
    stdout AND exit code (LESSONS #004); a timeout is a design smell (LESSONS #001).
    Project subset renders and data-file lookups (LESSONS #007, #013). **Every tolerance
    is scoped to its ledgered case ids and pinned** — `STALE-TOLERANCE` fails (LESSONS #048).
+   A case where neither side prints is SILENT and fails unless declared (LESSONS #061).
 3. **Fuzz** (threat-model-scoped, LESSONS #009):
    `bash porting-kit/harnesses/fuzz/gen_fuzz_target.sh <module> --crate <crate>`, then
    `cargo fuzz run <t> corpus/<t> seeds/<t> -- -max_total_time=60`. Seed every crash

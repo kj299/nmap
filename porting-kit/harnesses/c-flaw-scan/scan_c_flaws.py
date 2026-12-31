@@ -13,6 +13,7 @@ inventory when you have minutes, not hours.
 
 Categories flagged (CWE in parens):
   unbounded-copy    strcpy/strcat/sprintf/gets/scanf %s          (CWE-120/787)
+  strncpy-noterm    strncpy: no NUL when the source fills the buffer (CWE-170)
   format-string     printf-family with a non-literal format      (CWE-134)
   stack-vla-alloca  alloca / variable-length arrays              (CWE-770)
   int-overflow-mul  a multiplication in the size argument of any
@@ -126,7 +127,9 @@ Usage:
                         "non_formatting_args": {"my_argerror": 2}}
                        (an alloc_funcs value of null means every argument is a size)
   --alloc-func NAME[:ARG]  add one allocator; ARG is the 0-based size argument
-Exit: 0 always (this is an inventory, not a gate) unless --strict (then 1 if hits).
+Exit: 0 (this is an inventory, not a gate) unless --strict (then 1 if hits);
+2 = usage, a path that does not exist, or no source file among the paths: a
+scan of nothing is not a clean scan (LESSONS #062).
 """
 from __future__ import annotations
 
@@ -139,6 +142,8 @@ import sys
 CHECKS = [
     ("unbounded-copy", "CWE-120",
      re.compile(r"\b(strcpy|strcat|sprintf|vsprintf|gets)\s*\(")),
+    ("strncpy-noterm", "CWE-170",
+     re.compile(r"\bstrncpy\s*\(")),
     ("unbounded-copy", "CWE-120",
      re.compile(r"\bscanf\s*\([^)]*%s")),
     ("stack-vla-alloca", "CWE-770",
@@ -514,7 +519,11 @@ def _scan_ctype_signed(src):
 
 
 # --inventory recursion -------------------------------------------------------
-_FUNC_DEF = re.compile(r"^[A-Za-z_][\w \t*]*?\b([A-Za-z_]\w*)\s*\(([^;{}]*)\)\s*\{", re.M)
+# The return type may be wrapped in an export macro, `PUBLIC(int) name(...)`: a
+# pattern without that missed cJSON_Compare, whose unguarded recursion was the
+# port's one exponential cost (LESSONS #062).
+_FUNC_DEF = re.compile(r"^[A-Za-z_][\w \t*]*?(?:\([\w \t*]*\)[ \t*]*(?:[\w \t*]*?))?"
+                       r"\b([A-Za-z_]\w*)\s*\(([^;{}]*)\)\s*\{", re.M)
 _DEPTH_GUARD = re.compile(r"depth|level|limit|nest|ccall|recurs|MAX|LIMIT|checkstack|incCstack|luaE_|count",
                           re.I)
 _NOT_FUNCS = {"if", "while", "for", "switch", "return", "sizeof"}
@@ -626,7 +635,14 @@ def iter_c_files(paths):
 
 def run(paths, as_json, strict, inventory=()):
     all_hits, by_cat, recursion = [], {}, []
-    for path in sorted(set(iter_c_files(paths))):
+    missing = [p for p in paths if not os.path.exists(p)]
+    files = sorted(set(iter_c_files(paths)))
+    if missing or not files:
+        print("error: " + (f"no such path: {', '.join(missing)}" if missing else
+              f"no C or C++ source in {', '.join(paths)}") + ": a scan of nothing is not a clean scan",
+              file=sys.stderr)
+        return 2
+    for path in files:
         try:
             src = open(path, encoding="utf-8", errors="replace").read()
         except OSError:
@@ -641,7 +657,7 @@ def run(paths, as_json, strict, inventory=()):
                 recursion.append(f)
 
     if as_json:
-        out = {"total": len(all_hits), "by_category": by_cat, "hits": all_hits}
+        out = {"files_read": len(files), "total": len(all_hits), "by_category": by_cat, "hits": all_hits}
         if "recursion" in inventory:
             out["inventory"] = {"recursion": recursion}
         print(json.dumps(out, indent=2))
@@ -666,6 +682,7 @@ SELF_TEST_C = r'''
 void bad(char *u, char *dynfmt) {
     char buf[16];
     strcpy(buf, u);                     /* unbounded-copy */
+    strncpy(buf, u, 8);                 /* strncpy-noterm */
     printf(u);                          /* format-string: arg 0 non-literal */
     fprintf(stderr, "literal %s\n", u); /* SAFE: format arg is a literal */
     fprintf(stderr, dynfmt, u);         /* format-string: arg 1 non-literal */
@@ -693,6 +710,7 @@ static int bad_msg (lua_State *L) {
 # Each rule added in LESSONS #050, with the shape it was measured on (LPeg 0.12,
 # nmapdb, protocols.cc/services.cc) and the near miss it must NOT flag.
 SELF_TEST_M66 = r'''
+PUBLIC(int) exported (TTree *tree) { return exported(tree + 1); }  /* a macro-wrapped type */
 typedef struct TTree { unsigned char tag; unsigned short key; int ps; } TTree;
 typedef struct Capture { const char *s; short idx; unsigned char kind; } Capture;
 static void *newtree (lua_State *L, int len) {
@@ -771,6 +789,7 @@ def _self_test():
           and "op[]" in next(h["text"] for h in hits if h["category"] == "unterminated-list"))
     check("flags exactly the format specifier handed to luaL_argerror",
           len([h for h in hits if h["category"] == "nonformatting-format"]) == 1)
+    check("flags strncpy, once", sum(1 for h in hits if h["category"] == "strncpy-noterm") == 1)
     check("ignores the commented strcpy (no double count)",
           sum(1 for h in hits if h["category"] == "unbounded-copy") == 1)
     # The Pass-1 fix: only NON-LITERAL format args flag; the stream/buffer/size
@@ -818,7 +837,7 @@ def _self_test():
           lines_of("ctype-signed-char") == [line_with("ctype-signed-char")])
     inv = {f["function"] for f in recursion_inventory(strip_comments(src))}
     check("recursion inventory lists the unguarded cycle and not the guarded one",
-          inv == {"walk", "walk2"})
+          inv == {"walk", "walk2", "exported"})
     check("comments are blanked without moving lines",
           strip_comments('a; /* x\n y */ b; // "q"\n"/*s*/";').splitlines()
           == ["a;     ", "      b;       ", '"/*s*/";'])
@@ -834,6 +853,16 @@ def _self_test():
         found = {os.path.basename(p) for p in iter_c_files([d])}
         check("C++ sources (.cc/.hpp/.cpp) are scanned, not just .c/.h",
               {"engine.cc", "header.hpp", "mod.cpp", "legacy.c"} <= found)
+        # A scan of nothing is not a clean scan (LESSONS #062).
+        import contextlib
+        import io
+
+        def quiet_run(*paths):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return run(list(paths), False, False)
+        check("a missing path, or no source under it, exits 2",
+              quiet_run(d) == 0 and quiet_run(d, os.path.join(d, "gone")) == 2
+              and quiet_run(os.path.join(d, "notes.txt")) == 2)
         check("non-source files are not scanned",
               "notes.txt" not in found and "build.py" not in found)
 

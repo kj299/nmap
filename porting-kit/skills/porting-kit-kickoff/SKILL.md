@@ -37,7 +37,8 @@ The Rust must be **safer** than the C, not merely equivalent. The C is a spec th
    an oracle; the oracle phase censuses what the corpus reaches (LESSONS #043).
 4. **Draft the threat model** from `porting-kit/skeleton/THREAT-MODEL.md`,
    including the time and memory bound each untrusted input must respect
-   (`porting-kit/RESOURCE-BOUNDS.md`, LESSONS #040), the checks each received
+   (`porting-kit/RESOURCE-BOUNDS.md`, LESSONS #040, #060; a "Resource bounds" section,
+   which `check_threat_model.py` requires, LESSONS #063), the checks each received
    message's standard requires of a receiver, and the register of run-time claims
    that were read, not run — each traced from the option's *default*, with the step
    that will measure it (LESSONS #056).

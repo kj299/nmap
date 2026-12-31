@@ -109,6 +109,11 @@ jobs:
         with: { python-version: "3.11" }
       # Fails the build if ANY `unsafe {}` block lacks a // SAFETY: comment.
       - run: python3 porting-kit/harnesses/unsafe-audit/audit_unsafe.py crates/
+      # Contained, not only documented: the audit above passes on `unsafe` in core
+      # that carries a comment. And the threat model is filled in (LESSONS #063).
+      - run: python3 porting-kit/harnesses/unsafe-audit/check_forbid_unsafe.py crates/core
+      - run: python3 porting-kit/harnesses/threat-model/check_threat_model.py THREAT-MODEL.md
+      - run: make -C porting-kit check-kit
       # Fails the build if a shipped module never reached progress.json. Keeping
       # the table current was a habit and rotted to 12 untracked modules in one
       # milestone; the retrospective reads this file as a primary artifact, so a
@@ -229,6 +234,7 @@ jobs:
             --matrix porting-kit/harnesses/differential/input-matrix.example.toml \
             --ledger DIVERGENCES.md
           # --tolerances tolerances.toml   # scoped + pinned (LESSONS #048)
+          # --fixture-check CMD            # if the cases observe a server (LESSONS #061)
       # Resource bounds, one per untrusted input edge in THREAT-MODEL.md (LESSONS
       # #040): time and peak memory at n, 2n, 4n against the C oracle, release
       # build. Pre-emptible is not bounded; nmap's json.parse took 1,600x C's time

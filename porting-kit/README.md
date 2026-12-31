@@ -53,13 +53,15 @@ repo-root `porting-kit/`; adjust the paths inside if you vendor it elsewhere).
 | Harness | Purpose | Gate |
 |---|---|---|
 | `harnesses/unsafe-audit/audit_unsafe.py` | every `unsafe {}` needs a `// SAFETY:` | **hard-fail CI** |
-| `harnesses/differential/diff_run.py` (+`normalize.py`) | diff Rust vs C oracle; triage divergences via a ledger; timeout = liveness backstop; `--tolerances` = scoped, pinned exemptions | CI |
+| `harnesses/unsafe-audit/check_forbid_unsafe.py` | `#![forbid(unsafe_code)]` on every target root of the named crates | **hard-fail CI** |
+| `harnesses/threat-model/check_threat_model.py` | the threat model exists, has every required section and no placeholder left | **hard-fail CI** |
+| `harnesses/differential/diff_run.py` (+`normalize.py`) | diff Rust vs C oracle; triage divergences via a ledger; timeout = liveness backstop; `--tolerances` = scoped, pinned exemptions; a case where neither side prints fails unless it says `silent = true`; `--fixture-check` | CI |
 | `harnesses/golden/golden.py` | capture/version/replay the oracle; flag oracle nondeterminism | CI |
 | `harnesses/fuzz/gen_fuzz_target.sh` | scaffold a cargo-fuzz target per module | CI smoke + nightly |
 | `harnesses/sanitizers/run_sanitizers.sh` | Miri / ASan / LSan / TSan over the unsafe layer (no UBSan — rustc has none) | CI |
 | `harnesses/supply-chain/run_supply_chain.sh` | `cargo audit` + `cargo deny` | CI |
 | `harnesses/c-flaw-scan/scan_c_flaws.py` | find C vuln classes *before* porting; per-target contract tables (`--config`); `--inventory recursion` | Phase 0 |
-| `harnesses/scaling/scale_check.py` | time + peak-memory growth at n/2n/4n vs declared bounds and the C oracle | CI |
+| `harnesses/scaling/scale_check.py` | time + peak-memory growth over three or more sizes vs declared bounds and the C oracle | CI |
 | `harnesses/progress/progress.py` | per-module status table incl. safety gates (`init`, `set`, `show`, `ingest`); `drift` fails on an untracked shipped module; `exempt` records a reasoned gate exemption, `cover` maps modules to fuzz targets, `stamp` records a source digest at a tick, and `audit` fails on an unreasoned exemption, a coverage claim naming a missing target, or (`--src`) a stamped tick whose code changed | tracking + **CI** |
 | `harnesses/ci/porting-ci.template.yml` | wires all gates into GitHub Actions | — |
 | `harnesses/ci/ci_local.py` (`make ci-local`) | runs every workflow job locally, unscoped, when CI did not run on the head SHA | merge |

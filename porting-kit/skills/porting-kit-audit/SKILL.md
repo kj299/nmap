@@ -23,7 +23,9 @@ oracle is at gate 2 of 6, not done.
 1. **Unsafe contained + documented** (toolchain-free hard gate):
    `python3 porting-kit/harnesses/unsafe-audit/audit_unsafe.py crates/`  → must be 0
    undocumented. (On a real backend this found 51/131 undocumented — exactly what a
-   gate catches.) Plus `cargo clippy --all-targets -- -D warnings -D
+   gate catches.) `python3 porting-kit/harnesses/unsafe-audit/check_forbid_unsafe.py crates/core`
+   proves it is contained: the audit passes on documented `unsafe` in core (LESSONS #063).
+   Plus `cargo clippy --all-targets -- -D warnings -D
    clippy::missing_safety_doc -D clippy::undocumented_unsafe_blocks`.
 2. **No UB:** `bash porting-kit/harnesses/sanitizers/run_sanitizers.sh all .`
    (Miri + ASan; TSan for threaded code — the class that hides the hang bugs.
@@ -34,11 +36,12 @@ oracle is at gate 2 of 6, not done.
 5. **No silent drift:** the differential shows MATCH or a ledgered divergence
    (`diff_run.py ... --ledger DIVERGENCES.md --tolerances <t>`), every tolerance scoped to
    its ledgered cases with no `STALE-TOLERANCE` (LESSONS #048).
-6. **Least privilege / no secrets / signed build / current threat model** — walk the
+6. **Least privilege / no secrets / signed build / current threat model** —
+   `python3 porting-kit/harnesses/threat-model/check_threat_model.py THREAT-MODEL.md`, then walk the
    per-release section of `SECURITY-CHECKLIST.md`.
 7. **Resource bounds** (LESSONS #040): each untrusted input's scale check passes —
    `python3 porting-kit/harnesses/scaling/scale_check.py ... --oracle-cmd <c>` with the
-   declared exponents (`porting-kit/RESOURCE-BOUNDS.md`). Beyond growth, a module >1.3x the
+   declared exponents (`porting-kit/RESOURCE-BOUNDS.md`), one run per size axis (LESSONS #060). Beyond growth, a module >1.3x the
    C median runtime is a specific bug (a copy, a missed release build, bounds checks in a
    hot loop), not "the cost of Rust".
 8. **CI hygiene** (LESSONS #5): confirm each language/subtree's CI is path-scoped so

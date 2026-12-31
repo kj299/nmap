@@ -107,22 +107,15 @@ pub struct RunConfig {
     pub exclude: Option<String>,
     /// `--excludefile <file>`: a list file of hosts to leave out.
     pub exclude_file: Option<String>,
-    /// `-iL <file>`: read target specs from a file (`-` = stdin). C allows one
-    /// only (`fatal("Only one input filename allowed")`), so a second is
-    /// recorded as a conflict rather than silently replacing the first.
+    /// `-iL <file>`: read target specs from a file (`-` = stdin). One only.
     pub input_file: Option<String>,
-    /// `-iL` given more than once — refused, matching C.
-    pub input_file_repeated: bool,
     /// `--ttl N`: IP time-to-live for raw probes. C: `atoi`, then
     /// `fatal` unless 0..=255, so an out-of-range value is a refusal here too.
     pub ttl: Option<u8>,
     /// `--badsum`: send a deliberately wrong L4 checksum.
     pub bad_sum: bool,
-    /// `-S <addr>`: claim this source address on raw probes, as given.
+    /// `-S <addr>`: claim this source address on raw probes, as given. One only.
     pub spoof_source: Option<String>,
-    /// `-S` given more than once — refused, matching C's
-    /// `fatal("You can only use the source option once!")`.
-    pub spoof_source_repeated: bool,
     /// An option that only affects raw packets was given (`--ttl`, `--badsum`,
     /// `-S`). C tracks the same thing as `delayed_options.raw_scan_options` so it
     /// can tell the operator when the chosen scan cannot honour them.
@@ -136,11 +129,8 @@ pub struct RunConfig {
     /// `-F`: fast scan — the top 100 ports. Empirically identical to
     /// `--top-ports 100` (`services.cc:421` sets `level = 100`).
     pub fast_scan: bool,
-    /// `--exclude-ports <spec>`: ports to drop from the list, as given.
+    /// `--exclude-ports <spec>`: ports to drop from the list, as given. One only.
     pub exclude_ports: Option<String>,
-    /// `--exclude-ports` given more than once — refused, matching C's
-    /// `fatal("Only 1 --exclude-ports option allowed, …")`.
-    pub exclude_ports_repeated: bool,
     /// `--open`: show only hosts and ports that are (or may be) open.
     ///
     /// Two effects in C, and the second is easy to miss: every non-open state
@@ -232,6 +222,21 @@ impl RunConfig {
                 .into_iter()
                 .flatten()
                 .any(|d| is_stdout_dest(d))
+    }
+
+    /// What the options say of whether an OS fingerprint will be fit to submit
+    /// (`FingerPrintResults.cc:154-187`). `-T0` and `-T1` have a scan delay of their
+    /// own.
+    pub fn os_submission_inputs(&self) -> crate::osscan::SubmissionInputs {
+        crate::osscan::SubmissionInputs {
+            scan_delay_ms: u64::try_from(self.timing_params().scan_delay_ms).unwrap_or(0),
+            timing_level: self
+                .timing_template
+                .unwrap_or(TimingTemplate::Normal)
+                .level(),
+            udp_scan_requested: self.scan == ScanKind::Udp,
+            ..crate::osscan::SubmissionInputs::default()
+        }
     }
 
     /// Expand the strftime escapes in the output names, as 7.94 does when it
@@ -412,16 +417,13 @@ impl Default for RunConfig {
             ttl: None,
             bad_sum: false,
             spoof_source: None,
-            spoof_source_repeated: false,
             raw_scan_options: false,
             exclude: None,
             exclude_file: None,
             input_file: None,
-            input_file_repeated: false,
             top_port_level: None,
             fast_scan: false,
             exclude_ports: None,
-            exclude_ports_repeated: false,
             open_only: false,
             reason: false,
             allports: false,
@@ -898,7 +900,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
         let s = args[i].as_str();
         let mut consumed_extra = 0;
         let complaints = cfg.invalid.len();
-        let hostgroup_ok = cfg.hostgroup_fatal.is_none();
+        let failed = Failed::at(&cfg);
         match s {
             "--version" => cfg.show_version = true,
             "-h" | "--help" => cfg.show_help = true,
@@ -974,11 +976,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let key = long_flag(s, "exclude-ports", &mut keybuf2).unwrap_or("--exclude-ports");
                 let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
-                if cfg.exclude_ports.is_some() {
-                    cfg.exclude_ports_repeated = true;
-                } else {
-                    cfg.exclude_ports = Some(v);
-                }
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.exclude_ports,
+                    v,
+                    "Only 1 --exclude-ports option allowed, separate multiple ranges with commas.",
+                );
             }
 
             // ---- the -T group (M7.7) ------------------------------------
@@ -1324,8 +1327,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 // yields 0 for junk, which would silently become a valid TTL of
                 // 0, and 5 for "5x" — so parse strictly and refuse the junk
                 // rather than inventing a value the operator did not write.
-                // `u8` IS the 0..=255 check C spells with `atoi` + `fatal`,
-                // whose message this is.
+                // The message is C's. So are refused a `-0`, and a value past
+                // an `int`, which `atoi` cuts to one that may be in range.
                 // An empty value is no junk but nothing, and 0 as in C.
                 match empty_is_0(&v).parse::<u8>() {
                     Ok(n) => cfg.ttl = Some(n),
@@ -1338,11 +1341,13 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let (v, adv) = opt_value(args, i, "-S");
                 consumed_extra = adv;
                 cfg.raw_scan_options = true;
-                if cfg.spoof_source.is_some() {
-                    cfg.spoof_source_repeated = true;
-                } else {
-                    cfg.spoof_source = Some(v);
-                }
+                // 7.94 goes on to say how to give decoys, which the port has not.
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.spoof_source,
+                    v,
+                    "You can only use the source option once!",
+                );
             }
             // Scope options. These take a value, so they MUST consume it: an
             // unimplemented value-taking option used to leave its argument in
@@ -1370,11 +1375,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ if s.starts_with("-iL") || s.starts_with("--iL") => {
                 let key = if s.starts_with("--") { "--iL" } else { "-iL" };
                 let (v, adv) = long_opt_value(args, i, key);
-                if cfg.input_file.is_some() {
-                    cfg.input_file_repeated = true;
-                } else {
-                    cfg.input_file = Some(v);
-                }
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.input_file,
+                    v,
+                    "Only one input filename allowed",
+                );
                 consumed_extra = adv;
             }
             // Both spellings, because C nmap accepts both. `getopt_long_only`
@@ -1438,7 +1444,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             _ if s.starts_with("-p") => {
                 let (v, adv) = opt_value(args, i, "-p");
-                cfg.port_spec = Some(v);
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.port_spec,
+                    v,
+                    "Only 1 -p option allowed, separate multiple ranges with commas.",
+                );
                 consumed_extra = adv;
             }
             _ if long_flag(s, "min-rate", &mut keybuf).is_some() => {
@@ -1456,18 +1467,22 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             _ => cfg.targets.push(s.to_string()),
         }
         i += 1 + consumed_extra;
+        // 7.94 quits at the first option it cannot use, so what a later one
+        // got wrong is not said, unless it is the same kind of complaint.
+        if let Some(first) = failed {
+            first.keep_only(&mut cfg);
+        }
         if i > args.len() {
             // This last option's value is missing: say that, not what its
             // handler made of an empty one, and leave it at that, as getopt
-            // ends the run here. But 7.94 would have quit at an earlier option
-            // it did not know, or a host group bound it could not use, and the
-            // CLI prints those after `invalid`: they are left to be printed.
+            // ends the run here. But an earlier option that 7.94 would have
+            // quit at, for not knowing it or for a host group bound it could
+            // not use, is what is said.
             cfg.invalid.truncate(complaints);
-            if cfg.unrecognized.is_empty() && hostgroup_ok {
+            if matches!(failed, None | Some(Failed::Invalid)) {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
             }
-            return cfg;
         }
     }
     // After every option, as `nmap.cc:1550` does: verbosity 2 or more turns
@@ -1475,15 +1490,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     if cfg.verbose > 1 {
         cfg.reason = true;
     }
-    // `NmapOps.cc:522-524`.
-    if let (Some(min), Some(max)) = (cfg.min_rate, cfg.max_rate) {
-        if min > max {
-            cfg.invalid.push(format!(
-                "--min-rate={} must be less than or equal to --max-rate={}",
-                g6(min),
-                g6(max)
-            ));
-        }
+    // The checks 7.94 makes after every option are not reached by a run that
+    // has already failed.
+    if Failed::at(&cfg).is_some() {
+        return cfg;
     }
     if let Some(msg) = scan_types_error(&kinds) {
         cfg.invalid.push(msg);
@@ -1500,7 +1510,67 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 .to_string(),
         );
     }
+    // `NmapOps.cc:522-524`.
+    if let (Some(min), Some(max)) = (cfg.min_rate, cfg.max_rate) {
+        if min > max {
+            cfg.invalid.push(format!(
+                "--min-rate={} must be less than or equal to --max-rate={}",
+                g6(min),
+                g6(max)
+            ));
+        }
+    }
     cfg
+}
+
+/// Keep the value of an option that may be given once. A second is refused with
+/// 7.94's words: to use either alone would scan, or leave out, something other than
+/// was asked.
+fn only_once(invalid: &mut Vec<String>, slot: &mut Option<String>, v: String, says: &str) {
+    if slot.is_some() {
+        invalid.push(says.to_string());
+    } else {
+        *slot = Some(v);
+    }
+}
+
+/// Which kind of complaint the options so far have drawn. There is at most one,
+/// that of the first option that failed ([`Failed::keep_only`]).
+#[derive(Clone, Copy)]
+enum Failed {
+    /// `cfg.invalid`
+    Invalid,
+    /// `cfg.hostgroup_fatal`
+    HostGroup,
+    /// `cfg.unrecognized`
+    Unrecognized,
+}
+
+impl Failed {
+    fn at(cfg: &RunConfig) -> Option<Failed> {
+        if !cfg.invalid.is_empty() {
+            Some(Failed::Invalid)
+        } else if cfg.hostgroup_fatal.is_some() {
+            Some(Failed::HostGroup)
+        } else if !cfg.unrecognized.is_empty() {
+            Some(Failed::Unrecognized)
+        } else {
+            None
+        }
+    }
+
+    /// Drop the complaints of any other kind.
+    fn keep_only(self, cfg: &mut RunConfig) {
+        if !matches!(self, Failed::Invalid) {
+            cfg.invalid.clear();
+        }
+        if !matches!(self, Failed::HostGroup) {
+            cfg.hostgroup_fatal = None;
+        }
+        if !matches!(self, Failed::Unrecognized) {
+            cfg.unrecognized.clear();
+        }
+    }
 }
 
 /// Record a scan type. The last one given is the one `cfg.scan` names; every
@@ -2043,7 +2113,13 @@ mod tests {
             assert_eq!(c.version_intensity, 7, "{bad}");
             assert_eq!(c.invalid, ["version-intensity must be between 0 and 9"]);
         }
-        for (v, n) in [("9", 9), ("5x", 5), ("+5", 5), ("abc", 0)] {
+        for (v, n) in [
+            ("9", 9),
+            ("5x", 5),
+            ("+5", 5),
+            ("abc", 0),
+            ("4294967301", 5),
+        ] {
             let c = cfg(&["-version-intensity", v]);
             assert_eq!(c.version_intensity, n, "{v:?}");
             assert!(c.invalid.is_empty() && c.unrecognized.is_empty(), "{v:?}");
@@ -2209,6 +2285,49 @@ mod tests {
         let c = cfg(&["--max-rate", "abc", "--ttl"]);
         assert_eq!(c.invalid.len(), 2);
         assert_eq!(c.invalid[1], "option '--ttl' requires an argument");
+    }
+
+    #[test]
+    fn an_os_fingerprint_is_judged_by_the_options_in_use() {
+        let of = |args: &[&str]| {
+            let i = cfg(args).os_submission_inputs();
+            (i.scan_delay_ms, i.timing_level, i.udp_scan_requested)
+        };
+        assert_eq!(of(&["-O"]), (0, 3, false));
+        assert_eq!(of(&["-O", "-T5"]), (0, 5, false));
+        assert_eq!(of(&["-O", "-T1"]), (15_000, 1, false));
+        assert_eq!(of(&["-O", "--scan-delay", "501ms", "-T1"]).0, 501);
+        assert_eq!(of(&["-O", "-sU"]), (0, 3, true));
+    }
+
+    /// 7.94 quits at the first option it cannot use, so that is the one named,
+    /// whatever kind of complaint a later one draws; each *measured*.
+    #[test]
+    fn the_first_option_that_fails_is_the_one_complained_of() {
+        const BOGUS: &[&str] = &["--bogus"];
+        const GROUP: &[&str] = &["--max-hostgroup", "1", "--min-hostgroup", "5"];
+        const BAD: &[&str] = &["--max-os-tries", "0"];
+        let kinds = |args: &[&[&str]]| {
+            let c = cfg(&args.concat());
+            (
+                c.invalid.len(),
+                usize::from(c.hostgroup_fatal.is_some()),
+                c.unrecognized.len(),
+            )
+        };
+        for last in [&["--ttl"][..], &["-sT"], &["-sT", "-sS"], &["-sL", "-O"]] {
+            assert_eq!(kinds(&[BOGUS, BAD, GROUP, last]), (0, 0, 1), "{last:?}");
+            assert_eq!(kinds(&[GROUP, BOGUS, BAD, last]), (0, 1, 0), "{last:?}");
+        }
+        assert_eq!(kinds(&[BAD, GROUP, BOGUS]), (1, 0, 0));
+        // More of the same kind are all named, in order.
+        assert_eq!(kinds(&[BOGUS, BAD, &["--bogus2"]]), (0, 0, 2));
+        let c = cfg(&["--ttl", "300", "--bogus", "--max-os-tries", "0"]);
+        assert!(c.invalid.len() == 2 && c.invalid[0].starts_with("ttl"));
+        // Nor is a check made after every option.
+        let crossed = ["--min-rate", "5", "--max-rate", "2"];
+        assert_eq!(kinds(&[&crossed, BOGUS]), (0, 0, 1));
+        assert_eq!(kinds(&[&crossed]), (1, 0, 0));
     }
 
     /// An empty value is `atoi`'s 0 to the options that read a number, and no
@@ -2539,14 +2658,28 @@ mod tests {
         }
     }
 
-    /// C: `fatal("Only one input filename allowed")`. Recorded rather than
-    /// silently overwriting, so the CLI can refuse — quietly dropping the first
-    /// list would scan a different set than the operator asked for.
+    /// `nmap.cc:924`, `:969`, `:1263`, `:1274`; each *measured*.
     #[test]
-    fn a_second_input_file_is_recorded_as_a_conflict() {
-        let c = cfg(&["-iL", "a.txt", "-iL", "b.txt"]);
-        assert!(c.input_file_repeated);
-        assert_eq!(c.input_file.as_deref(), Some("a.txt"), "the first is kept");
+    fn an_option_for_one_use_is_refused_a_second() {
+        for (option, says) in [
+            ("-iL", "Only one input filename allowed"),
+            ("-S", "You can only use the source option once!"),
+            (
+                "-p",
+                "Only 1 -p option allowed, separate multiple ranges with commas.",
+            ),
+            (
+                "--exclude-ports",
+                "Only 1 --exclude-ports option allowed, separate multiple ranges with commas.",
+            ),
+        ] {
+            assert!(cfg(&[option, "1"]).invalid.is_empty(), "{option}");
+            assert_eq!(cfg(&[option, "1", option, "2"]).invalid, [says]);
+            let c = cfg(&[option, "1", option, "2", "--bogus"]);
+            assert!(c.unrecognized.is_empty(), "{option}");
+            let c = cfg(&["--bogus", option, "1", option, "2"]);
+            assert!(c.invalid.is_empty(), "{option}");
+        }
     }
 
     /// A short option's attached form must NOT lose a leading `=`: `-p` is in
@@ -2607,14 +2740,12 @@ mod tests {
         assert_eq!(c.targets, vec!["127.0.0.1"]);
     }
 
-    /// `u8` parsing IS C's `atoi` + `fatal unless 0..=255`. An out-of-range or
-    /// junk TTL is refused with 7.94's message for the first
-    /// — never a silently-invented TTL. `atoi("abc")` is 0 in C, which
-    /// would have been a valid TTL, so parsing strictly here is the safer read
-    /// of the same rule.
+    /// An out-of-range TTL is refused as in 7.94, and so, with its message, is
+    /// one that `atoi` would make a valid TTL of: "abc" (0), "7x" (7), a value
+    /// past an `int`. A TTL nobody wrote is never used.
     #[test]
     fn an_out_of_range_or_junk_ttl_is_refused_not_coerced() {
-        for bad in ["256", "999", "-1", "abc", "7x"] {
+        for bad in ["256", "999", "-1", "abc", "7x", "4294967303", "-0"] {
             let c = cfg(&["--ttl", bad, "-sS", "127.0.0.1"]);
             assert_eq!(c.ttl, None, "--ttl {bad} must not produce a value");
             assert_eq!(
@@ -2631,18 +2762,6 @@ mod tests {
         // The boundaries are accepted.
         assert_eq!(cfg(&["--ttl", "0", "-sS", "127.0.0.1"]).ttl, Some(0));
         assert_eq!(cfg(&["--ttl", "255", "-sS", "127.0.0.1"]).ttl, Some(255));
-    }
-
-    /// C: `fatal("You can only use the source option once!")`.
-    #[test]
-    fn a_second_source_address_is_recorded_as_a_conflict() {
-        let c = cfg(&["-S", "1.1.1.1", "-S", "2.2.2.2", "-sS", "127.0.0.1"]);
-        assert!(c.spoof_source_repeated);
-        assert_eq!(
-            c.spoof_source.as_deref(),
-            Some("1.1.1.1"),
-            "the first is kept"
-        );
     }
 
     /// A scan that names none of them must not set the raw flag, or every

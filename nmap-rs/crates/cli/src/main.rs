@@ -76,6 +76,23 @@ async fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
+    if !cfg.unrecognized.is_empty() {
+        for flag in &cfg.unrecognized {
+            eprintln!("nmap-rs: unrecognized or unsupported option '{flag}'");
+        }
+        eprintln!(
+            "nmap-rs: refusing to scan — an unimplemented option may widen the scan \
+             beyond what you asked for, and its argument would be read as a target."
+        );
+        eprintln!("See the output of nmap-rs -h for a summary of supported options.");
+        return ExitCode::FAILURE;
+    }
+    // --min-hostgroup/--max-hostgroup bind the host groups (`core::hostgroup`);
+    // a value C would quit on is refused as C refuses it.
+    if let Some(msg) = cfg.hostgroup_error() {
+        eprintln!("nmap-rs: {msg}");
+        return ExitCode::FAILURE;
+    }
     // Fail closed where the knob cannot yet be honoured. The port scans keep a
     // `--host-timeout` (M7 cutover step c); `-sV`, `-O` and the scripts do not
     // yet (steps d and e). Accepting it with them would be the M7.0 mistake in
@@ -101,33 +118,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    // --min-hostgroup/--max-hostgroup bind the host groups (`core::hostgroup`);
-    // a value C would quit on is refused as C refuses it.
-    if let Some(msg) = cfg.hostgroup_error() {
-        eprintln!("nmap-rs: {msg}");
-        return ExitCode::FAILURE;
-    }
+    // Not before the refusals above: some of these are of options after the one
+    // that failed, which 7.94 never reaches.
     for msg in cfg.timing_warnings() {
         eprintln!("{msg}");
-    }
-
-    if !cfg.unrecognized.is_empty() {
-        for flag in &cfg.unrecognized {
-            eprintln!("nmap-rs: unrecognized or unsupported option '{flag}'");
-        }
-        eprintln!(
-            "nmap-rs: refusing to scan — an unimplemented option may widen the scan \
-             beyond what you asked for, and its argument would be read as a target."
-        );
-        eprintln!("See the output of nmap-rs -h for a summary of supported options.");
-        return ExitCode::FAILURE;
-    }
-    // `-iL`: C allows exactly one (`fatal("Only one input filename allowed")`).
-    // Refuse rather than pick one — scanning the wrong list is worse than not
-    // scanning.
-    if cfg.input_file_repeated {
-        eprintln!("nmap-rs: only one input filename allowed (-iL given more than once)");
-        return ExitCode::FAILURE;
     }
     // Target specs from `-iL`, after the positional ones. That order is the C's:
     // `grab_next_host_spec` (libnetutil/netutil.cc:3786) returns argv entries
@@ -152,13 +146,6 @@ async fn main() -> ExitCode {
 
     // Exclusions from `--exclude` and `--excludefile`, which combine: C loads
     // both into one `exclude_group` (nmap.cc:2070-2074).
-    // `-S` once only, matching C's
-    // `fatal("You can only use the source option once!")`. Two source addresses
-    // is not a preference to resolve — it is an ambiguous command.
-    if cfg.spoof_source_repeated {
-        eprintln!("nmap-rs: you can only use the source option (-S) once");
-        return ExitCode::FAILURE;
-    }
     let overrides = match packet_overrides(&cfg) {
         Ok(o) => o,
         Err(e) => {
@@ -250,12 +237,6 @@ async fn main() -> ExitCode {
     if cfg.port_spec.is_some() && cfg.fast_scan {
         eprintln!(
             "nmap-rs: You cannot use -F (fast scan) with -p (explicit port selection) but see --top-ports and --port-ratio to fast scan a range of ports"
-        );
-        return ExitCode::FAILURE;
-    }
-    if cfg.exclude_ports_repeated {
-        eprintln!(
-            "nmap-rs: Only 1 --exclude-ports option allowed, separate multiple ranges with commas."
         );
         return ExitCode::FAILURE;
     }
@@ -1144,6 +1125,8 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
         return out;
     };
 
+    let known = cfg.os_submission_inputs();
+
     for host in &mut results.hosts {
         if host.state != HostState::Up {
             continue;
@@ -1171,11 +1154,19 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             continue;
         }
 
+        let facts = HostFacts {
+            is_localhost: nmap_sys::route::is_localhost(v4),
+            has_mac_address: false,
+        };
         let outcome = nmap_sys::osscan::os_scan_host(
             v4,
             &host.ports,
             db,
-            cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
+            nmap_sys::osscan::OsScanRules {
+                max_tries: cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
+                submission: known,
+                host: facts,
+            },
         )
         .await;
         let (result, selected, _params) = match outcome {
@@ -1197,33 +1188,13 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             continue;
         };
 
-        // A `U1` reply *proves* the port was closed, whether or not we guessed it: the
-        // target answered port-unreachable. The C records exactly this in
-        // `processTUdpResp` (`if osscan_closedudpport == -1 ... = upi.dport`). A guessed
-        // TCP port gets no such confirmation, so it stays unproven.
-        let u1_answered = observation
-            .fingerprint
-            .test(nmap_core::osdb::model::TestId::U1)
-            .and_then(|t| t.get("R"))
-            == Some("Y");
         let reason = submission_reason(&SubmissionInputs {
-            scan_delay_ms: 0,
-            timing_level: 3,
-            have_open_tcp_port: selected.open_tcp.is_some(),
-            have_closed_tcp_port: selected.closed_tcp.is_some() && !selected.closed_tcp_guessed,
-            have_closed_udp_port: selected.closed_udp.is_some()
-                && (!selected.closed_udp_guessed || u1_answered),
-            udp_scan_requested: false,
-            distance: observation.distance,
-            max_timing_ratio: result.max_timing_ratio,
             incomplete: !result.unsent.is_empty(),
+            ..result.submission
         });
 
-        let facts = HostFacts {
-            is_localhost: nmap_sys::route::is_localhost(v4),
-            has_mac_address: false,
-        };
-        let distance = attribute_distance(facts, observation.distance);
+        // The last round's, as in the C, and so the one `reason` speaks of.
+        let distance = attribute_distance(facts, result.submission.distance);
 
         // The driver now collects these per round; the C keeps them on the target as a
         // side effect of fingerprinting.

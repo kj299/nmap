@@ -1069,12 +1069,35 @@ narrower *rendering* of the same result.
       cut short is not known.** getopt takes any prefix that only one option
       has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
       them as unknown options, and scans nothing. *Measured*. Open.
-- [ ] `osscan-tries-not-capped` (`sys::osscan`; `osscan2.cc:926-928`) — **The
-      OS scan can take more rounds than 7.94's.** 7.94 stops at 2
-      (`STANDARD_OS2_TRIES`) when the fingerprint is not fit to submit,
-      whatever `--max-os-tries` says; the port goes on to the number given, or
-      its default. *Measured* on loopback: with `-T5 --max-os-tries 8`, 7.94
-      sent 2 rounds and the port 8. Open.
+- [x] `osscan-tries-not-capped` (`core::osscan::rounds_allowed`,
+      `sys::osscan`, `cli`; ports `osscan2.cc:926-928`,
+      `FingerPrintResults.cc:151-201`) — **The OS scan took more rounds than
+      7.94's.** 7.94 stops at 2 (`STANDARD_OS2_TRIES`), or sooner if
+      `--max-os-tries` says so, when the fingerprint is not fit to submit; the
+      port went on to that number, or to 5, at up to 23 probes a round. It now
+      asks after each round, as 7.94 does. It had also judged every
+      fingerprint as if by `-T3` with no scan delay and no `-sU`, in the
+      report too, so `-T5` was never the reason given; it now goes by the
+      options used. A UDP port that answered in any round counts, not only
+      in the one reported. *Measured* on loopback, rounds sent by 7.94, the
+      port before, and now: `-T5` 2, 5, 2; `-T5 --max-os-tries 8` 2, 8, 2; no
+      closed TCP port 2, 5, 2; `--scan-delay 501ms` 2, 5, 2; none of these 5,
+      5, 5. The rounds start as far apart as 7.94's (2.1 s) but for the
+      fourth, which 7.94 puts off 1.5 s more. Probes that failed to send still
+      make the port call a fingerprint unfit in the report
+      (`osscan-unsent-is-not-unanswered`), but do not cut the rounds, since
+      7.94 counts them for IPv6 alone. Tests: `osscan::tests::` in `core`,
+      `an_unfit_fingerprint_gets_two_rounds_at_most` and
+      `what_each_round_showed_is_kept_as_the_c_keeps_it`; in `sys`,
+      `an_unfit_fingerprint_is_not_tried_past_two_rounds` and
+      `a_fit_fingerprint_gets_every_round`.
+- [ ] `osscan-ignores-scan-delay` (`sys::osscan::run_round`) — **OS detection
+      does not keep `--scan-delay`.** The port's probes go out as if none was
+      given, faster than asked. 7.94 spaces them by it. *Measured* on
+      loopback with `--scan-delay 500ms`: 7.94's rounds started 27.5 s apart
+      and it called the fingerprint unfit for its timing ratio of 5; the
+      port's started 2.1 s apart. The same holds for the delay `-T0` to `-T2`
+      set (read, not measured). Open.
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
       `--max-os-tries`.** 7.94 sends a probe again up to that many times; the

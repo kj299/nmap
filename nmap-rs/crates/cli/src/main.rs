@@ -1144,6 +1144,18 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
         return out;
     };
 
+    // `OmitSubmissionFP` reads the timing and the scan type (`FingerPrintResults.cc:154-187`).
+    let known = SubmissionInputs {
+        // `-T0` and `-T1` have a delay of their own.
+        scan_delay_ms: u64::try_from(cfg.timing_params().scan_delay_ms).unwrap_or(0),
+        timing_level: cfg
+            .timing_template
+            .unwrap_or(TimingTemplate::Normal)
+            .level(),
+        udp_scan_requested: cfg.scan == ScanKind::Udp,
+        ..SubmissionInputs::default()
+    };
+
     for host in &mut results.hosts {
         if host.state != HostState::Up {
             continue;
@@ -1171,11 +1183,19 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             continue;
         }
 
+        let facts = HostFacts {
+            is_localhost: nmap_sys::route::is_localhost(v4),
+            has_mac_address: false,
+        };
         let outcome = nmap_sys::osscan::os_scan_host(
             v4,
             &host.ports,
             db,
-            cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
+            nmap_sys::osscan::OsScanRules {
+                max_tries: cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
+                submission: known,
+                host: facts,
+            },
         )
         .await;
         let (result, selected, _params) = match outcome {
@@ -1197,32 +1217,11 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             continue;
         };
 
-        // A `U1` reply *proves* the port was closed, whether or not we guessed it: the
-        // target answered port-unreachable. The C records exactly this in
-        // `processTUdpResp` (`if osscan_closedudpport == -1 ... = upi.dport`). A guessed
-        // TCP port gets no such confirmation, so it stays unproven.
-        let u1_answered = observation
-            .fingerprint
-            .test(nmap_core::osdb::model::TestId::U1)
-            .and_then(|t| t.get("R"))
-            == Some("Y");
         let reason = submission_reason(&SubmissionInputs {
-            scan_delay_ms: 0,
-            timing_level: 3,
-            have_open_tcp_port: selected.open_tcp.is_some(),
-            have_closed_tcp_port: selected.closed_tcp.is_some() && !selected.closed_tcp_guessed,
-            have_closed_udp_port: selected.closed_udp.is_some()
-                && (!selected.closed_udp_guessed || u1_answered),
-            udp_scan_requested: false,
-            distance: observation.distance,
-            max_timing_ratio: result.max_timing_ratio,
             incomplete: !result.unsent.is_empty(),
+            ..result.submission
         });
 
-        let facts = HostFacts {
-            is_localhost: nmap_sys::route::is_localhost(v4),
-            has_mac_address: false,
-        };
         let distance = attribute_distance(facts, observation.distance);
 
         // The driver now collects these per round; the C keeps them on the target as a

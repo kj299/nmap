@@ -30,7 +30,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use nmap_core::ipid::get_ipid_sequence_16;
-use nmap_core::osdb::model::FingerPrintDb;
+use nmap_core::osdb::model::{FingerPrintDb, TestId};
 use nmap_core::osdb::score::{match_fingerprint, MatchResults, GUESS_THRESHOLD};
 use nmap_core::osprobe::assemble::{
     assemble, IeReplies, Observation, Responses, TcpProbeReply, NUM_T_PROBES,
@@ -40,7 +40,9 @@ use nmap_core::osprobe::demux::{demux, tcp_timestamp, Demuxed, ProbeReply};
 use nmap_core::osprobe::icmpreply::U1Sent;
 use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, Uptime};
 use nmap_core::osprobe::tcpreply::ProbeContext;
-use nmap_core::osscan::{best_round, Round, SeqReport};
+use nmap_core::osscan::{
+    best_round, rounds_allowed, submission_reason, HostFacts, Round, SeqReport, SubmissionInputs,
+};
 
 use crate::capture::{AsyncCapture, PacketSource};
 use crate::rawio::RawSender;
@@ -409,8 +411,10 @@ pub struct OsScanResult {
     /// Every round's inferred uptime, aligned with `rounds`. `None` where the target's
     /// timestamps could not date a boot.
     pub uptime: Vec<Option<Uptime>>,
-    /// The worst timing ratio seen across the rounds, feeding `submission_reason`.
-    pub max_timing_ratio: f64,
+    /// What decides whether the fingerprint is fit to submit, after the last round.
+    /// `incomplete` is left false: 7.94 sets it for IPv6 alone, so it must not cut the
+    /// rounds short. The report adds it from `unsent`.
+    pub submission: SubmissionInputs,
     /// Probes that could not be sent in the last round attempted.
     pub unsent: Vec<OsProbe>,
 }
@@ -438,12 +442,25 @@ impl OsScanResult {
     }
 }
 
+/// What an OS scan of one host goes by, beyond the probes themselves.
+#[derive(Debug, Clone, Copy)]
+pub struct OsScanRules {
+    /// `--max-os-tries`.
+    pub max_tries: usize,
+    /// What is known before the first round of whether the fingerprint will be fit to
+    /// submit: the timing options and the ports found. The rounds fill in the rest.
+    pub submission: SubmissionInputs,
+    /// What we know of the host's distance ourselves.
+    pub host: HostFacts,
+}
+
 /// Run OS detection against one host, retrying until it matches or the tries run out.
 ///
 /// Ports the loop in `os_scan_ipv4`: each round sends the whole battery afresh, because a
 /// probe dropped in one round may be answered in the next. A round that scores a **perfect
-/// match** ends the scan (`endRound`'s completion test); otherwise the best round across
-/// all attempts is reported (`findBestFPs`). Both decisions live in
+/// match** ends the scan (`endRound`'s completion test), and a fingerprint not fit to
+/// submit gets two rounds at most (`expireUnmatchedHosts`); otherwise the best round
+/// across all attempts is reported (`findBestFPs`). These decisions live in
 /// [`nmap_core::osscan`] and are called here rather than re-derived.
 ///
 /// `open_source` is called once per round to obtain a fresh capture — a round consumes its
@@ -454,7 +471,7 @@ pub async fn scan_host_rounds<S, P, F>(
     mut open_source: F,
     params: &ProbeParams,
     db: &FingerPrintDb,
-    max_tries: usize,
+    rules: &OsScanRules,
     scan_epoch: Option<i64>,
 ) -> OsScanResult
 where
@@ -467,17 +484,21 @@ where
     let mut seq: Vec<SeqReport> = Vec::new();
     let mut uptime: Vec<Option<Uptime>> = Vec::new();
     let mut policy_rounds: Vec<Round> = Vec::new();
-    let mut max_timing_ratio = 0.0f64;
+    let mut submission = rules.submission;
     let mut unsent = Vec::new();
 
-    for _ in 0..max_tries.max(1) {
+    loop {
         let Ok(source) = open_source() else { break };
         let eth_included = source.eth_included();
         let (observation, capture) = scan_host(sender, source, params, eth_included).await;
 
-        // Recorded per round: the ratio describes how far the SEQ probes drifted from
-        // their intended spacing, and a later good round does not undo an earlier bad one.
-        max_timing_ratio = max_timing_ratio.max(capture.timing_ratio());
+        let u1 = observation.fingerprint.test(TestId::U1);
+        submission.learn(
+            rules.host,
+            observation.distance,
+            capture.timing_ratio(),
+            u1.and_then(|t| t.get("R")) == Some("Y"),
+        );
         unsent = capture.unsent.clone();
 
         let result = match_fingerprint(&observation.fingerprint, db, GUESS_THRESHOLD);
@@ -496,7 +517,8 @@ where
         policy_rounds.push(round);
 
         // A perfect match ends the scan; retrying could only find the same answer again.
-        if conclusive {
+        let unfit = submission_reason(&submission);
+        if conclusive || rounds.len() >= rounds_allowed(rules.max_tries, unfit.as_deref()) {
             break;
         }
     }
@@ -508,7 +530,7 @@ where
         matches,
         seq,
         uptime,
-        max_timing_ratio,
+        submission,
         unsent,
     }
 }
@@ -517,7 +539,8 @@ where
 ///
 /// Resolves the route, picks the probe ports from the scan's own results, opens a fresh
 /// capture per round, and returns the reported observation with everything
-/// [`nmap_core::osscan::render`] needs.
+/// [`nmap_core::osscan::render`] needs. `rules.submission` need not say which ports were
+/// found: that is filled in here.
 ///
 /// # Errors
 /// Returns `PermissionDenied` without raw-socket privilege, or another OS error if the
@@ -527,7 +550,7 @@ pub async fn os_scan_host(
     target: std::net::Ipv4Addr,
     ports: &[nmap_core::model::Port],
     db: &FingerPrintDb,
-    max_tries: usize,
+    mut rules: OsScanRules,
 ) -> std::io::Result<(OsScanResult, nmap_core::osscan::ProbePorts, ProbeParams)> {
     use crate::capture::pcap_source::PcapSource;
     use crate::rawio::RawIpv4Sender;
@@ -542,6 +565,12 @@ pub async fn os_scan_host(
     // The probe ports come from what the scan actually found, not from a guess, wherever
     // the scan found anything usable.
     let selected = select_probe_ports(ports, rand_u32());
+    // A guessed port is no port found. The C keeps -1 for it.
+    rules.submission.have_open_tcp_port = selected.open_tcp.is_some();
+    rules.submission.have_closed_tcp_port =
+        selected.closed_tcp.is_some() && !selected.closed_tcp_guessed;
+    rules.submission.have_closed_udp_port =
+        selected.closed_udp.is_some() && !selected.closed_udp_guessed;
     let params = ProbeParams {
         src: route.src.octets(),
         dst: target.octets(),
@@ -573,7 +602,7 @@ pub async fn os_scan_host(
         || PcapSource::open(&iface, 65535, 100, Some(&filter)),
         &params,
         db,
-        max_tries,
+        &rules,
         scan_epoch,
     )
     .await;
@@ -691,6 +720,64 @@ mod tests {
         assert_eq!(sender.sent.len(), 23, "expected the full battery");
         assert!(capture.unsent.is_empty(), "unsent: {:?}", capture.unsent);
         assert_eq!(capture.seq_send_times.len(), usize::from(NUM_SEQ_SAMPLES));
+    }
+
+    /// An OS scan that nothing answers.
+    async fn silent_scan(max_tries: usize, submission: SubmissionInputs) -> OsScanResult {
+        let mut sender = MockSender::default();
+        let silent = || {
+            Ok(Scripted {
+                frames: Arc::new(Mutex::new(Vec::new())),
+            })
+        };
+        let rules = OsScanRules {
+            max_tries,
+            submission,
+            host: HostFacts::default(),
+        };
+        let db = FingerPrintDb::default();
+        let r = scan_host_rounds(&mut sender, silent, &params(), &db, &rules, None).await;
+        assert_eq!(sender.sent.len(), r.rounds.len().saturating_mul(23));
+        r
+    }
+
+    /// `-T5` makes a fingerprint unfit to submit, so two rounds are all it gets
+    /// (`osscan2.cc:926-928`).
+    #[tokio::test]
+    async fn an_unfit_fingerprint_is_not_tried_past_two_rounds() {
+        let unfit = SubmissionInputs {
+            timing_level: 5,
+            ..SubmissionInputs::default()
+        };
+        assert_eq!(silent_scan(4, unfit).await.rounds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_try_is_one_round_even_when_unfit() {
+        assert_eq!(
+            silent_scan(1, SubmissionInputs::default())
+                .await
+                .rounds
+                .len(),
+            1
+        );
+    }
+
+    /// No answer to `U1` counts against a fingerprint only if no closed UDP port was
+    /// found, so this one, sent on time, is fit and gets every round. A machine too busy
+    /// to send on time makes it unfit after all.
+    #[tokio::test]
+    async fn a_fit_fingerprint_gets_every_round() {
+        let fit = SubmissionInputs {
+            timing_level: 3,
+            have_open_tcp_port: true,
+            have_closed_tcp_port: true,
+            have_closed_udp_port: true,
+            ..SubmissionInputs::default()
+        };
+        let r = silent_scan(3, fit).await;
+        let ratio = r.submission.max_timing_ratio;
+        assert!(r.rounds.len() == 3 || ratio > 1.4, "{ratio}");
     }
 
     #[tokio::test]

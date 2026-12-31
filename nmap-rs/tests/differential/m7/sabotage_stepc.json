@@ -5019,5 +5019,95 @@
     "expect": [
       "options::tests::version_intensity_is_read_and_bounded_as_7_94_does"
     ]
+  },
+  {
+    "name": "osscan-rounds: --max-os-tries 1 gets two",
+    "file": "crates/core/src/osscan.rs",
+    "old": "max_tries.min(STANDARD_OS_TRIES)",
+    "new": "STANDARD_OS_TRIES",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::an_unfit_fingerprint_gets_two_rounds_at_most"
+    ]
+  },
+  {
+    "name": "osscan-rounds: a later round forgets a proven UDP port",
+    "file": "crates/core/src/osscan.rs",
+    "old": "self.have_closed_udp_port |= u1_answered;",
+    "new": "self.have_closed_udp_port = u1_answered;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::what_each_round_showed_is_kept_as_the_c_keeps_it"
+    ]
+  },
+  {
+    "name": "osscan-rounds: a later round forgets a bad timing ratio",
+    "file": "crates/core/src/osscan.rs",
+    "old": "self.max_timing_ratio = self.max_timing_ratio.max(timing_ratio);",
+    "new": "self.max_timing_ratio = timing_ratio;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::what_each_round_showed_is_kept_as_the_c_keeps_it"
+    ]
+  },
+  {
+    "name": "osscan-rounds: the driver does not cap an unfit one",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "rounds_allowed(rules.max_tries, unfit.as_deref())",
+    "new": "rounds_allowed(rules.max_tries, None)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::an_unfit_fingerprint_is_not_tried_past_two_rounds"
+    ]
+  },
+  {
+    "name": "osscan-rounds: the driver caps a fit one",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "rounds_allowed(rules.max_tries, unfit.as_deref())",
+    "new": "rounds_allowed(rules.max_tries, Some(\"\"))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::a_fit_fingerprint_gets_every_round"
+    ]
   }
 ]

@@ -1178,8 +1178,9 @@ narrower *rendering* of the same result.
       `osscan2.cc:2609-2613`) — **a host that puts the same IP ID, not zero,
       in every packet gives 7.94 one `SEQ` reply, and the port six.** 7.94
       takes a `SEQ` reply with the IP ID of the one before for a duplicate
-      and drops it, so it reports no `SP`, `GCD`, `ISR` or `TI` and no
-      `ipidsequence`; the port reports them all. A reset ahead of the reply sets the IP ID compared with
+      and drops it, so it reports no `SP`, `GCD`, `ISR`, `TI` or `TS`, no
+      uptime, and no `ipidsequence` or `tcptssequence`; the port reports them
+      all. A reset ahead of the reply sets the IP ID compared with
       too. The database was gathered with 7.94's rule. *Measured* with
       `ipid_target.py` (`constant`). Open.
 - [x] `osscan-no-timestamp-not-said` (`core::osprobe::seq::TsClass::after`,

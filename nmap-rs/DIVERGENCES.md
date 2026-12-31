@@ -1221,12 +1221,19 @@ narrower *rendering* of the same result.
       review. Covered by `the_sequence_facts_are_the_last_rounds` and
       `seq_report_is_a_deterministic_function_of_its_inputs`.
 - [ ] `osscan-probe-ttl-and-ip-id-fixed` (`sys::osscan::os_scan_host`; ports
-      `build_ip_raw`, `tcpip.cc:532-535`, and `get_random_u16` in
-      `send_tcp_probe`, `osscan2.cc:2119`) — **the IPv4 OS probes all go out
-      with TTL 64 and IP ID 0x1042**, where 7.94 draws a TTL from 37 to 59
-      and an IP ID for every packet, and `--ttl` does not reach them. The
-      battery is easy to tell by it. *Measured* with `ipid_target.py`
-      (`V=1`). Open.
+      `build_ip_raw`, `tcpip.cc:532-535`, and the `get_random_u16` of
+      `tcpip.cc:690` and `osscan2.cc:2119`) — **the TCP and echo probes of
+      IPv4 OS detection all go out with TTL 64 and IP ID 0x1042**, where 7.94
+      draws a TTL from 37 to 59 and an IP ID for every packet, and `--ttl`
+      does not reach them. The battery is easy to tell by it. (`U1` has a TTL
+      of its own and the ID 0x1042 in 7.94 too.) *Measured* with
+      `ipid_target.py` (`half-open`, `V=1`). Open.
+- [ ] `osscan-rounds-not-merged` (`cli::run_os_detection`; ports `mergeFPs`,
+      `osscan.cc:874`, called by `output.cc:1641` and `osscan2.cc:901`) —
+      **the fingerprint printed is the best round's alone; 7.94 prints the
+      tests of all rounds**, each that differs from the others on a line of
+      its own, in the text and in `<osfingerprint>`. Found in review of
+      `osscan-rounds-reuse-ports`. Open.
 - [ ] `osscan-battery-always-whole` (`sys::osscan::run_round`; ports
       `buildTUIProbeList`, `osscan2.cc:1467-1487`) — **the `OPS` six and `T1`
       go out in every round**, where 7.94 sends them only if the `SEQ`
@@ -6414,9 +6421,9 @@ are closed by gates added in the review.
       the old ports are connections still half open, and it answers a new SYN
       on one with the old numbers unless our system reset it, which "some
       (including Windows)" do not. *Measured* with `ipid_target.py`
-      (`half-open`, a host that takes no notice of resets): in its second
-      round 7.94 gets the first round's ISNs again and `T1` with `A=O`; the
-      port gets new ISNs and `A=S+`. The capture filter names the ports, so
+      (`half-open`, a host that takes no notice of resets): the last round of
+      7.94 has the first round's ISNs again, the port's has new ones, and the
+      host never answers the port with old numbers. The capture filter names the ports, so
       each round has its own. An earlier version of this entry said that 7.94
       changes the ports too. Covered by
       `a_new_round_has_ports_and_numbers_of_its_own` and

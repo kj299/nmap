@@ -21,7 +21,8 @@ The probes of both tools are compared too: the order in which each kind is first
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN").
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
-Exits 0 when both tools agree in every mode.
+Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
+ports: there the port has to do as 7.95 (`HALF_OPEN`).
 """
 import ctypes
 import fcntl
@@ -115,7 +116,9 @@ class Target(threading.Thread):
             reply = (self.isn, seq + 1, 0x12, 16384, o)
             if self.mode == "half-open":
                 if len(opts) > 4 and not flags & 0xC1:
-                    self.wire.append(("SYN", sport, seq))
+                    self.wire.append(("SYN", sport, ip[8], ip[4:6]))
+                if sport in self.half_open:
+                    self.wire.append(("old answer", sport))
                 reply = self.half_open.setdefault(sport, reply)
         elif flags & 0x10:
             self.kinds.append("T-open" if dport == OPEN else "T-closed")
@@ -184,21 +187,20 @@ def scan(binary, mode, data):
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
         **(rounds(target.wire, out) if mode == "half-open" else {}),
-    }, (target.kinds, "TTL, IP ID", [(w[2], w[3].hex()) for w in target.wire if w[0] == "IE"]), run.stderr
+    }, (target.kinds, "TTL, IP ID", [(w[0], w[2], w[3].hex()) for w in target.wire if w[0] in ("IE", "SYN")]), run.stderr
 
 
 def rounds(wire, out):
     """What the rounds of a scan have of their own, and what became of the last one."""
     syn = [w for w in wire if w[0] == "SYN"]
     isns = re.search(r'<tcpsequence [^>]*values="([^"]*)"', out)
-    acks = re.findall(r"^T1\(.*?%A=([^%)]*)", re.sub(r"\nOS:", "", out).replace(")", ")\n"), re.M)
     return {
-        "a port serves one SYN": len({p for _, p, _ in syn}) == len(syn),
+        "a port serves one SYN": len({w[1] for w in syn}) == len(syn),
         "U1 ports": len({w[1] for w in wire if w[0] == "U1"}),
         "echo IDs": len({w[1] for w in wire if w[0] == "IE"}),
         "U1 TTL in range": all(w[2] for w in wire if w[0] == "U1"),
         "last round's ISNs are new": isns and int(isns[1].split(",")[0], 16) > 0x10000000 + 6400 * 16,
-        "T1 acks our SYN": acks,
+        "answers with old numbers": sum(w[0] == "old answer" for w in wire),
     }
 
 
@@ -208,7 +210,7 @@ HALF_OPEN = {
     "a port serves one SYN": True,
     "U1 ports": 2,
     "last round's ISNs are new": True,
-    "T1 acks our SYN": ["S+"],
+    "answers with old numbers": 0,
 }
 
 

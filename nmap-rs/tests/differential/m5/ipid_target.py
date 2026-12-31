@@ -9,13 +9,20 @@ namespace of its own with no other interface up, so nothing can leave the machin
   split    one for TCP and one, far ahead, for ICMP
   constant the same IP ID in every packet
   no-ts    as shared, and the host does not know TCP timestamps
+  some-ts  as shared, and only every other SYN/ACK has one
+  zero-ts  as shared, and the timestamps are zero
+  eol-ts   as shared, and the timestamp comes after an end-of-options marker
+  half-open  as shared, for two rounds; the host never takes a reset for an answer to its
+           SYN/ACK, so it answers another SYN from the same port with the old numbers
+  bad-ts   as shared, and the SYN/ACKs to OS probes have a timestamp of a wrong length
   reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
 
 The probes of both tools are compared too: the order in which each kind is first sent
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN").
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
-Exits 0 when both tools agree in every mode.
+Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
+ports: there the port has to do as 7.95 (`HALF_OPEN`).
 """
 import ctypes
 import fcntl
@@ -53,6 +60,7 @@ class Target(threading.Thread):
         super().__init__(daemon=True)
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
+        self.answered, self.half_open, self.wire = 0, {}, []
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -91,13 +99,27 @@ class Target(threading.Thread):
             if len(opts) > 4:
                 self.kinds.append("ECN" if flags & 0xC0 else "SF" if flags & 1 else "SYN")
             self.isn += 6400
-            ticks = int((time.time() - self.began) * 10) + 5000
+            # 40 Hz: a slower clock, read every 100 ms, can come out as either of two values.
+            ticks = int((time.time() - self.began) * 40) + 5000
             o = b"\x02\x04\x05\xb4\x01\x01\x08\x0a" + struct.pack("!II", ticks, 0)
-            if self.mode == "no-ts":
+            self.answered += 1
+            if self.mode == "no-ts" or self.mode == "some-ts" and self.answered % 2:
                 o = o[:4]
+            elif self.mode == "zero-ts":
+                o = o[:8] + b"\0" * 8
+            elif self.mode == "bad-ts" and len(opts) > 4:
+                o = o[:7] + b"\x0c" + o[8:]
+            elif self.mode == "eol-ts":
+                o = o[:4] + b"\x01\x00" + o[6:]
             if self.mode == "reset" and len(opts) > 4:
                 self.reply(ip, dport, sport, 0, seq + 1, 0x14, 0, b"")
             reply = (self.isn, seq + 1, 0x12, 16384, o)
+            if self.mode == "half-open":
+                if len(opts) > 4 and not flags & 0xC1:
+                    self.wire.append(("SYN", sport, ip[8], ip[4:6]))
+                if sport in self.half_open:
+                    self.wire.append(("old answer", sport))
+                reply = self.half_open.setdefault(sport, reply)
         elif flags & 0x10:
             self.kinds.append("T-open" if dport == OPEN else "T-closed")
             reply = (ack, 0, 4, 0, b"")
@@ -129,10 +151,12 @@ class Target(threading.Thread):
                 self.tcp(ip, l4)
             elif ip[9] == 1 and l4[0] == 8:
                 self.kinds.append("IE")
+                self.wire.append(("IE", l4[4:6], ip[8], ip[4:6]))
                 e = b"\0" + l4[1:2] + b"\0\0" + l4[4:]
                 self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
             elif ip[9] == 17:
                 self.kinds.append("U1")
+                self.wire.append(("U1", l4[:2], 51 <= ip[8] <= 64))
                 e = b"\x03\x03\0\0\0\0\0\0" + ip[:28]
                 self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
         os.close(self.tun)
@@ -141,7 +165,7 @@ class Target(threading.Thread):
 def scan(binary, mode, data):
     target = Target(mode)
     target.start()
-    cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", "1", "-oX", "-", TARGET]
+    cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", "2" if mode == "half-open" else "1", "-oX", "-", TARGET]
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
     target.stop = True
     target.join()
@@ -152,15 +176,42 @@ def scan(binary, mode, data):
     if not seq or not target.kinds:
         sys.exit(f"{binary} did not fingerprint the target:\n{out[-1500:]}{run.stderr[-1500:]}")
     ids = re.search(r'<ipidsequence class="([^"]*)" values="([^"]*)"', out)
+    ts = re.search(r'<tcptssequence class="([^"]*)"(?: values="([^"]*)")?', out)
     first = list(dict.fromkeys(target.kinds))
     return {
         "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
         "TS": attrs.get("TS"),
         "uptime": "<uptime " in out,
+        "tcptssequence": (ts[1], ts[2] and len(ts[2].split(","))) if ts else None,
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
-    }, target.kinds, run.stderr
+        **(rounds(target.wire, out) if mode == "half-open" else {}),
+    }, (target.kinds, "TTL, IP ID", [(w[0], w[2], w[3].hex()) for w in target.wire if w[0] in ("IE", "SYN")]), run.stderr
+
+
+def rounds(wire, out):
+    """What the rounds of a scan have of their own, and what became of the last one."""
+    syn = [w for w in wire if w[0] == "SYN"]
+    isns = re.search(r'<tcpsequence [^>]*values="([^"]*)"', out)
+    return {
+        "a port serves one SYN": len({w[1] for w in syn}) == len(syn),
+        "U1 ports": len({w[1] for w in wire if w[0] == "U1"}),
+        "echo IDs": len({w[1] for w in wire if w[0] == "IE"}),
+        "U1 TTL in range": all(w[2] for w in wire if w[0] == "U1"),
+        "last round's ISNs are new": isns and int(isns[1].split(",")[0], 16) > 0x10000000 + 6400 * 16,
+        "answers with old numbers": sum(w[0] == "old answer" for w in wire),
+    }
+
+
+# 7.94 keeps its ports for every round, so such a host spoils its second. The port follows
+# 7.95, which changed that; the rest is alike in both.
+HALF_OPEN = {
+    "a port serves one SYN": True,
+    "U1 ports": 2,
+    "last round's ISNs are new": True,
+    "answers with old numbers": 0,
+}
 
 
 def main():
@@ -172,9 +223,14 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
+                if mode == "half-open" and what in HALF_OPEN:
+                    good = b[what] == HALF_OPEN[what]
+                    differ += not good
+                    print(f"{'ok  ' if good else 'DIFF'} {mode:8} {what}: 7.95 {HALF_OPEN[what]}  port {b[what]}  (7.94 {a[what]})")
+                    continue
                 same = a[what] == b[what]
                 differ += not same
                 print(f"{'ok  ' if same else 'DIFF'} {mode:8} {what}: nmap {a[what]}" + ("" if same else f"  port {b[what]}"))

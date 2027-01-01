@@ -1220,14 +1220,23 @@ narrower *rendering* of the same result.
       first answered, which a long scan delay sets apart. Found in the same
       review. Covered by `the_sequence_facts_are_the_last_rounds` and
       `seq_report_is_a_deterministic_function_of_its_inputs`.
-- [ ] `osscan-probe-ttl-and-ip-id-fixed` (`sys::osscan::os_scan_host`; ports
-      `build_ip_raw`, `tcpip.cc:532-535`, and the `get_random_u16` of
-      `tcpip.cc:690` and `osscan2.cc:2119`) — **the TCP and echo probes of
-      IPv4 OS detection all go out with TTL 64 and IP ID 0x1042**, where 7.94
-      draws a TTL from 37 to 59 and an IP ID for every packet, and `--ttl`
-      does not reach them. The battery is easy to tell by it. (`U1` has a TTL
-      of its own and the ID 0x1042 in 7.94 too.) *Measured* with
-      `ipid_target.py` (`half-open`, `V=1`). Open.
+- [x] `osscan-probe-ttl-and-ip-id-fixed` (`core::osprobe::build::ProbeHeader`,
+      `core::build6::draw_hop_limits`; ports `build_ip_raw`,
+      `tcpip.cc:532-535`, the `get_random_u16` of `tcpip.cc:690` and
+      `osscan2.cc:2119`, and `get_hoplimit`, `FPEngine.cc:1588-1593`) — **the
+      TCP and echo probes of IPv4 OS detection all went out with TTL 64 and IP
+      ID 0x1042, those of IPv6 with hop limit 64, and `--ttl` reached
+      neither.** 7.94 draws a TTL from 37 to 59 for each probe, and an IP ID
+      over IPv4, and `--ttl` sets the TTL of them all. So does the port now.
+      `U1` over IPv4 has a TTL of its own (51 to 64) and the ID 0x1042
+      whatever `--ttl` says, in 7.94 too, and `NS` has hop limit 255.
+      *Measured* for IPv4 with `ipid_target.py`, in every mode and with
+      `--ttl 99` (`ttl`). IPv6 was read and is unit-tested, not measured: no
+      IPv6 where this was done. Tests:
+      `a_header_has_a_ttl_from_37_to_59_or_the_one_asked_for`,
+      `every_tcp_and_icmp_probe_has_the_ttl_and_ip_id_drawn_for_it`,
+      `every_hop_limit_is_drawn_from_37_to_59_or_is_the_one_asked_for`,
+      `ns_uses_hop_limit_255_and_every_other_probe_its_own`.
 - [ ] `osscan-rounds-not-merged` (`cli::run_os_detection`; ports `mergeFPs`,
       `osscan.cc:874`, called by `output.cc:1641` and `osscan2.cc:901`) —
       **the fingerprint printed is the best round's alone; 7.94 prints the
@@ -2367,9 +2376,8 @@ reserved bits (`osprobe_differential.rs`, oracle mode `osprobe`). Fuzzed
 - [x] `osprobe-default-ttl-is-random` (`core::osprobe::build`): **this entry said
       that 7.94's OS probes go out with TTL 255; they do not.** `o.ttl` is `-1` without
       `--ttl`, and `build_ip_raw` turns that into a random TTL from 37 to 59
-      (`tcpip.cc:532-535`), as *measured* on the wire. `ProbeParams::ttl` is a `u8` with
-      no sentinel, so the choice is the driver's; what it sends today is in
-      `osscan-probe-ttl-and-ip-id-fixed`.
+      (`tcpip.cc:532-535`), as *measured* on the wire. The driver draws them
+      (`ProbeParams::headers`); see `osscan-probe-ttl-and-ip-id-fixed`.
 
 ### Response analysis — the TCP option summary
 

@@ -32,7 +32,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nmap_core::osprobe::build::{OsProbe, ProbeParams};
+use nmap_core::osprobe::build::{OsProbe, ProbeHeader, ProbeParams};
 use nmap_core::osprobe::demux::{demux, tcp_timestamp};
 
 /// Little cursor over the fuzzer's bytes — same shape as `osprobe_build`'s, and for the
@@ -87,12 +87,21 @@ fn source_addr(frame: &[u8], eth_included: bool) -> Option<[u8; 4]> {
 
 fuzz_target!(|data: &[u8]| {
     let mut c = Cursor { data, pos: 0 };
+    let udp_ttl;
     let params = ProbeParams {
         src: [c.u8(), c.u8(), c.u8(), c.u8()],
         dst: [c.u8(), c.u8(), c.u8(), c.u8()],
-        ttl: c.u8(),
-        udp_ttl: c.u8(),
-        ip_id: c.u16(),
+        // In the order of the seeds' bytes: TTL, `U1`'s TTL, IP ID.
+        headers: {
+            let ttl = c.u8();
+            udp_ttl = c.u8();
+            let ip_id = c.u16();
+            std::array::from_fn(|i| ProbeHeader {
+                ttl: ttl.wrapping_add(i as u8),
+                ip_id: ip_id.wrapping_add(i as u16),
+            })
+        },
+        udp_ttl,
         tcp_port_base: c.u16(),
         udp_port_base: c.u16(),
         tcp_seq_base: c.u32(),

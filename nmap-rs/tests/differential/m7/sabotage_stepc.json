@@ -5777,5 +5777,113 @@
     "expect": [
       "osprobe::build::tests::a_new_round_has_ports_and_numbers_of_its_own"
     ]
+  },
+  {
+    "name": "osscan-headers: one TTL too few",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "from_be_bytes([t0, t1]) % 23",
+    "new": "from_be_bytes([t0, t1]) % 22",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_header_has_a_ttl_from_37_to_59_or_the_one_asked_for"
+    ]
+  },
+  {
+    "name": "osscan-headers: --ttl ignored",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "ttl: ttl.unwrap_or(spread.saturating_add(37))",
+    "new": "ttl: ttl.map_or(spread.saturating_add(37), |_| spread.saturating_add(37))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_header_has_a_ttl_from_37_to_59_or_the_one_asked_for"
+    ]
+  },
+  {
+    "name": "osscan-headers: every probe has the first's",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "params.headers.get(i).copied()",
+    "new": "params.headers.get(i.min(0)).copied()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::every_tcp_and_icmp_probe_has_the_ttl_and_ip_id_drawn_for_it"
+    ]
+  },
+  {
+    "name": "osscan-headers: a new round keeps them",
+    "file": "crates/core/src/osprobe/build.rs",
+    "old": "            headers: fresh.headers,\n",
+    "new": "            headers: self.headers,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osprobe::build"
+    ],
+    "expect": [
+      "osprobe::build::tests::a_new_round_has_ports_and_numbers_of_its_own"
+    ]
+  },
+  {
+    "name": "osscan-headers: IPv6 --ttl ignored",
+    "file": "crates/core/src/build6.rs",
+    "old": "ttl.unwrap_or(spread.saturating_add(37))",
+    "new": "ttl.map_or(spread.saturating_add(37), |_| spread.saturating_add(37))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "build6"
+    ],
+    "expect": [
+      "build6::tests::every_hop_limit_is_drawn_from_37_to_59_or_is_the_one_asked_for"
+    ]
+  },
+  {
+    "name": "osscan-headers: IPv6 U1 has T2's hop limit",
+    "file": "crates/core/src/build6.rs",
+    "old": "Fp6Probe::U1 => 9,",
+    "new": "Fp6Probe::U1 => 11,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "build6"
+    ],
+    "expect": [
+      "build6::tests::ns_uses_hop_limit_255_and_every_other_probe_its_own"
+    ]
   }
 ]

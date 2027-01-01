@@ -16,9 +16,10 @@ namespace of its own with no other interface up, so nothing can leave the machin
            SYN/ACK, so it answers another SYN from the same port with the old numbers
   bad-ts   as shared, and the SYN/ACKs to OS probes have a timestamp of a wrong length
   reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
+  ttl      as shared, and the tools are given `--ttl 99`
 
 The probes of both tools are compared too: the order in which each kind is first sent
-(`SEQ`, `OPS` and `T1` are one kind here, "SYN").
+(`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs.
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
@@ -60,7 +61,7 @@ class Target(threading.Thread):
         super().__init__(daemon=True)
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
-        self.answered, self.half_open, self.wire = 0, {}, []
+        self.answered, self.half_open, self.wire, self.heads, self.udp = 0, {}, [], [], []
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -92,7 +93,8 @@ class Target(threading.Thread):
         if flags & 4:
             return
         opts = seg[20:(off >> 4) * 4]
-        kind = (dport, flags, len(opts))
+        if len(opts) > 4:
+            self.heads.append((ip[8], ip[4:6]))
         reply = None
         if dport == OPEN and flags & 0x12 == 2:
             # A probe of the port scan has an MSS option at most.
@@ -151,11 +153,13 @@ class Target(threading.Thread):
                 self.tcp(ip, l4)
             elif ip[9] == 1 and l4[0] == 8:
                 self.kinds.append("IE")
+                self.heads.append((ip[8], ip[4:6]))
                 self.wire.append(("IE", l4[4:6], ip[8], ip[4:6]))
                 e = b"\0" + l4[1:2] + b"\0\0" + l4[4:]
                 self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
             elif ip[9] == 17:
                 self.kinds.append("U1")
+                self.udp.append((ip[8], ip[4:6]))
                 self.wire.append(("U1", l4[:2], 51 <= ip[8] <= 64))
                 e = b"\x03\x03\0\0\0\0\0\0" + ip[:28]
                 self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
@@ -166,6 +170,7 @@ def scan(binary, mode, data):
     target = Target(mode)
     target.start()
     cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", "2" if mode == "half-open" else "1", "-oX", "-", TARGET]
+    cmd[1:1] = ["--ttl", "99"] if mode == "ttl" else []
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
     target.stop = True
     target.join()
@@ -186,8 +191,16 @@ def scan(binary, mode, data):
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
+        "TTLs": ttls([h[0] for h in target.heads]),
+        "a new IP ID for each probe": len({h[1] for h in target.heads}) > len(target.heads) // 2,
+        "U1 TTL and IP ID": (all(51 <= u[0] <= 64 for u in target.udp), {u[1].hex() for u in target.udp}),
         **(rounds(target.wire, out) if mode == "half-open" else {}),
-    }, (target.kinds, "TTL, IP ID", [(w[0], w[2], w[3].hex()) for w in target.wire if w[0] in ("IE", "SYN")]), run.stderr
+    }, (target.kinds, "TTL, IP ID", [(h[0], h[1].hex()) for h in target.heads]), run.stderr
+
+
+def ttls(seen):
+    """Random from 37 to 59, or what they are."""
+    return "random" if len(set(seen)) > 3 and all(37 <= t <= 59 for t in seen) else sorted(set(seen))
 
 
 def rounds(wire, out):
@@ -223,7 +236,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:

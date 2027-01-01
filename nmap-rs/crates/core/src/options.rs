@@ -66,6 +66,8 @@ pub struct RunConfig {
     pub show_help: bool,
     /// Positional target expressions, in order (parsed by `core::targets`).
     pub targets: Vec<String>,
+    /// Where on the command line each of [`RunConfig::targets`] was, ascending.
+    target_positions: Vec<usize>,
     /// `-p` port specification (parsed by `core::ports`); `None` ⇒ default ports.
     pub port_spec: Option<String>,
     /// `-6`: treat targets as IPv6.
@@ -209,6 +211,20 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    /// `args`, which this was parsed from, in the order 7.94 records them: the targets
+    /// after every option. `getopt_long_only` (`nmap.cc:653`) moves them there in `argv`
+    /// itself, before `join_quoted` reads it.
+    #[must_use]
+    pub fn args_as_recorded<'a>(&self, args: &'a [String]) -> Vec<&'a str> {
+        let is_target = |i: &usize| self.target_positions.binary_search(i).is_ok();
+        let (targets, options): (Vec<usize>, Vec<usize>) = (0..args.len()).partition(is_target);
+        options
+            .into_iter()
+            .chain(targets)
+            .filter_map(|i| args.get(i).map(String::as_str))
+            .collect()
+    }
+
     /// Whether the interactive output (`LOG_STDOUT`) is discarded. nmap
     /// discards it by pointing `o.nmap_stdout` at the null device, in two
     /// cases: after `-v0` (`nmap.cc:1418`), and when an output option writes
@@ -398,6 +414,7 @@ impl Default for RunConfig {
             show_version: false,
             show_help: false,
             targets: Vec::new(),
+            target_positions: Vec::new(),
             port_spec: None,
             ipv6: false,
             assume_up: false,
@@ -499,8 +516,8 @@ const ALREADY_SATISFIED: &[(&str, &str)] = &[
     (
         "--no-stylesheet",
         "do not reference an XSL stylesheet from the XML output: this port never \
-         emits one. `output::xml` writes the XML declaration and goes straight to \
-         `<nmaprun>` (see `output.rs`), with no `<?xml-stylesheet?>` processing \
+         emits one. `output::xml` writes the XML declaration, a comment with the \
+         command line and `<nmaprun>` (see `output.rs`), with no `<?xml-stylesheet?>` processing \
          instruction anywhere — so there is nothing to suppress. Its opposites, \
          `--stylesheet` and `--webxml`, stay refused: this port cannot emit the \
          reference they ask for.",
@@ -1464,7 +1481,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // parse yet — record it rather than misread it as a target.
             _ if s.starts_with('-') && s.len() > 1 => cfg.unrecognized.push(s.to_string()),
             // Everything else is a target expression.
-            _ => cfg.targets.push(s.to_string()),
+            _ => {
+                cfg.targets.push(s.to_string());
+                cfg.target_positions.push(i);
+            }
         }
         i += 1 + consumed_extra;
         // 7.94 quits at the first option it cannot use, so what a later one
@@ -2439,6 +2459,28 @@ mod tests {
         assert_eq!(cfg(&["-sF", "10.0.0.1"]).scan, ScanKind::Fin);
         assert_eq!(cfg(&["-sN", "10.0.0.1"]).scan, ScanKind::Null);
         assert_eq!(cfg(&["-sX", "10.0.0.1"]).scan, ScanKind::Xmas);
+    }
+
+    /// As 7.94 records them (*measured*): an option's value stays with it, and `-` is a
+    /// target.
+    #[test]
+    fn targets_are_recorded_after_the_options() {
+        for (args, want) in [
+            ("a -sL -n", "-sL -n a"),
+            ("-sL a -n b -oX -", "-sL -n -oX - a b"),
+            (
+                "a --exclude c -sL -p 1-3 - b -n",
+                "--exclude c -sL -p 1-3 -n a - b",
+            ),
+            ("-sL -n a b", "-sL -n a b"),
+            ("-sL -n", "-sL -n"),
+            ("", ""),
+        ] {
+            let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+            let cfg = parse_args(&args);
+            assert!(cfg.unrecognized.is_empty(), "{args:?}");
+            assert_eq!(cfg.args_as_recorded(&args).join(" "), want);
+        }
     }
 
     #[test]

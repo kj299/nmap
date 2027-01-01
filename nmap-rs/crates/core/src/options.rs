@@ -609,7 +609,8 @@ fn apply_v(cfg: &mut RunConfig, rest: &str) {
             cfg.verbose = bump(cfg.verbose);
         }
     } else {
-        cfg.unrecognized.push(format!("-v{rest}"));
+        cfg.invalid
+            .push(format!("Invalid argument to -v: \"{rest}\"."));
     }
 }
 
@@ -630,37 +631,19 @@ fn apply_d(cfg: &mut RunConfig, rest: &str) {
         }
         cfg.reason = true;
     } else {
-        cfg.unrecognized.push(format!("-d{rest}"));
-    }
-}
-
-/// The value for an option that takes an argument, supporting both the attached
-/// (`-p22`) and separate (`-p 22`) forms. Returns the
-/// value and how many *extra* argv entries were consumed (0 or 1).
-///
-/// With no value there, it is empty and still counted, which puts the parser
-/// past the last argument: how [`parse_args`] knows to refuse the option
-/// ([`missing_value`]).
-fn opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
-    let s = &args[i];
-    if s.len() > prefix.len() {
-        (s[prefix.len()..].to_string(), 0) // attached
-    } else if let Some(next) = args.get(i.saturating_add(1)) {
-        (next.clone(), 1) // separate
-    } else {
-        (String::new(), 1) // missing
+        cfg.invalid
+            .push(format!("Invalid argument to -d: \"{rest}\"."));
     }
 }
 
 /// What getopt says of `arg`, an option given last without the value it takes
 /// (*measured* against 7.94, which then quits: `case '?'`, `nmap.cc:653`).
-/// Only a single letter is a short option to it; `-oN` and `-iL` are long.
+/// `-oN` and `-iL` are long options to it.
 fn missing_value(arg: &str) -> String {
-    match arg.strip_prefix('-') {
-        Some(letter) if letter.len() == 1 => {
-            format!("option requires an argument -- '{letter}'")
-        }
-        _ => format!("option '{arg}' requires an argument"),
+    // The letter that wants one is the last of those behind the dash.
+    match arg.chars().last().filter(|_| is_short(arg)) {
+        Some(letter) => format!("option requires an argument -- '{letter}'"),
+        None => format!("option '{arg}' requires an argument"),
     }
 }
 
@@ -687,20 +670,19 @@ fn long_flag<'a>(arg: &str, name: &str, buf: &'a mut String) -> Option<&'a str> 
 }
 
 /// Value of a **long** option, which `getopt_long_only` accepts in four forms:
-/// `--name value`, `--name=value`, `-name value` and `-name=value`.
+/// `--name value`, `--name=value`, `-name value` and `-name=value`. Returns the value
+/// and how many *extra* arguments it took (0 or 1). `args[i]` is `prefix`, with
+/// nothing or `=` behind it ([`long_flag`]).
 ///
-/// [`opt_value`] slices straight after the prefix, which is right for a short
-/// option's attached form (`-p22`) but leaves the `=` on `--exclude=host`.
-/// Stripping it here and not there matters: `-p=80` is a *short* option in C's
-/// getopt string, so its value really is `=80`, and stripping globally would
-/// silently change what `-p=80` scans. Only the attached form is touched — in
-/// the separate form a leading `=` is part of the operand.
+/// With no value there, it is empty and still counted, which puts the parser past the
+/// last argument: how [`parse_args`] knows to refuse the option ([`missing_value`]).
 fn long_opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
-    let (v, adv) = opt_value(args, i, prefix);
-    if adv == 0 {
-        (v.strip_prefix('=').unwrap_or(&v).to_string(), adv)
+    let attached = args[i].strip_prefix(prefix).unwrap_or_default();
+    if let Some(v) = attached.strip_prefix('=') {
+        (v.to_string(), 0)
     } else {
-        (v, adv)
+        let next = args.get(i.saturating_add(1)).cloned();
+        (next.unwrap_or_default(), 1)
     }
 }
 
@@ -888,62 +870,367 @@ fn output_file(invalid: &mut Vec<String>, raw: &str, option: &str) -> Option<Str
     }
 }
 
-/// What is wrong with a known option spelled as getopt does not take it, if that is
-/// what `arg` is. In 7.94's words, except for `-iL`, which it does not refuse.
-///
-/// - `-oNout`: a long option's value is never run on to its name, so this is the old
-///   `-o` with the value `Nout`, which 7.94 refuses (`test_file_name`,
-///   `nmap.cc:501-509`).
-/// - `-iLhosts`: likewise the old `-i`, and the file `Lhosts`. 7.94 reads that file if
-///   there is one. The port has no `-i`, and says what was likely meant.
-/// - `--reason=x`: a value for an option that takes none.
-fn misspelled(arg: &str) -> Option<String> {
-    for name in ["allports", "open", "reason"] {
+/// What getopt says of `arg` if it gives a value to an option that takes none:
+/// `--reason=x`.
+fn unwanted_value(arg: &str) -> Option<String> {
+    ["allports", "open", "reason"].iter().find_map(|name| {
         let mut buf = String::new();
-        if let Some(key) = long_flag(arg, name, &mut buf) {
-            return Some(format!("option '{key}' doesn't allow an argument"));
-        }
-    }
-    if let Some(list) = arg.strip_prefix("-iL") {
-        return Some(format!(
-            "You are using a deprecated option in a dangerous way. Did you mean: -iL {list}"
-        ));
-    }
-    // `-oS` itself is a long option, which the port does not have.
-    let old = arg
-        .strip_prefix("-o")
-        .filter(|v| !matches!(v.split('=').next(), Some("S")))?;
-    crate::logfile::validate(old, "o")
-        .err()
-        .map(|e| e.message())
+        let key = long_flag(arg, name, &mut buf)?;
+        Some(format!("option '{key}' doesn't allow an argument"))
+    })
 }
 
-/// Whether `arg` asks for the version, in the spellings 7.94 takes (*measured*). No
-/// long option starts with a `V`, so `-V` and anything after it is the short option.
+/// Whether `arg` is the long option for the version. The short one is read by
+/// [`read_shorts`].
 fn asks_version(arg: &str) -> bool {
-    arg == "--version" || arg == "-version" || arg.starts_with("-V")
+    arg == "--version" || arg == "-version"
 }
 
-/// Whether `arg` asks for help, in the spellings 7.94 takes (*measured*). After one
-/// dash getopt looks for a long option first, and only then reads the short `-h` with
-/// more letters behind it: `-ho` is `--host-timeout` cut short, and `-h=3` could be
-/// either long option, so neither is help.
+/// Whether `arg` is the long option for help, in the spellings 7.94 takes
+/// (*measured*). `-he` is `--help` cut short, as no other option starts so; `-h` and
+/// what follows it is the short one, unless it is the start of a long name
+/// ([`is_short`]).
 fn asks_help(arg: &str) -> bool {
-    if arg == "--help" {
-        return true;
+    matches!(arg, "--help" | "-help" | "-hel" | "-he")
+}
+
+/// 7.94's long options (`nmap.cc:525-630`), but for a joke one that no short option
+/// shares a letter with. One the port does not have is here all the same: getopt takes
+/// an argument with one dash for a long option first, and only if none starts so for
+/// short ones, so `-ns` is `--nsock-engine` and not `-n -s`.
+const LONG_OPTIONS: &[&str] = &[
+    "version",
+    "verbose",
+    "datadir",
+    "servicedb",
+    "versiondb",
+    "debug",
+    "help",
+    "iflist",
+    "release-memory",
+    "nogcc",
+    "max-os-tries",
+    "max-parallelism",
+    "min-parallelism",
+    "timing",
+    "max-rtt-timeout",
+    "min-rtt-timeout",
+    "initial-rtt-timeout",
+    "excludefile",
+    "exclude",
+    "max-hostgroup",
+    "min-hostgroup",
+    "open",
+    "scanflags",
+    "defeat-rst-ratelimit",
+    "defeat-icmp-ratelimit",
+    "host-timeout",
+    "scan-delay",
+    "max-scan-delay",
+    "max-retries",
+    "oA",
+    "oN",
+    "oM",
+    "oG",
+    "oS",
+    "oH",
+    "oX",
+    "iL",
+    "iR",
+    "sI",
+    "source-port",
+    "randomize-hosts",
+    "nsock-engine",
+    "proxies",
+    "proxy",
+    "discovery-ignore-rst",
+    "osscan-limit",
+    "osscan-guess",
+    "fuzzy",
+    "packet-trace",
+    "version-trace",
+    "data",
+    "data-string",
+    "data-length",
+    "send-eth",
+    "send-ip",
+    "stylesheet",
+    "no-stylesheet",
+    "webxml",
+    "rH",
+    "vv",
+    "ff",
+    "privileged",
+    "unprivileged",
+    "mtu",
+    "append-output",
+    "noninteractive",
+    "spoof-mac",
+    "thc",
+    "badsum",
+    "ttl",
+    "traceroute",
+    "reason",
+    "allports",
+    "version-intensity",
+    "version-light",
+    "version-all",
+    "system-dns",
+    "resolve-all",
+    "unique",
+    "log-errors",
+    "deprecated-xml-osclass",
+    "dns-servers",
+    "port-ratio",
+    "exclude-ports",
+    "top-ports",
+    "script",
+    "script-trace",
+    "script-updatedb",
+    "script-args",
+    "script-args-file",
+    "script-help",
+    "script-timeout",
+    "ip-options",
+    "min-rate",
+    "max-rate",
+    "adler32",
+    "stats-every",
+    "disable-arp-ping",
+    "route-dst",
+    "resume",
+];
+
+/// Whether a short option takes a value (7.94's option string, `nmap.cc:653`).
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    Nothing,
+    /// What is behind it in the same argument, if anything is.
+    Attached,
+    /// What is behind it, or else the next argument.
+    Value,
+}
+
+fn short_option(letter: char) -> Option<Takes> {
+    match letter {
+        '4' | '6' | 'A' | 'F' | 'f' | 'h' | 'I' | 'n' | 'q' | 'R' | 'r' | 'V' => {
+            Some(Takes::Nothing)
+        }
+        'd' | 'O' | 'P' | 's' | 'v' => Some(Takes::Attached),
+        'b' | 'D' | 'e' | 'g' | 'i' | 'M' | 'm' | 'o' | 'p' | 'S' | 'T' => Some(Takes::Value),
+        _ => None,
     }
-    let Some(word) = arg.strip_prefix('-').filter(|w| w.starts_with('h')) else {
+}
+
+/// Whether getopt reads `arg` as short options: one dash, a letter it knows, and not
+/// the name of a long option or the start of one. `-p=80` is not: `p` starts several.
+fn is_short(arg: &str) -> bool {
+    let Some(word) = arg.strip_prefix('-') else {
         return false;
     };
-    let (name, valued) = match word.split_once('=') {
-        Some((name, _)) => (name, true),
-        None => (word, false),
-    };
-    if "help".starts_with(name) {
-        !valued
-    } else {
-        !"host-timeout".starts_with(name)
+    let name = word.split('=').next().unwrap_or_default();
+    word.chars().next().and_then(short_option).is_some()
+        && (word.len() == 1 || !LONG_OPTIONS.iter().any(|long| long.starts_with(name)))
+}
+
+/// What [`parse_args`] has to know of the short options given once it has read all.
+#[derive(Default)]
+struct Given {
+    /// Every scan type, once each, in command-line order.
+    scans: Vec<ScanKind>,
+    /// `-O` itself, as against the OS scan `-A` turns on only as root.
+    explicit_os: bool,
+}
+
+/// How [`read_shorts`] ended.
+enum Shorts {
+    /// With this many further arguments taken (0 or 1).
+    Read(usize),
+    /// At a `-V` or `-h`, which ends the run (`cfg.show_version`, `cfg.show_help`).
+    Answer,
+}
+
+/// Read the short options in `arg` ([`is_short`]) as getopt does: each letter behind
+/// the dash is one, up to the first that takes a value, whose value is all that is
+/// left, or `next`. So `-nvv` is `-n -vv`, and `-nT4` is `-n -T4`.
+///
+/// None of the rest is ever looked up as a long option, and it must not be taken for
+/// one: `-nscript=x` has the scan types `cript=x`, and runs no script.
+///
+/// Stops at the first option that cannot be used, as 7.94 does.
+fn read_shorts(cfg: &mut RunConfig, given: &mut Given, arg: &str, next: Option<&String>) -> Shorts {
+    let complaints = |cfg: &RunConfig| cfg.invalid.len().saturating_add(cfg.unrecognized.len());
+    let before = complaints(cfg);
+    let mut extra = 0;
+    let mut letters = arg.strip_prefix('-').unwrap_or_default().chars();
+    while let Some(letter) = letters.next() {
+        let takes = short_option(letter);
+        let attached = match takes {
+            Some(Takes::Attached | Takes::Value) => {
+                std::mem::replace(&mut letters, "".chars()).as_str()
+            }
+            _ => "",
+        };
+        let value = if takes == Some(Takes::Value) && attached.is_empty() {
+            extra = 1;
+            next.map_or("", String::as_str)
+        } else {
+            attached
+        };
+        match letter {
+            'V' | 'h' => {
+                // Given after an option that failed, it is not reached.
+                if Failed::at(cfg).is_none() {
+                    cfg.show_version = letter == 'V';
+                    cfg.show_help = letter == 'h';
+                }
+                return Shorts::Answer;
+            }
+            '6' => cfg.ipv6 = true,
+            // The aggressive set: OS and version detection, and scripts
+            // (`delayed_options.advanced`, `nmap.cc:1452`). Traceroute is the part
+            // not implemented.
+            'A' => {
+                cfg.os_detection = true;
+                cfg.service_version = true;
+                cfg.script = true;
+            }
+            'd' => apply_d(cfg, value),
+            // Fast scan. C sets `o.fastscan`, which `gettoppts` turns into
+            // `level = 100` when no explicit level was given.
+            'F' => cfg.fast_scan = true,
+            'M' => max_parallelism(cfg, value),
+            // `nmap.cc:1120-1127`.
+            'O' => match value.chars().next() {
+                None | Some('2') => {
+                    cfg.os_detection = true;
+                    given.explicit_os = true;
+                }
+                Some('1') => cfg.invalid.push(
+                    "First-generation OS detection (-O1) is no longer supported. Use -O instead."
+                        .to_string(),
+                ),
+                Some(_) => cfg.invalid.push("Unknown argument to -O.".to_string()),
+            },
+            'P' if value == "n" => cfg.assume_up = true,
+            'P' if value.len() > 1 && !value.starts_with(['S', 'T', 'A', 'U', 'Y', 'B', 'O']) => {
+                cfg.invalid.push(format!("Unknown -P option -P{value}."));
+            }
+            'p' => only_once(
+                &mut cfg.invalid,
+                &mut cfg.port_spec,
+                value.to_string(),
+                "Only 1 -p option allowed, separate multiple ranges with commas.",
+            ),
+            'S' => {
+                cfg.raw_scan_options = true;
+                // 7.94 goes on to say how to give decoys, which the port has not.
+                only_once(
+                    &mut cfg.invalid,
+                    &mut cfg.spoof_source,
+                    value.to_string(),
+                    "You can only use the source option once!",
+                );
+            }
+            's' => read_scan_types(cfg, given, value, arg),
+            'T' => parse_timing_template(cfg, value),
+            'v' => apply_v(cfg, value),
+            // The old `-i FILE`, which the port does not have. 7.94 reads `-iLhosts`
+            // as it, and so the file `Lhosts`, if there is one.
+            'i' if attached.starts_with('L') => cfg.invalid.push(format!(
+                "You are using a deprecated option in a dangerous way. Did you mean: -iL {}",
+                &attached[1..]
+            )),
+            // The old `-o FILE`, which the port does not have either. `-oNout` is it, with
+            // the value `Nout`, and 7.94 refuses that (`test_file_name`,
+            // `nmap.cc:501-509`).
+            'o' => match crate::logfile::validate(value, "o") {
+                Err(e @ crate::logfile::FileNameError::DeprecatedFormatLetter { .. }) => {
+                    cfg.invalid.push(e.message());
+                }
+                _ => unsupported(cfg, letter, attached, arg),
+            },
+            _ if ALREADY_SATISFIED
+                .iter()
+                .any(|(o, _)| o.strip_prefix('-').is_some_and(|o| o.chars().eq([letter]))) => {}
+            _ => unsupported(cfg, letter, attached, arg),
+        }
+        if complaints(cfg) > before {
+            break;
+        }
     }
+    Shorts::Read(extra)
+}
+
+/// Record a short option the port does not have, and the argument it was in if it was
+/// not all of it.
+fn unsupported(cfg: &mut RunConfig, letter: char, value: &str, arg: &str) {
+    let option = format!("-{letter}{value}");
+    cfg.unrecognized.push(if option == arg {
+        option
+    } else {
+        format!("{option} (in {arg})")
+    });
+}
+
+/// The scan types behind an `-s`, one letter each (`nmap.cc:1279-1359`): `-sVC` is
+/// `-sV -sC`. Stops at the first that cannot be used.
+fn read_scan_types(cfg: &mut RunConfig, given: &mut Given, types: &str, arg: &str) {
+    if types.is_empty() {
+        cfg.invalid.push(
+            "An option is required for -s, most common are -sT (tcp scan), -sS (SYN scan), \
+             -sF (FIN scan), -sU (UDP scan) and -sn (Ping scan)"
+                .to_string(),
+        );
+    }
+    for letter in types.chars() {
+        let kind = match letter {
+            'T' => ScanKind::Connect,
+            'S' => ScanKind::Syn,
+            'U' => ScanKind::Udp,
+            'A' => ScanKind::Ack,
+            'W' => ScanKind::Window,
+            'M' => ScanKind::Maimon,
+            'F' => ScanKind::Fin,
+            'N' => ScanKind::Null,
+            'X' => ScanKind::Xmas,
+            'L' => ScanKind::List,
+            'V' => {
+                cfg.service_version = true;
+                continue;
+            }
+            // Scripts on; with no `--script`, the `default` category.
+            'C' => {
+                cfg.script = true;
+                continue;
+            }
+            // 7.94's, which the port does not have.
+            'n' | 'P' | 'B' | 'O' | 'R' | 'Y' | 'Z' => {
+                return unsupported(cfg, 's', letter.encode_utf8(&mut [0; 4]), arg);
+            }
+            _ => {
+                cfg.invalid.push(format!("Scantype {letter} not supported"));
+                return;
+            }
+        };
+        set_scan(cfg, &mut given.scans, kind);
+    }
+}
+
+/// `-M`, or `--max-parallelism`.
+fn max_parallelism(cfg: &mut RunConfig, v: &str) {
+    let n = c_int(atoi(v));
+    if n < 1 {
+        cfg.invalid
+            .push("Argument to -M must be at least 1!".to_string());
+        return;
+    }
+    if n > 900 {
+        cfg.warnings.push(
+            "Warning: Your max-parallelism (-M) option is extraordinarily high, which can hurt reliability".to_string(),
+        );
+    }
+    cfg.max_parallelism = u32::try_from(n).ok();
 }
 
 /// Whether `arg` starts with a dash that is not `-`, as an editor or a web page may
@@ -965,10 +1252,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     let mut cfg = RunConfig::default();
     let mut keybuf = String::new();
     let mut keybuf2 = String::new();
-    // Every scan type given, once each, in command-line order.
-    let mut kinds: Vec<ScanKind> = Vec::new();
-    // `-O` itself, as against the OS scan `-A` turns on only as root.
-    let mut explicit_os = false;
+    let mut given = Given::default();
     // Before any option is read, as in 7.94 (`nmap.cc:632-649`).
     if let Some(i) = args.iter().position(|a| starts_with_another_dash(a)) {
         cfg.invalid.push(format!(
@@ -984,6 +1268,14 @@ pub fn parse_args(args: &[String]) -> RunConfig {
         let complaints = cfg.invalid.len();
         let failed = Failed::at(&cfg);
         match s {
+            // The end of the options: a target after it may start with a dash.
+            "--" => {
+                for (at, target) in args.iter().enumerate().skip(i + 1) {
+                    cfg.targets.push(target.clone());
+                    cfg.target_positions.push(at);
+                }
+                break;
+            }
             // 7.94 prints and exits as it reads either (`nmap.cc:1079-1081`,
             // `:1404-1411`): what follows is not looked at, nor are the checks made
             // after every option. It does not get here past an option it refused.
@@ -994,23 +1286,20 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     return cfg;
                 }
             }
+            _ if is_short(s) => {
+                match read_shorts(&mut cfg, &mut given, s, args.get(i.saturating_add(1))) {
+                    Shorts::Read(extra) => consumed_extra = extra,
+                    Shorts::Answer if failed.is_none() => return cfg,
+                    Shorts::Answer => {}
+                }
+            }
             "--verbose" => cfg.verbose = bump(cfg.verbose),
             // `{"debug", optional_argument, 0, 'd'}` (`nmap.cc:531`): `-d`.
             "--debug" => apply_d(&mut cfg, ""),
-            "-6" => cfg.ipv6 = true,
-            "-Pn" => cfg.assume_up = true,
+            // A long option of its own to getopt, which adds 2 (`nmap.cc:946-949`).
+            "-vv" | "--vv" => apply_v(&mut cfg, "v"),
             // Accepted as a no-op: see ALREADY_SATISFIED.
             _ if ALREADY_SATISFIED.iter().any(|(opt, _)| *opt == s) => {}
-            "-sT" => set_scan(&mut cfg, &mut kinds, ScanKind::Connect),
-            "-sS" => set_scan(&mut cfg, &mut kinds, ScanKind::Syn),
-            "-sU" => set_scan(&mut cfg, &mut kinds, ScanKind::Udp),
-            "-sA" => set_scan(&mut cfg, &mut kinds, ScanKind::Ack),
-            "-sW" => set_scan(&mut cfg, &mut kinds, ScanKind::Window),
-            "-sM" => set_scan(&mut cfg, &mut kinds, ScanKind::Maimon),
-            "-sF" => set_scan(&mut cfg, &mut kinds, ScanKind::Fin),
-            "-sN" => set_scan(&mut cfg, &mut kinds, ScanKind::Null),
-            "-sX" => set_scan(&mut cfg, &mut kinds, ScanKind::Xmas),
-            "-sL" => set_scan(&mut cfg, &mut kinds, ScanKind::List),
             // `--allports` takes no argument. It only widens what `-sV`
             // probes; see the field docs for why it is not related to
             // `--exclude-ports` despite the name.
@@ -1023,9 +1312,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             "--open" | "-open" => cfg.open_only = true,
             "--reason" | "-reason" => cfg.reason = true,
             // ---- port selection (M7.8) ----------------------------------
-            // `-F`: fast scan. C sets `o.fastscan`, which `gettoppts` turns
-            // into `level = 100` when no explicit level was given.
-            "-F" => cfg.fast_scan = true,
             // `--top-ports` and `--port-ratio` write the SAME field in C
             // (`o.topportlevel`), so the last one wins. Mirrored exactly: two
             // separate fields would let both apply and silently invent a
@@ -1075,13 +1361,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
 
             // ---- the -T group (M7.7) ------------------------------------
-            // `-T` takes a required argument, so `-T4` and `-T 4` both parse;
-            // `opt_value` handles the attached and separate spellings alike.
-            _ if s == "-T" || s.starts_with("-T") => {
-                let (v, adv) = opt_value(args, i, "-T");
-                consumed_extra = adv;
-                parse_timing_template(&mut cfg, &v);
-            }
             // `--max-rtt-timeout` before `--max-retries`? No: they share no
             // prefix. But `--max-scan-delay` and `--max-retries` do not either,
             // so these may be ordered freely — unlike --excludefile/--exclude.
@@ -1218,31 +1497,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     cfg.min_parallelism = u32::try_from(n).ok();
                 }
             }
-            // `-M` is the short spelling of --max-parallelism.
-            _ if long_flag(s, "max-parallelism", &mut keybuf).is_some()
-                || s == "-M"
-                || (s.starts_with("-M") && s.len() > 2) =>
-            {
-                let (v, adv) = if s.starts_with("-M") {
-                    opt_value(args, i, "-M")
-                } else {
-                    let key = long_flag(s, "max-parallelism", &mut keybuf2)
-                        .unwrap_or("--max-parallelism");
-                    long_opt_value(args, i, key)
-                };
+            _ if long_flag(s, "max-parallelism", &mut keybuf).is_some() => {
+                let key =
+                    long_flag(s, "max-parallelism", &mut keybuf2).unwrap_or("--max-parallelism");
+                let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
-                let n = c_int(atoi(&v));
-                if n < 1 {
-                    cfg.invalid
-                        .push("Argument to -M must be at least 1!".to_string());
-                } else {
-                    if n > 900 {
-                        cfg.warnings.push(
-                            "Warning: Your max-parallelism (-M) option is extraordinarily high, which can hurt reliability".to_string(),
-                        );
-                    }
-                    cfg.max_parallelism = u32::try_from(n).ok();
-                }
+                max_parallelism(&mut cfg, &v);
             }
             _ if long_flag(s, "max-hostgroup", &mut keybuf).is_some() => {
                 let key = long_flag(s, "max-hostgroup", &mut keybuf2).unwrap_or("--max-hostgroup");
@@ -1293,11 +1553,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     }
                 }
             }
-            "-sV" => cfg.service_version = true,
-            "-O" => {
-                cfg.os_detection = true;
-                explicit_os = true;
-            }
             // nmap accepts both spellings for the same behaviour.
             "--osscan-guess" | "--fuzzy" => cfg.osscan_guess = true,
             "--osscan-limit" => cfg.osscan_limit = true,
@@ -1314,16 +1569,6 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     ),
                 }
             }
-            // `-A` turns on the aggressive set: OS and version detection, and
-            // scripts (`delayed_options.advanced`, `nmap.cc:1452`).
-            // Traceroute is the part not implemented.
-            "-A" => {
-                cfg.os_detection = true;
-                cfg.service_version = true;
-                cfg.script = true;
-            }
-            // `-sC`: scripts on; with no `--script`, the `default` category.
-            "-sC" => cfg.script = true,
             // ---- NSE (M6.4e) --------------------------------------------
             // Matched before any long option that is a prefix of another:
             // `--script` is a prefix of `--script-args`, so the longer names
@@ -1427,23 +1672,11 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     ),
                 }
             }
-            _ if s == "-S" || s.starts_with("-S") && s.len() > 2 => {
-                let (v, adv) = opt_value(args, i, "-S");
-                consumed_extra = adv;
-                cfg.raw_scan_options = true;
-                // 7.94 goes on to say how to give decoys, which the port has not.
-                only_once(
-                    &mut cfg.invalid,
-                    &mut cfg.spoof_source,
-                    v,
-                    "You can only use the source option once!",
-                );
-            }
             // Scope options. These take a value, so they MUST consume it: an
             // unimplemented value-taking option used to leave its argument in
             // argv where the positional handler read it as a target, which is
             // how `--exclude H` got H scanned (M7.0). Now they are implemented,
-            // and `opt_value` consumes the argument in either spelling.
+            // and `long_opt_value` consumes the argument in either spelling.
             _ if long_flag(s, "excludefile", &mut keybuf).is_some() => {
                 let key = long_flag(s, "excludefile", &mut keybuf2).unwrap_or("--excludefile");
                 let (v, adv) = long_opt_value(args, i, key);
@@ -1532,26 +1765,14 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     }
                 }
             }
-            _ if s.starts_with("-p") => {
-                let (v, adv) = opt_value(args, i, "-p");
-                only_once(
-                    &mut cfg.invalid,
-                    &mut cfg.port_spec,
-                    v,
-                    "Only 1 -p option allowed, separate multiple ranges with commas.",
-                );
-                consumed_extra = adv;
-            }
             _ if long_flag(s, "min-rate", &mut keybuf).is_some() => {
                 (cfg.min_rate, consumed_extra) = rate_option(&mut cfg, args, i, "min-rate");
             }
             _ if long_flag(s, "max-rate", &mut keybuf).is_some() => {
                 (cfg.max_rate, consumed_extra) = rate_option(&mut cfg, args, i, "max-rate");
             }
-            _ if s.starts_with("-v") => apply_v(&mut cfg, &s[2..]),
-            _ if s.starts_with("-d") => apply_d(&mut cfg, &s[2..]),
             // Known, and still not usable as spelled.
-            _ if misspelled(s).is_some() => cfg.invalid.extend(misspelled(s)),
+            _ if unwanted_value(s).is_some() => cfg.invalid.extend(unwanted_value(s)),
             // Any other dash-led token longer than "-" is an option we don't
             // parse yet — record it rather than misread it as a target.
             _ if s.starts_with('-') && s.len() > 1 => cfg.unrecognized.push(s.to_string()),
@@ -1574,6 +1795,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // quit at, for not knowing it or for a host group bound it could
             // not use, is what is said.
             cfg.invalid.truncate(complaints);
+            if !matches!(failed, Some(Failed::Unrecognized)) {
+                cfg.unrecognized.clear();
+            }
             if matches!(failed, None | Some(Failed::Invalid)) {
                 cfg.hostgroup_fatal = None;
                 cfg.invalid.push(missing_value(s));
@@ -1590,9 +1814,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     if Failed::at(&cfg).is_some() {
         return cfg;
     }
-    if let Some(msg) = scan_types_error(&kinds) {
+    if let Some(msg) = scan_types_error(&given.scans) {
         cfg.invalid.push(msg);
-    } else if cfg.scan == ScanKind::List && explicit_os {
+    } else if cfg.scan == ScanKind::List && given.explicit_os {
         // `-O` with no port scan: 7.94's `fatal` (`NmapOps.cc:486-487`); the
         // port had listed the hosts and dropped the OS scan. Without root 7.94
         // refuses `-O` earlier, for want of root (`NmapOps.cc:455`). `-A`
@@ -2588,6 +2812,179 @@ mod tests {
         assert!(crossed("5", "inf").is_empty());
     }
 
+    /// The tables are the C's: a name missing from the first would have its start read
+    /// as short options.
+    #[test]
+    fn the_option_tables_are_nmaps() {
+        let c = String::from_utf8_lossy(include_bytes!("../../../../nmap.cc"));
+        let table = c.split("struct option long_options[] = {").nth(1);
+        let table = table.and_then(|t| t.split("{0, 0, 0, 0}").next());
+        let names: Vec<&str> = table
+            .expect("the table")
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("{\"")?.split('"').next())
+            .collect();
+        assert_eq!(names, LONG_OPTIONS);
+        let call = c.split("getopt_long_only(argc, argv, \"").nth(1);
+        let letters = call.and_then(|t| t.split('"').next()).expect("the letters");
+        let mut ours = String::new();
+        for l in ('!'..='~').filter(|l| *l != ':') {
+            ours.push_str(match short_option(l) {
+                Some(Takes::Nothing) => "",
+                Some(Takes::Value) => ":",
+                Some(Takes::Attached) => "::",
+                None => continue,
+            });
+            ours.push(l);
+        }
+        // Each option with its colons, in any order.
+        let split = |s: &str| {
+            let mut v: Vec<String> = Vec::new();
+            for l in s.chars() {
+                match v.last_mut() {
+                    Some(last) if l == ':' => last.push(l),
+                    _ => v.push(l.to_string()),
+                }
+            }
+            v.sort();
+            v
+        };
+        // `ours` has an option's colons before it: reversed, they are behind.
+        assert_eq!(
+            split(letters),
+            split(&ours.chars().rev().collect::<String>())
+        );
+    }
+
+    /// Each *measured* against 7.94: as the same options given one by one.
+    #[test]
+    fn short_options_behind_one_dash_are_read_one_by_one() {
+        for (together, apart) in [
+            (&["-nr"][..], &["-n", "-r"][..]),
+            (&["-nvv"], &["-v", "-v"]),
+            (&["-nvvv"], &["-v3"]),
+            (&["-nv0"], &["-v0"]),
+            (&["-nd2"], &["-d2"]),
+            (&["-nT4"], &["-T4"]),
+            (&["-nT", "4"], &["-T4"]),
+            (&["-nM5"], &["-M", "5"]),
+            (&["-nPn"], &["-Pn"]),
+            (&["-nFp80-"], &["-F", "-p80-"]),
+            (&["-nS", "10.0.0.9", "h"], &["-S10.0.0.9", "h"]),
+            (&["-6An"], &["-6", "-A"]),
+            (&["-nO2"], &["-O"]),
+            (&["-sVC"], &["-sV", "-sC"]),
+            (&["-nsTCV"], &["-sT", "-sC", "-sV"]),
+            (&["-sSS"], &["-sS"]),
+            (&["-sTU"], &["-sT", "-sU"]),
+            (&["-sLT"], &["-sL", "-sT"]),
+            (&["-nV", "-oN"], &["-V"]),
+            (&["-AFh", "-oN"], &["-A", "-F", "-h"]),
+            (&["-vv"], &["-v", "-v"]),
+            (&["--vv"], &["-v", "-v"]),
+        ] {
+            let (t, mut a) = (cfg(together), cfg(apart));
+            a.target_positions.clone_from(&t.target_positions);
+            assert_eq!(t, a, "{together:?}");
+            assert!(t.unrecognized.is_empty(), "{together:?}");
+        }
+    }
+
+    /// Each *measured* to be refused by 7.94, or not in the port.
+    #[test]
+    fn a_short_option_that_cannot_be_used_is_named() {
+        for (arg, says) in [
+            ("-nvn", "Invalid argument to -v: \"n\"."),
+            ("-vV", "Invalid argument to -v: \"V\"."),
+            ("-nversion", "Invalid argument to -v: \"ersion\"."),
+            ("-ndebug", "Invalid argument to -d: \"ebug\"."),
+            ("-nscript=x", "Scantype c not supported"),
+            ("-sTqL", "Scantype q not supported"),
+            ("-Pnn", "Unknown -P option -Pnn."),
+            (
+                "-O1V",
+                "First-generation OS detection (-O1) is no longer supported. Use -O instead.",
+            ),
+            ("-On", "Unknown argument to -O."),
+            (
+                "-noNout",
+                "You are using a deprecated option in a dangerous way. Did you mean: -oN out",
+            ),
+            (
+                "-niLhosts",
+                "You are using a deprecated option in a dangerous way. Did you mean: -iL hosts",
+            ),
+        ] {
+            let c = cfg(&[arg]);
+            assert_eq!(c.invalid, [says], "{arg}");
+            assert!(c.unrecognized.is_empty() && !c.show_version, "{arg}");
+            assert!(c.script_rules.is_empty() && !c.script, "{arg}");
+        }
+        let c = cfg(&["-s"]);
+        assert!(c.invalid[0].starts_with("An option is required for -s"));
+        for (arg, says) in [
+            ("-nfV", "-f (in -nfV)"),
+            ("-nfxV", "-f (in -nfxV)"),
+            ("-nx", "-x (in -nx)"),
+            ("-n-", "-- (in -n-)"),
+            ("-nopen", "-open (in -nopen)"),
+            ("-nreason", "-eason (in -nreason)"),
+            ("-sTn", "-sn (in -sTn)"),
+            ("-sP", "-sP"),
+            ("-eth0", "-eth0"),
+            // The start of a long option, and so none of these.
+            ("-ns", "-ns"),
+            ("-no", "-no"),
+            ("-n=3", "-n=3"),
+            ("-v=2", "-v=2"),
+            ("-po=1", "-po=1"),
+            ("-ver", "-ver"),
+            ("-xn", "-xn"),
+        ] {
+            let c = cfg(&[arg]);
+            assert_eq!(c.unrecognized, [says], "{arg}");
+            assert!(c.invalid.is_empty() && !c.show_version, "{arg}");
+            assert!(!c.open_only && !c.reason, "{arg}");
+        }
+        // The value of one the port does not have is no target.
+        let c = cfg(&["-ne", "eth0", "h"]);
+        assert_eq!(
+            (c.unrecognized.len(), c.targets),
+            (1, vec!["h".to_string()])
+        );
+        for arg in ["-nS", "-FT", "-np", "-ne", "-nvS"] {
+            let c = cfg(&[arg]);
+            let last = &arg[arg.len() - 1..];
+            if arg == "-nvS" {
+                assert_eq!(c.invalid, ["Invalid argument to -v: \"S\"."]);
+                continue;
+            }
+            assert_eq!(
+                c.invalid,
+                [format!("option requires an argument -- '{last}'")],
+                "{arg}"
+            );
+            assert!(c.unrecognized.is_empty(), "{arg}");
+        }
+        // What a failed option stopped is not answered.
+        assert!(!cfg(&["--bogus", "-nV"]).show_version);
+    }
+
+    /// *Measured*. Before it `--` was refused.
+    #[test]
+    fn two_dashes_end_the_options() {
+        let c = cfg(&["a", "-n", "--", "-V", "--", "--open", "b"]);
+        assert_eq!(c.targets, ["a", "-V", "--", "--open", "b"]);
+        assert_eq!(c.target_positions, [0, 3, 4, 5, 6]);
+        assert!(!c.show_version && !c.open_only && c.unrecognized.is_empty());
+        // Not where it is a value.
+        let c = cfg(&["-p", "--", "-F"]);
+        assert_eq!((c.port_spec.as_deref(), c.fast_scan), (Some("--"), true));
+        // The checks made after every option still are.
+        assert_eq!(cfg(&["-sS", "-sT", "--", "h"]).invalid.len(), 1);
+        assert!(cfg(&["-vv", "--", "h"]).reason);
+    }
+
     /// Each *measured* against 7.94, which refuses all of them; the port took the value,
     /// or dropped it.
     #[test]
@@ -2999,15 +3396,17 @@ mod tests {
         }
     }
 
-    /// A short option's attached form must NOT lose a leading `=`: `-p` is in
-    /// C's short-option string, so `-p=80` really does mean the port spec
-    /// `=80` (which then fails to parse) rather than `80`.
+    /// A short option's attached form must NOT lose a leading `=`: `-S=h` is the
+    /// source `=h` to C (which it cannot resolve) rather than `h`. `-p=80` is no
+    /// option at all: several long ones start with a `p` (*measured*).
     #[test]
     fn stripping_equals_is_confined_to_long_options() {
         assert_eq!(
-            cfg(&["-p=80", "127.0.0.1"]).port_spec.as_deref(),
-            Some("=80")
+            cfg(&["-S=10.0.0.9"]).spoof_source.as_deref(),
+            Some("=10.0.0.9")
         );
+        let c = cfg(&["-p=80", "127.0.0.1"]);
+        assert_eq!((c.port_spec, c.unrecognized.len()), (None, 1));
         assert_eq!(
             cfg(&["--exclude=10.0.0.2", "127.0.0.1"]).exclude.as_deref(),
             Some("10.0.0.2")
@@ -3139,8 +3538,7 @@ mod tests {
         }
     }
 
-    /// `-S` must not be confused with the lowercase scan-type flags that
-    /// surround it in the match.
+    /// `-S` must not be confused with the lowercase scan-type flags.
     #[test]
     fn uppercase_s_does_not_collide_with_scan_types() {
         assert_eq!(cfg(&["-sS", "127.0.0.1"]).scan, ScanKind::Syn);
@@ -3176,6 +3574,14 @@ mod tests {
             "-",
         ] {
             let _ = parse_args(&[a.to_string()]);
+        }
+        // Every two, behind a dash, with and without an argument to take.
+        for a in "4AVhndOPsvTopSiLNx1=-:é\u{10FF80} ".chars() {
+            for b in "nVdOPsvTopSiLNx1=-:é\u{10FF80}".chars() {
+                let arg = format!("-{a}{b}");
+                let _ = parse_args(std::slice::from_ref(&arg));
+                let _ = parse_args(&[format!("-n{a}{b}"), arg]);
+            }
         }
     }
 }

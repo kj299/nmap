@@ -36,21 +36,21 @@ fn run(args: &[&str]) -> (String, String, bool) {
 
 /// The options parse, are accepted, and do not disturb an ordinary connect scan.
 ///
-/// They cannot *take effect* here — a connect scan builds no IP header — which
-/// is exactly why the warning below exists. What this asserts is that accepting
-/// them did not break the scan.
+/// `--ttl` and `--badsum` cannot *take effect* here — a connect scan builds no IP
+/// header — which is exactly why the warning below exists. What this asserts is that
+/// accepting them did not break the scan.
 #[test]
 fn the_three_options_are_accepted_and_the_scan_still_runs() {
     for args in [
         &["--ttl", "7", "-sT", "-p", "80", "127.0.0.1"][..],
         &["--badsum", "-sT", "-p", "80", "127.0.0.1"][..],
-        &["-S", "192.0.2.9", "-sT", "-p", "80", "127.0.0.1"][..],
+        &["-S", "127.0.0.1", "-sT", "-p", "80", "127.0.0.1"][..],
         &[
             "--ttl",
             "7",
             "--badsum",
             "-S",
-            "192.0.2.9",
+            "127.0.0.1",
             "-sT",
             "-p",
             "80",
@@ -87,15 +87,16 @@ fn raw_only_options_warn_by_name_on_a_connect_scan() {
         "7",
         "--badsum",
         "-S",
-        "192.0.2.9",
+        "127.0.0.1",
         "-sT",
         "-p",
         "80",
         "127.0.0.1",
     ]);
-    for opt in ["--ttl", "--badsum", "-S"] {
+    for opt in ["--ttl", "--badsum"] {
         assert!(stderr.contains(opt), "{opt} should be named: {stderr}");
     }
+    assert!(!stderr.contains("-S"), "it is honored: {stderr}");
 }
 
 /// An ordinary scan must not draw the warning, or it becomes noise nobody reads.
@@ -132,6 +133,139 @@ fn a_second_source_address_is_refused() {
         stderr.contains("only use the source option"),
         "got: {stderr}"
     );
+}
+
+/// `-S` is where a run's own connections come from: a connect scan's, `-sV`'s and the
+/// scripts', each *measured* against 7.94. It takes an address of this machine's
+/// besides 127.0.0.1, which reaches 127.0.0.1 without leaving it.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_come_from_the_source_address() {
+    let ours = nmap_sys::netif::interfaces()
+        .expect("interfaces")
+        .into_iter()
+        .filter(|i| i.is_up && !i.is_loopback)
+        .find_map(|i| i.primary_ipv4());
+    let Some(source) = ours else {
+        eprintln!("skipping: no address but loopback's");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("nmap-rs-source-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let script = dir.join("source.nse");
+    std::fs::write(
+        &script,
+        r#"local nmap = require "nmap"
+description = "x" author = "x" license = "x" categories = {"safe"}
+portrule = function(host, port) return port.state == "open" end
+action = function(host, port)
+  local tcp, udp = nmap.new_socket(), nmap.new_socket("udp")
+  tcp:connect(host, port)
+  udp:sendto(host, port, "x")
+  tcp:close() udp:close()
+  udp = nmap.new_socket("udp")
+  udp:connect(host, port, "udp")
+  udp:send("y")
+  udp:close()
+  tcp = nmap.new_socket()
+  tcp:connect(host, port, "ssl")
+  tcp:close()
+  return "done"
+end"#,
+    )
+    .expect("script");
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp");
+    let port = tcp.local_addr().expect("addr").port();
+    let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("udp");
+    udp.set_nonblocking(true).expect("nonblocking");
+    let (tx, peers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok((_, from)) = tcp.accept() {
+            let _ = tx.send(from.ip().to_string());
+        }
+    });
+    let (source, port) = (source.to_string(), port.to_string());
+    let (stdout, stderr, ok) = run(&[
+        "-sT",
+        "-Pn",
+        "-n",
+        "-sV",
+        "--version-intensity=0",
+        "--script",
+        script.to_str().expect("utf-8"),
+        "-S",
+        &source,
+        "-p",
+        &port,
+        "127.0.0.1",
+    ]);
+    assert!(ok && stdout.contains("open"), "{stdout}{stderr}");
+    assert!(!stderr.contains("-S"), "{stderr}");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // The scan's, `-sV`'s, and the script's two.
+    let came: Vec<String> = peers.try_iter().collect();
+    assert!(
+        came.len() >= 4 && came.iter().all(|p| *p == source),
+        "{came:?}"
+    );
+    for how in *b"xy" {
+        let mut buf = [0; 9];
+        let (_, from) = udp.recv_from(&mut buf).expect("the script's datagram");
+        assert_eq!((buf[0], from.ip().to_string()), (how, source.clone()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// From an address that is not this machine's, no connection can be made, and the run
+/// does not go on from another, as 7.94 does not.
+#[test]
+fn a_source_that_is_not_ours_connects_to_nothing() {
+    for how in [
+        &["-sT"][..],
+        &["-sT", "-Pn", "-sV"],
+        &["-sS", "-sV"],
+        &["-sS", "-sC"],
+        &["-sS", "-A"],
+    ] {
+        let mut args = how.to_vec();
+        args.extend(["-S", "192.0.2.50", "-p", "80", "127.0.0.1"]);
+        let (stdout, stderr, ok) = run(&args);
+        assert!(
+            !ok && !stdout.contains("Nmap scan report"),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            stderr.contains("cannot connect from 192.0.2.50 (-S)"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// Nor does a raw scan that cannot be done here, and would be a connect scan: it is
+/// refused before the output file is opened. Without privilege: as root, by `setpriv`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fallback_from_a_source_that_is_not_ours_is_refused_before_any_output() {
+    let out = std::env::temp_dir().join(format!("nmap-rs-kept-{}", std::process::id()));
+    std::fs::write(&out, "kept").expect("file");
+    let args = ["-sS", "-Pn", "-n", "-p", "80", "-S", "192.0.2.50", "-oN"];
+    let root = Command::new("id").arg("-u").output().expect("id").stdout == b"0\n";
+    let mut cmd = Command::new(if root { "setpriv" } else { bin() });
+    if root {
+        cmd.args(["--bounding-set=-net_raw", "--inh-caps=-net_raw", bin()]);
+    }
+    let Ok(ran) = cmd.args(args).arg(&out).arg("127.0.0.1").output() else {
+        eprintln!("skipped: root without setpriv");
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(!ran.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("cannot connect from 192.0.2.50 (-S)"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&out).expect("file"), "kept");
+    let _ = std::fs::remove_file(&out);
 }
 
 /// A `-S` that is not an address refuses rather than falling back to the routed

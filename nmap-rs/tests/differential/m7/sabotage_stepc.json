@@ -6745,5 +6745,211 @@
     "expect": [
       "targets::tests::an_ipv4_exclusion_covers_the_ipv6_address_that_stands_for_it"
     ]
+  },
+  {
+    "name": "source: an address that cannot be bound is passed over",
+    "file": "crates/sys/src/net.rs",
+    "old": "            io::Error::other(says)\n        })?;",
+    "new": "            io::Error::other(says)\n        }).ok();",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "net::tests::connections_come_from_the_source_given"
+    ],
+    "expect": [
+      "net::tests::connections_come_from_the_source_given"
+    ]
+  },
+  {
+    "name": "source: -sV's connections are not bound",
+    "file": "crates/sys/src/net.rs",
+    "old": "connect_from(source, addr)).await {",
+    "new": "connect_from(None, addr)).await {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "net::tests::connections_come_from_the_source_given"
+    ],
+    "expect": [
+      "net::tests::connections_come_from_the_source_given"
+    ]
+  },
+  {
+    "name": "source: any address is ours",
+    "file": "crates/sys/src/net.rs",
+    "old": "            .any(|i| i.ipv4.iter().any(|n| n.addr == ip)),",
+    "new": "            .any(|i| i.ipv4.iter().any(|n| n.addr == ip || true)),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "net::tests::a_source_is_one_of_our_own_addresses"
+    ],
+    "expect": [
+      "net::tests::a_source_is_one_of_our_own_addresses"
+    ]
+  },
+  {
+    "name": "source: the connect scan is not given it",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    let source = config.source;",
+    "new": "    let source = None;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "source: -sV is not given it",
+    "file": "crates/cli/src/main.rs",
+    "old": "        source: once.source,\n",
+    "new": "        source: None,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "source: the scripts are not given it",
+    "file": "crates/cli/src/nse.rs",
+    "old": ".from_source(setup.source)",
+    "new": ".from_source(None)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "source: a script's unconnected UDP socket is not bound",
+    "file": "crates/sys/src/nsenet.rs",
+    "old": "self.local(local, v6).unwrap_or_else",
+    "new": "local.unwrap_or_else",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "source: -sV behind a raw scan is not checked",
+    "file": "crates/cli/src/main.rs",
+    "old": "    cfg.service_version\n        || cfg.script\n",
+    "new": "    cfg.script\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "a_source_that_is_not_ours_connects_to_nothing"
+    ],
+    "expect": [
+      "a_source_that_is_not_ours_connects_to_nothing"
+    ]
+  },
+  {
+    "name": "source: a fallback for lack of privilege is not foreseen",
+    "file": "crates/cli/src/main.rs",
+    "old": "            _ => falls_back(),",
+    "new": "            _ => false && falls_back(),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "a_fallback_from_a_source_that_is_not_ours_is_refused_before_any_output"
+    ],
+    "expect": [
+      "a_fallback_from_a_source_that_is_not_ours_is_refused_before_any_output"
+    ]
+  },
+  {
+    "name": "source: a script's TCP and connected UDP sockets are not bound",
+    "file": "crates/sys/src/nsenet.rs",
+    "old": "        timeout: Option<Duration>,\n    ) {\n        self.close(sock);\n        let local = self.local(local, remote.is_ipv6());\n",
+    "new": "        timeout: Option<Duration>,\n    ) {\n        self.close(sock);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "source: a script's TLS sockets are not bound",
+    "file": "crates/sys/src/nsenet.rs",
+    "old": "        sni: Option<Vec<u8>>,\n    ) {\n        self.close(sock);\n        let local = self.local(local, remote.is_ipv6());\n",
+    "new": "        sni: Option<Vec<u8>>,\n    ) {\n        self.close(sock);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "connections_come_from_the_source_address"
+    ],
+    "expect": [
+      "connections_come_from_the_source_address"
+    ]
   }
 ]

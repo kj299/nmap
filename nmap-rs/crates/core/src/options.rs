@@ -117,10 +117,11 @@ pub struct RunConfig {
     pub ttl: Option<u8>,
     /// `--badsum`: send a deliberately wrong L4 checksum.
     pub bad_sum: bool,
-    /// `-S <addr>`: claim this source address on raw probes, as given. One only.
+    /// `-S <addr>`: the source address of raw probes, and where the run's own
+    /// connections are made from, as given. One only.
     pub spoof_source: Option<String>,
-    /// An option that only affects raw packets was given (`--ttl`, `--badsum`,
-    /// `-S`). C tracks the same thing as `delayed_options.raw_scan_options` so it
+    /// An option for raw packets was given (`--ttl`, `--badsum`, `-S`), though a
+    /// connect scan honours `-S` too. C tracks the same thing as `delayed_options.raw_scan_options` so it
     /// can tell the operator when the chosen scan cannot honour them.
     pub raw_scan_options: bool,
     /// `--top-ports N` / `--port-ratio X`: nmap keeps both in ONE field,

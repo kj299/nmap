@@ -59,6 +59,8 @@ pub struct Setup {
     pub version_intensity: i64,
     pub ttl: i64,
     pub ipv6: bool,
+    /// `-S`: the address the scripts' sockets are bound to.
+    pub source: Option<std::net::IpAddr>,
     pub min_parallelism: i64,
     pub max_parallelism: i64,
     pub services: Option<ServiceTable>,
@@ -283,7 +285,9 @@ fn open(setup: Setup) -> Result<Running, String> {
         home: home.as_deref().map(osbytes::bytes),
     };
     let net = ProgressNet::new(
-        TokioNet::new().ok_or_else(|| "could not start the scripts' network".to_string())?,
+        TokioNet::new()
+            .ok_or_else(|| "could not start the scripts' network".to_string())?
+            .from_source(setup.source),
     );
     let last_pass = net.last_pass();
     let mut state = new_state(&StateConfig {

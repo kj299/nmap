@@ -12,6 +12,7 @@
 //!   2. **Never materializes** a huge address set — IPv4 expansion is a lazy
 //!      iterator (a `/0` is 2³² hosts), matching `NetBlockIPv4Ranges::next`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The set of allowed values (0..=255) for one IPv4 octet — the analog of C's
@@ -41,6 +42,18 @@ impl OctetSet {
     /// Values that are set, ascending — the per-octet iteration order.
     fn values(&self) -> Vec<u8> {
         (0u8..=255).filter(|&v| self.bits[usize::from(v)]).collect()
+    }
+
+    /// Runs of consecutive set values, as `(first, last)`, ascending.
+    fn runs(&self) -> Vec<(u8, u8)> {
+        let mut runs: Vec<(u8, u8)> = Vec::new();
+        for v in self.values() {
+            match runs.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(v) => *last = v,
+                _ => runs.push((v, v)),
+            }
+        }
+        runs
     }
 }
 
@@ -81,16 +94,43 @@ impl Ipv4Ranges {
         (0..4).all(|i| self.octets[i].is_set(usize::from(o[i])))
     }
 
-    /// A spec matching exactly one address — used when a hostname exclusion has
-    /// been resolved to concrete addresses.
-    #[must_use]
-    pub fn single(ip: Ipv4Addr) -> Self {
-        let o = ip.octets();
-        let mut octets = [OctetSet::empty(); 4];
-        for i in 0..4 {
-            octets[i].set_range(usize::from(o[i]), usize::from(o[i]));
+    /// The same addresses as inclusive intervals, ascending and disjoint, or
+    /// `None` when there would be more than `max` of them.
+    ///
+    /// Octets that take every value only widen the interval of the octet before
+    /// them, so a CIDR block is one interval and `10.0.0.1-5,9` is two. What is
+    /// left is a run in one octet for each combination of the octets before it:
+    /// `172.16.*.1` is 256.
+    fn intervals(&self, max: usize) -> Option<Vec<(u32, u32)>> {
+        let runs = [0, 1, 2, 3].map(|i: usize| self.octets[i].runs());
+        // The last octet that does not take every value (the first, if all do).
+        let split = (1..4).rev().find(|&i| runs[i] != [(0, 255)]).unwrap_or(0);
+        let mut out = vec![([0u8; 4], [255u8; 4])];
+        for (i, octet_runs) in runs.iter().enumerate().take(split.saturating_add(1)) {
+            let choices: Vec<(u8, u8)> = if i == split {
+                octet_runs.clone()
+            } else {
+                self.octets[i].values().iter().map(|&v| (v, v)).collect()
+            };
+            if out.len().saturating_mul(choices.len()) > max {
+                return None;
+            }
+            out = out
+                .iter()
+                .flat_map(|&(lo, hi)| {
+                    choices.iter().map(move |&(first, last)| {
+                        let (mut lo, mut hi) = (lo, hi);
+                        (lo[i], hi[i]) = (first, last);
+                        (lo, hi)
+                    })
+                })
+                .collect();
         }
-        Self { octets }
+        Some(
+            out.into_iter()
+                .map(|(lo, hi)| (u32::from_be_bytes(lo), u32::from_be_bytes(hi)))
+                .collect(),
+        )
     }
 
     /// [`Ipv4Ranges::iter`], owning what it walks: for a target source that
@@ -248,6 +288,9 @@ pub enum TargetParseError {
     Empty,
     /// A `/mask` that is not a non-negative integer.
     BadNetmask,
+    /// A `/mask` longer than the address, on an exclusion. On a target it is
+    /// one host instead, as in the C.
+    IllegalNetmask,
     /// Looks like IPv6 but IPv6 was not requested (nmap: "use the -6 option").
     Ipv6NotEnabled,
     /// An IPv6 address with a non-`/128` netmask. Milestone 1 does not expand
@@ -642,7 +685,12 @@ pub enum Added {
     /// exclusion that quietly fails to apply scans the host it was meant to
     /// protect — the M7.0 failure exactly — so the caller is forced to either
     /// resolve it or refuse to scan.
-    NeedsResolution(String),
+    NeedsResolution {
+        /// The name, without its netmask.
+        name: String,
+        /// The `/bits` after it, to pass on to [`ExcludeSet::add_addr`].
+        netmask_bits: Option<u32>,
+    },
 }
 
 /// Addresses to leave out of a scan: `--exclude` and `--excludefile` combined.
@@ -651,12 +699,54 @@ pub enum Added {
 /// file *and* the string into the same `exclude_group`), and tests membership
 /// per **expanded address** (`targets.cc:466`), not per spec. This does the same.
 ///
-/// Matching never expands a spec: `--exclude 0.0.0.0/0` is 2³² addresses and is
-/// answered in constant time by testing each octet against its own value set.
+/// Membership is asked once for every address of the scan, so it may not walk
+/// the exclusions: 64,000 of them over 65,536 targets took 38 s when it did. The
+/// addresses are kept as sorted intervals, and `--exclude 0.0.0.0/0` is one of
+/// them, never 2³² addresses. The C keeps a trie, and a list it walks for every
+/// spec with an octet range in it; here only a spec of over
+/// [`MAX_SPEC_INTERVALS`] intervals is walked.
 #[derive(Clone, Debug, Default)]
 pub struct ExcludeSet {
-    v4: Vec<Ipv4Ranges>,
-    v6: Vec<Ipv6Addr>,
+    v4: Intervals,
+    /// Specs too scattered for `v4`, such as `172.16.*.1`. Tried one by one.
+    scattered: Vec<Ipv4Ranges>,
+    v6: BTreeSet<Ipv6Addr>,
+}
+
+/// The most intervals one spec may put in an [`ExcludeSet`]. At the sixteen or
+/// so bytes a map entry takes, they are then no larger than the spec itself,
+/// which is four sets of 256 flags.
+const MAX_SPEC_INTERVALS: usize = 64;
+
+/// IPv4 addresses as inclusive intervals, first to last. No two overlap or
+/// touch, so the one that could hold an address is the last to start at or
+/// before it.
+#[derive(Clone, Debug, Default)]
+struct Intervals(BTreeMap<u32, u32>);
+
+impl Intervals {
+    /// Add `first..=last`, merged with every interval it overlaps or touches.
+    fn insert(&mut self, mut first: u32, mut last: u32) {
+        if let Some((&f, &l)) = self.0.range(..=first).next_back() {
+            if l >= first.saturating_sub(1) {
+                // The loop below meets that one again, and takes in its end.
+                first = f;
+            }
+        }
+        while let Some((&f, &l)) = self.0.range(first..).next() {
+            if f > last.saturating_add(1) {
+                break;
+            }
+            self.0.remove(&f);
+            last = last.max(l);
+        }
+        self.0.insert(first, last);
+    }
+
+    fn contains(&self, addr: u32) -> bool {
+        let before = self.0.range(..=addr).next_back();
+        before.is_some_and(|(_, &last)| addr <= last)
+    }
 }
 
 impl ExcludeSet {
@@ -669,7 +759,7 @@ impl ExcludeSet {
     /// True when nothing has been added, so no filtering need happen.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
+        self.v4.0.is_empty() && self.scattered.is_empty() && self.v6.is_empty()
     }
 
     /// Add one specification. A parse failure is an `Err` the caller must act on
@@ -678,31 +768,65 @@ impl ExcludeSet {
     /// never degrade into "scan it anyway".
     pub fn add(&mut self, spec: &str, want_ipv6: bool) -> Result<Added, TargetParseError> {
         match parse_target(spec, want_ipv6)? {
+            // `parse_target` clamps such a mask to one host, as the C does for a
+            // target. For an exclusion the C quits, and so does the caller.
+            TargetSpec::Ipv4(_) if matches!(split_netmask(spec)?.1, Some(33..)) => {
+                Err(TargetParseError::IllegalNetmask)
+            }
             TargetSpec::Ipv4(ranges) => {
-                self.v4.push(*ranges);
+                match ranges.intervals(MAX_SPEC_INTERVALS) {
+                    Some(all) => all.into_iter().for_each(|(f, l)| self.v4.insert(f, l)),
+                    None => self.scattered.push(*ranges),
+                }
                 Ok(Added::Numeric)
             }
             TargetSpec::Ipv6(ip) => {
-                self.v6.push(ip);
+                self.v6.insert(ip);
                 Ok(Added::Numeric)
             }
-            TargetSpec::Hostname { name, .. } => Ok(Added::NeedsResolution(name)),
+            TargetSpec::Hostname { name, netmask_bits } => {
+                Ok(Added::NeedsResolution { name, netmask_bits })
+            }
         }
     }
 
-    /// Add a single already-resolved address.
-    pub fn add_addr(&mut self, ip: IpAddr) {
+    /// Add an address a name resolved to, or the block of `netmask_bits` around
+    /// it when the name had a netmask. A mask longer than the address is an
+    /// `Err`, and so is an IPv6 block, which the set cannot hold: excluding one
+    /// address of it would leave the rest in the scan.
+    pub fn add_addr(
+        &mut self,
+        ip: IpAddr,
+        netmask_bits: Option<u32>,
+    ) -> Result<(), TargetParseError> {
         match ip {
-            IpAddr::V4(v4) => self.v4.push(Ipv4Ranges::single(v4)),
-            IpAddr::V6(v6) => self.v6.push(v6),
+            IpAddr::V4(v4) => {
+                let host_bits = 32u32
+                    .checked_sub(netmask_bits.unwrap_or(32))
+                    .ok_or(TargetParseError::IllegalNetmask)?;
+                // A shift by 32 is `None`: every bit is the host's.
+                let host = !u32::MAX.checked_shl(host_bits).unwrap_or(0);
+                let addr = u32::from(v4);
+                self.v4.insert(addr & !host, addr | host);
+            }
+            IpAddr::V6(v6) => match netmask_bits {
+                None | Some(128) => {
+                    self.v6.insert(v6);
+                }
+                Some(129..) => return Err(TargetParseError::IllegalNetmask),
+                Some(_) => return Err(TargetParseError::Ipv6RangeUnsupported),
+            },
         }
+        Ok(())
     }
 
     /// Is this address excluded?
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(v4) => self.v4.iter().any(|r| r.contains(v4)),
+            IpAddr::V4(v4) => {
+                self.v4.contains(u32::from(v4)) || self.scattered.iter().any(|r| r.contains(v4))
+            }
             IpAddr::V6(v6) => self.v6.contains(&v6),
         }
     }
@@ -835,35 +959,90 @@ mod tests {
         assert!(set.is_empty());
     }
 
-    /// An out-of-range netmask is NOT an error — it is one host, matching C.
-    ///
-    /// `NetBlock::parse_expr` (`libnetutil/NetBlock.cc:266`) checks
-    /// `bits > 32`, emits "Illegal netmask in ... Assuming /32 (one host)" and
-    /// carries on. Worth pinning explicitly because the instinct is to reject:
-    /// rejecting would make `--exclude 10.0.0.0/33` refuse the scan where C
-    /// runs it, and for an *exclusion* the C behaviour is also the safe one —
-    /// one host is still excluded rather than none.
-    ///
-    /// The port does not yet print C's warning here; the spec is accepted
-    /// silently. That is a missing diagnostic, not a behavioural divergence.
+    /// An out-of-range netmask on a *target* is one host, as C has it:
+    /// `NetBlock::parse_expr` (`libnetutil/NetBlock.cc:266`) checks `bits > 32`,
+    /// says "Assuming /32 (one host)" and carries on. The port does not yet
+    /// print that warning. An exclusion is refused instead; see below.
     #[test]
     fn an_out_of_range_netmask_is_one_host_as_in_c() {
         for spec in ["10.0.0.0/33", "10.0.0.0/999"] {
-            let mut set = ExcludeSet::new();
-            assert_eq!(set.add(spec, false), Ok(Added::Numeric), "{spec}");
-            assert!(set.contains("10.0.0.0".parse().unwrap()), "{spec}");
-            assert!(
-                !set.contains("10.0.0.1".parse().unwrap()),
-                "{spec} must be ONE host"
-            );
+            match parse_target(spec, false) {
+                Ok(TargetSpec::Ipv4(r)) => assert_eq!(r.count(), 1, "{spec}"),
+                other => panic!("{spec}: {other:?}"),
+            }
         }
+    }
+
+    /// 7.94 quits on an exclusion with an illegal netmask
+    /// (`nbase_addrset.c:625,649,690`). Clamped to one host, as a target's is,
+    /// it would leave the rest of the block in the scan.
+    #[test]
+    fn an_exclusion_with_an_illegal_netmask_is_refused() {
+        for spec in [
+            "10.0.0.0/33",
+            "10.0.0.1-2/33",
+            "10.0.0.0/4294967320",
+            "10.0.0.0/99999999999999999999",
+        ] {
+            let mut set = ExcludeSet::new();
+            let got = set.add(spec, false);
+            assert_eq!(got, Err(TargetParseError::IllegalNetmask), "{spec}");
+            assert!(set.is_empty(), "{spec}");
+        }
+        for (spec, v6) in [
+            ("10.0.0.0/32", false),
+            ("10.0.0.0/0", false),
+            ("::1/128", true),
+        ] {
+            let got = ExcludeSet::new().add(spec, v6);
+            assert_eq!(got, Ok(Added::Numeric), "{spec}");
+        }
+    }
+
+    /// The mask written after a name holds for each address of the name.
+    #[test]
+    fn a_resolved_names_netmask_is_applied_or_refused() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut set = ExcludeSet::new();
+        set.add_addr(ip("10.1.2.3"), Some(24)).expect("/24");
+        for inside in ["10.1.2.0", "10.1.2.3", "10.1.2.255"] {
+            assert!(set.contains(ip(inside)), "{inside}");
+        }
+        for outside in ["10.1.1.255", "10.1.3.0"] {
+            assert!(!set.contains(ip(outside)), "{outside}");
+        }
+        set.add_addr(ip("10.9.9.9"), Some(32)).expect("/32");
+        assert!(set.contains(ip("10.9.9.9")) && !set.contains(ip("10.9.9.8")));
+        set.add_addr(ip("10.9.9.9"), Some(0)).expect("/0");
+        assert!(set.contains(ip("255.255.255.255")) && set.contains(ip("0.0.0.0")));
+
+        let mut set = ExcludeSet::new();
+        let v4 = set.add_addr(ip("10.1.2.3"), Some(33));
+        assert_eq!(v4, Err(TargetParseError::IllegalNetmask));
+        let v6 = set.add_addr(ip("::1"), Some(129));
+        assert_eq!(v6, Err(TargetParseError::IllegalNetmask));
+        // A real IPv6 block, which this set cannot hold: refused, not narrowed.
+        let block = set.add_addr(ip("::1"), Some(64));
+        assert_eq!(block, Err(TargetParseError::Ipv6RangeUnsupported));
+        assert!(set.is_empty());
+        set.add_addr(ip("::1"), Some(128)).expect("/128");
+        assert!(set.contains(ip("::1")));
     }
 
     #[test]
     fn a_hostname_exclusion_is_handed_back_not_dropped() {
         let mut set = ExcludeSet::new();
         match set.add("scanme.nmap.org", false) {
-            Ok(Added::NeedsResolution(n)) => assert_eq!(n, "scanme.nmap.org"),
+            Ok(Added::NeedsResolution { name, netmask_bits }) => {
+                assert_eq!((name.as_str(), netmask_bits), ("scanme.nmap.org", None));
+            }
+            other => panic!("expected NeedsResolution, got {other:?}"),
+        }
+        // Nor is the netmask after it.
+        match set.add("scanme.nmap.org/24", false) {
+            Ok(Added::NeedsResolution { name, netmask_bits }) => {
+                assert_eq!((name.as_str(), netmask_bits), ("scanme.nmap.org", Some(24)));
+            }
             other => panic!("expected NeedsResolution, got {other:?}"),
         }
         // It is NOT in the set yet — the caller must resolve it or refuse.
@@ -889,6 +1068,24 @@ mod tests {
         }
     }
 
+    /// An address and then the block it is in, sharing exactly the block's bits:
+    /// 7.94's trie splits there and keeps half the block, so it would scan 127
+    /// of these hosts (DIVERGENCES `exclude-block-after-an-address-in-it`).
+    #[test]
+    fn a_block_after_an_address_in_it_is_excluded_whole() {
+        for specs in [["10.0.0.200", "10.0.0.0/24"], ["10.0.0.0/24", "10.0.0.200"]] {
+            let mut set = ExcludeSet::new();
+            for s in specs {
+                set.add(s, false).expect("parses");
+            }
+            for host in 0..=255 {
+                assert!(set.contains(IpAddr::from([10, 0, 0, host])), "{host}");
+            }
+            assert!(!set.contains("10.0.1.0".parse().unwrap()));
+            assert!(!set.contains("9.255.255.255".parse().unwrap()));
+        }
+    }
+
     /// `--exclude 0.0.0.0/0` is 2³² addresses. Matching must answer without
     /// expanding, or a legitimate "exclude everything" hangs the scanner.
     #[test]
@@ -897,6 +1094,100 @@ mod tests {
         set.add("0.0.0.0/0", false).expect("v4 default route");
         assert!(set.contains("1.2.3.4".parse().unwrap()));
         assert!(set.contains("255.255.255.255".parse().unwrap()));
+    }
+
+    /// A spec's intervals hold its addresses and no other, in order, and no
+    /// more of them than asked for.
+    #[test]
+    fn a_specs_intervals_are_its_addresses() {
+        let ivs = |s: &str, max| match parse_target(s, false).expect("parses") {
+            TargetSpec::Ipv4(r) => r.intervals(max).map(|v| {
+                let show = |a| Ipv4Addr::from(a).to_string();
+                v.into_iter()
+                    .map(|(f, l)| (show(f), show(l)))
+                    .collect::<Vec<_>>()
+            }),
+            other => panic!("{other:?}"),
+        };
+        let one = |f: &str, l: &str| Some(vec![(f.to_string(), l.to_string())]);
+        assert_eq!(ivs("10.1.2.3", 1), one("10.1.2.3", "10.1.2.3"));
+        assert_eq!(ivs("10.1.2.3/20", 1), one("10.1.0.0", "10.1.15.255"));
+        assert_eq!(ivs("0.0.0.0/0", 1), one("0.0.0.0", "255.255.255.255"));
+        assert_eq!(ivs("128-255.*.*.*", 1), one("128.0.0.0", "255.255.255.255"));
+        assert_eq!(ivs("10.0-3.*.*", 1), one("10.0.0.0", "10.3.255.255"));
+        assert_eq!(ivs("10.0.0.1-5,9", 1), None);
+        assert_eq!(ivs("10.0.0.1-5,9", 2).expect("two").len(), 2);
+        assert_eq!(ivs("172.16.*.1", 255), None);
+        assert_eq!(ivs("172.16.*.1", 256).expect("256").len(), 256);
+    }
+
+    /// Intervals that overlap, touch or contain one another become one, in
+    /// whatever order they come, and the ends of the address space hold.
+    #[test]
+    fn intervals_merge_in_any_order() {
+        let built = |parts: &[(u32, u32)]| {
+            let mut set = Intervals::default();
+            parts.iter().for_each(|&(f, l)| set.insert(f, l));
+            set.0.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(built(&[(5, 6), (1, 2), (3, 4)]), [(1, 6)]);
+        assert_eq!(built(&[(1, 2), (4, 5)]), [(1, 2), (4, 5)]);
+        assert_eq!(built(&[(1, 2), (4, 5), (8, 9), (0, 20)]), [(0, 20)]);
+        assert_eq!(built(&[(0, 20), (4, 5)]), [(0, 20)]);
+        assert_eq!(built(&[(0, 5), (3, 9)]), [(0, 9)]);
+        let max = u32::MAX;
+        assert_eq!(built(&[(max, max), (0, 0)]), [(0, 0), (max, max)]);
+        assert_eq!(built(&[(max, max), (0, max - 1)]), [(0, max)]);
+    }
+
+    /// The set answers as its specs do when each is asked in turn, which is
+    /// what it did before it kept intervals.
+    #[test]
+    fn the_set_agrees_with_its_specs_asked_one_by_one() {
+        let mut rng: u64 = 0xe8c1;
+        let mut next = |n: u64| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 33) % n
+        };
+        let (mut inside, mut outside, mut scattered) = (0u32, 0u32, 0usize);
+        for _ in 0..400 {
+            let mut set = ExcludeSet::new();
+            let mut specs = Vec::new();
+            for _ in 0..next(12) {
+                // Few values to an octet, so that specs meet; both ends of it.
+                let mut octet = || match next(12) {
+                    0 => "*".to_string(),
+                    1 => "0-127".to_string(),
+                    2 => "1,3-4,254-".to_string(),
+                    3 | 4 => format!("{}-{}", next(3), next(3) + 3),
+                    5 | 6 => "255".to_string(),
+                    _ => next(4).to_string(),
+                };
+                let mut spec = [octet(), octet(), octet(), octet()].join(".");
+                if next(3) == 0 {
+                    spec = format!("{spec}/{}", next(33));
+                }
+                assert_eq!(set.add(&spec, false), Ok(Added::Numeric), "{spec}");
+                match parse_target(&spec, false) {
+                    Ok(TargetSpec::Ipv4(r)) => specs.push((spec, *r)),
+                    other => panic!("{spec}: {other:?}"),
+                }
+            }
+            scattered += set.scattered.len();
+            for _ in 0..300 {
+                let mut b = || {
+                    let i = usize::try_from(next(12)).expect("under 12");
+                    [0, 1, 2, 3, 4, 5, 6, 127, 128, 253, 254, 255][i]
+                };
+                let ip = Ipv4Addr::new(b(), b(), b(), b());
+                let want = specs.iter().any(|(_, r)| r.contains(ip));
+                *(if want { &mut inside } else { &mut outside }) += 1;
+                let names: Vec<_> = specs.iter().map(|(s, _)| s).collect();
+                assert_eq!(set.contains(IpAddr::V4(ip)), want, "{ip} in {names:?}");
+            }
+        }
+        // Each side of the answer, and the list beside the intervals, was met.
+        assert!(inside > 10_000 && outside > 10_000 && scattered > 100);
     }
 
     #[test]
@@ -913,7 +1204,7 @@ mod tests {
     #[test]
     fn a_resolved_address_can_be_added_directly() {
         let mut set = ExcludeSet::new();
-        set.add_addr("10.1.2.3".parse().unwrap());
+        set.add_addr("10.1.2.3".parse().unwrap(), None).unwrap();
         assert!(set.contains("10.1.2.3".parse().unwrap()));
         assert!(!set.contains("10.1.2.4".parse().unwrap()));
     }

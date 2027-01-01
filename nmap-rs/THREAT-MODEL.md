@@ -291,14 +291,15 @@ with a build without `pcap`, times above start-up.
 | ports of one target | `-p 1-N` | 1 | under 64 MiB | `tests/differential/scale_gate.sh` | n^0.92 to 32,767; 32 MiB at 65,535 |
 | items of a `-p` list | `-p N,N,...` | 1 | under 64 MiB | the same | n^0.70 |
 | lines of an `-iL` file | `-iL FILE` | 1 | under 64 MiB | the same | n^0.86 |
-| lines of an `--excludefile`, targets fixed | `--excludefile FILE` | 1 | n^1 | the same | 273 MiB at 256,000 |
+| lines of an `--excludefile`, with as many targets | `--excludefile FILE`, `127.128.0.0/N` | 1 | under 64 MiB | the same | n^0.9; 0.9 s, 17 MiB at 65,536 of each |
 | hosts of one group | `--min-hostgroup N` | **2** | n^1 | the same | n^1.99, 1.4 s at 16,384 |
 
-- **Exclusions and targets multiply.** `ExcludeSet::contains` walks the whole
-  list for each address, where nmap's `nbase_addrset.c` keeps a trie. 64,000
-  exclusions over 65,536 targets took 38 s, nearly all of it that walk. The
-  operator writes both lists, so this is a cost and not an attack; it is open
-  work in `BACKLOG.md`.
+- **Exclusions are looked up, not walked**, so they no longer multiply with the
+  targets: 64,000 of them over 65,536 targets take 0.9 s, where the walk took
+  134 s on the same machine. The exception is a spec that leaves over 64
+  separate intervals, such as `172.16.*.1`. Those are tried one by one for each
+  target, as 7.94 tries every range. The operator writes both lists, so this is
+  a cost and not an attack (`BACKLOG.md`).
 - **One group is quadratic**, as LESSONS #059 found: the connect engine walks
   every host of its group on each completion. A run is linear because groups
   hold at most 1,024 hosts unless `--min-hostgroup` asks for more.

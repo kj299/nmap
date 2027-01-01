@@ -3754,12 +3754,9 @@ removed: that one was theatre, this one is unobservable.
       `parse_target` does the same clamping and prints nothing, so
       `10.0.0.0/33` and `10.0.0.0/999` are accepted as a single address with no
       diagnostic. The *behaviour* matches; only the warning is missing.
-      Pre-existing (the clamp has been there since M1) but newly worth
-      recording, because M7.4 routes `--exclude` through the same parser: an
-      operator who writes `--exclude 10.0.0.0/33` meaning a /24 gets one host
-      excluded and no hint that their mask was nonsense. Pinned as behaviour by
-      `an_out_of_range_netmask_is_one_host_as_in_c`, which also documents the
-      missing warning so it is not mistaken for a behavioural divergence.
+      Pinned as behaviour by `an_out_of_range_netmask_is_one_host_as_in_c`.
+      For an *exclusion* 7.94 quits instead, and so does the port; see
+      `exclude-netmask-clamped-or-dropped`.
       *(Open: needs a warning channel out of `parse_target`, which currently
       returns `Ok` with no way to say "accepted, but".)*
 
@@ -4233,6 +4230,39 @@ removed: that one was theatre, this one is unobservable.
       exclusion 7.94 would have refused to run without. Now it reads the file
       `-`, and refuses when there is none (*measured* both ways; a test).
       `-iL -` still reads stdin, as 7.94's does (`nmap.cc:1096-1097`).
+
+- [x] `exclude-netmask-clamped-or-dropped` (`core::targets::ExcludeSet`,
+      `cli::build_excludes`; ports `addrset_add_spec`) — **two netmasks the port
+      got wrong, each time scanning hosts 7.94 leaves alone.** Fixed 2027-01-01.
+      `--exclude 10.0.0.0/33` excluded one host; 7.94 says "Illegal netmask" and
+      quits (`nbase_addrset.c:625,649,690`), and now the port refuses to scan.
+      And a netmask after a name was dropped: `--exclude localhost/24` excluded
+      127.0.0.1 alone, where 7.94 excludes the block. Now the block goes.
+      An IPv6 block after a name is refused, as one after an address is: the set
+      holds single IPv6 addresses. Each *measured* against 7.94 with `-sL`.
+      Pinned by `an_exclusion_with_an_illegal_netmask_is_refused`,
+      `a_resolved_names_netmask_is_applied_or_refused`,
+      `an_exclusion_that_cannot_be_applied_refuses_to_scan` and
+      `an_excluded_names_netmask_covers_its_block`.
+
+- [ ] `target-name-netmask-dropped` (`cli::targets::prepare`; ports
+      `NetBlockHostname`) — **`localhost/30` as a target is one host.** 7.94
+      scans the block around the address. The port parses the netmask and does
+      not use it, and says nothing. It scans less than was asked, never more.
+
+- [x] `exclude-block-after-an-address-in-it` (`core::targets::ExcludeSet`;
+      ports `nbase/nbase_addrset.c`) — **7.94 scans hosts it was told to leave
+      out; the port does not.** `--exclude 10.0.0.200,10.0.0.0/24` leaves 127 of
+      the 256 hosts in the scan (*measured* against 7.94 with `-sL`). The other
+      order excludes all of them. When a block is added after an address in it,
+      and the two share exactly the block's bits, `trie_split` should drop the
+      address's node for the block (`nbase_addrset.c:302`) but tests `>` where
+      it needs `>=`. It splits the node instead, and the half with the address
+      keeps matching that address alone. This tree's copy has the same code. The
+      port keeps merged intervals, so the order cannot matter. Found by 400
+      random lists given to both with `-sL`: 4 differed, each of them this.
+      Pinned by `a_block_after_an_address_in_it_is_excluded_whole`. Not reported
+      upstream.
 
 - [x] `target-list-file-read-whole` (`cli`, M7 cutover step b) — **`-iL`'s file
       is read as the target list is checked, and no further than the cap.** 7.94

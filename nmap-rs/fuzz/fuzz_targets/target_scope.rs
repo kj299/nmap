@@ -106,13 +106,19 @@ fuzz_target!(|data: &[u8]| {
 
     let mut set = ExcludeSet::new();
     let mut added_any = false;
+    let mut ranges = Vec::new();
     for spec in exclude_specs(exclude_text) {
         match set.add(spec, false) {
-            Ok(Added::Numeric) => added_any = true,
+            Ok(Added::Numeric) => {
+                added_any = true;
+                if let Ok(nmap_core::TargetSpec::Ipv4(r)) = nmap_core::parse_target(spec, false) {
+                    ranges.push(r);
+                }
+            }
             // A name is handed back for the caller to resolve, never stored.
             // The CLI refuses the scan if it cannot resolve it; here we only
             // check the contract that it did not silently enter the set.
-            Ok(Added::NeedsResolution(_)) => {}
+            Ok(Added::NeedsResolution { .. }) => {}
             Err(_) => {}
         }
     }
@@ -152,6 +158,13 @@ fuzz_target!(|data: &[u8]| {
     // which survived is excluded. This is the property the M7.0 bug violated,
     // stated in the one place a fuzzer can attack it from every direction.
     if let Ok(specs) = &first {
+        // The set keeps merged intervals. Each spec asked by itself, octet by
+        // octet, is a second way to the answer: a survivor one of them holds is
+        // a host the operator excluded and the scan reaches.
+        let excluded = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) => ranges.iter().any(|r| r.contains(v4)),
+            IpAddr::V6(_) => false,
+        };
         let mut survivors: Vec<IpAddr> = Vec::new();
         for spec in specs.iter().take(64) {
             if let Ok(nmap_core::TargetSpec::Ipv4(ranges)) = nmap_core::parse_target(spec, false) {
@@ -161,7 +174,17 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        survivors.retain(|ip| !set.contains(*ip));
+        survivors.retain(|ip| {
+            let out = set.contains(*ip);
+            assert_eq!(out, excluded(*ip), "{ip}: the set and its specs disagree");
+            !out
+        });
+        // The ends of every spec as well, where a wrong merge would show.
+        for r in ranges.iter().take(64) {
+            for ip in r.iter().take(4).map(IpAddr::V4) {
+                assert!(set.contains(ip), "{ip} is in a spec and not in the set");
+            }
+        }
         for ip in survivors {
             assert!(
                 !set.contains(ip),

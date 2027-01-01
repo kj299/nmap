@@ -62,6 +62,9 @@ it is instrumented to count. Wall clock and RSS count everything.
    has no exponent, so give it a ceiling (`--max-rss-mb`). Three or more sizes
    and a bound are required; `--measure` prints the growth and judges nothing
    (LESSONS #060). One run scales one axis: bytes, targets and ports are three.
+   Two sizes that one step compares with each other, such as an exclusion list
+   and the targets, are scaled together: with either fixed, their product reads
+   as linear (LESSONS #064).
    Have nothing else alive that the command also reads, or every size pays for
    it and the curve is flat. Commit each check as a test or a CI step. A scale check
    that only ever ran once is a measurement, not a gate.

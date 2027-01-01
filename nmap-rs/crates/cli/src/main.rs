@@ -21,7 +21,7 @@ use nmap_core::probedb::ProbeDb;
 use nmap_core::servicescan::VersionResult;
 use nmap_core::{
     exclude_specs, host_specs, parse_args, parse_port_spec, Added, ExcludeSet, ScanMeta,
-    ScanResults, ServiceTable, TimingParams, TimingTemplate,
+    ScanResults, ServiceTable, TargetParseError, TimingParams, TimingTemplate,
 };
 mod nse;
 mod targets;
@@ -1807,16 +1807,23 @@ fn open_host_list(
 /// M7.0 found and this milestone exists to close.
 async fn build_excludes(cfg: &RunConfig) -> Result<ExcludeSet, String> {
     let mut set = ExcludeSet::new();
-    let mut pending_names: Vec<String> = Vec::new();
+    let mut pending_names: Vec<(String, Option<u32>)> = Vec::new();
 
-    let add = |set: &mut ExcludeSet, spec: &str, names: &mut Vec<String>| -> Result<(), String> {
+    let bad = |spec: &str, e: TargetParseError| match e {
+        // The C's words (`nbase_addrset.c:650`).
+        TargetParseError::IllegalNetmask => format!(
+            "Illegal netmask in \"{spec}\". Must be between 0 and 32, or 128 for an IPv6 address."
+        ),
+        e => format!("bad exclusion \"{spec}\": {e:?}"),
+    };
+    let add = |set: &mut ExcludeSet, spec: &str, names: &mut Vec<_>| -> Result<(), String> {
         match set.add(spec, cfg.ipv6) {
             Ok(Added::Numeric) => Ok(()),
-            Ok(Added::NeedsResolution(n)) => {
-                names.push(n);
+            Ok(Added::NeedsResolution { name, netmask_bits }) => {
+                names.push((name, netmask_bits));
                 Ok(())
             }
-            Err(e) => Err(format!("bad exclusion \"{spec}\": {e:?}")),
+            Err(e) => Err(bad(spec, e)),
         }
     };
 
@@ -1836,11 +1843,23 @@ async fn build_excludes(cfg: &RunConfig) -> Result<ExcludeSet, String> {
     // A named exclusion has to become addresses before it can exclude anything.
     // C resolves these too (`load_exclude_file` runs them through
     // `nmap_mass_dns`). A name we cannot resolve is an error, not a warning.
-    for name in pending_names {
+    //
+    // A netmask after the name is for addresses of the family being scanned, the
+    // only ones the C looks up. Those of the other are excluded one by one.
+    for (name, netmask_bits) in pending_names {
         match resolve_host(&name).await {
             Ok(ips) if !ips.is_empty() => {
+                if netmask_bits.is_some() && !ips.iter().any(|ip| ip.is_ipv6() == cfg.ipv6) {
+                    return Err(format!(
+                        "excluded name \"{name}\" has no address its netmask is for"
+                    ));
+                }
                 for ip in ips {
-                    set.add_addr(ip);
+                    let bits = netmask_bits.filter(|_| ip.is_ipv6() == cfg.ipv6);
+                    set.add_addr(ip, bits).map_err(|e| {
+                        let bits = netmask_bits.map_or(String::new(), |b| format!("/{b}"));
+                        bad(&format!("{name}{bits}"), e)
+                    })?;
                 }
             }
             Ok(_) => return Err(format!("excluded name \"{name}\" resolved to no addresses")),

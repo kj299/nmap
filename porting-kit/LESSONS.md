@@ -2003,6 +2003,22 @@ reports, and four retrospective audits (history, harnesses, step e, consistency)
   `harnesses/threat-model/check_threat_model.py`; `CLAUDE.md`; `Makefile`;
   `harnesses/ci/porting-ci.template.yml`; the audit and kickoff skills.
 
+## 064. A gate that held one of two sizes still passed their product
+
+- **Date:** 2027-01-01
+- **Codebase:** nmap-rs's `--exclude` lookup and its scaling gate
+- **What happened:** #060's gate scaled the lines of an `--excludefile` against
+  2,048 targets, and the targets with no exclusions. Each read as linear and
+  passed, while 64,000 of one over 65,536 of the other took 134 s. Scaled
+  together they read as the quadratic they are.
+  Replacing the lookup also gave it a first comparison with the C on whole
+  lists: 400 random ones through `-sL`. 4 differed, and the C was wrong in each.
+  After `10.0.0.200`, adding `10.0.0.0/24` excludes half the block. The one
+  exclusion case in the matrix had a single address and could not have shown it.
+- **Kit change:** the scaling procedure says to scale together two sizes that one
+  step compares. nmap-rs's gate does so.
+- **Section amended:** `RESOURCE-BOUNDS.md`.
+
 ## Meta — M6.6's gates were green and its reviews were not
 
 Every automated gate passed at every step commit, and every review found defects.

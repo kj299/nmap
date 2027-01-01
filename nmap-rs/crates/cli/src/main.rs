@@ -36,8 +36,9 @@ const DEFAULT_TOP_PORTS: usize = 1000;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut cfg = parse_args(&args);
+    let command: Vec<String> = std::env::args().collect();
+    let args = command.get(1..).unwrap_or_default();
+    let mut cfg = parse_args(args);
     nmap_core::log::init(cfg.verbose, cfg.debugging);
     nmap_core::debug!(1, "parsed config: {cfg:?}");
 
@@ -354,7 +355,9 @@ async fn main() -> ExitCode {
     let template = cfg.timing_template.unwrap_or(TimingTemplate::Normal);
     let max_par = timing.max_parallelism as usize;
 
-    let args_line = args.join(" ");
+    let mut recorded: Vec<&str> = command.first().map(String::as_str).into_iter().collect();
+    recorded.extend(cfg.args_as_recorded(args));
+    let args_line = nmap_core::output::join_quoted(&recorded);
     let mut meta = ScanMeta {
         scanner: "nmap-rs",
         version: env!("CARGO_PKG_VERSION"),

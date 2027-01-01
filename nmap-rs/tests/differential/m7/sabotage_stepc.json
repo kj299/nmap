@@ -5976,5 +5976,95 @@
     "expect": [
       "output::tests::control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute"
     ]
+  },
+  {
+    "name": "command line: a vertical tab is not white space",
+    "file": "crates/core/src/output.rs",
+    "old": "[' ', '\\t', '\\n', '\\x0b', '\\x0c', '\\r']",
+    "new": "[' ', '\\t', '\\n', '\\x0c', '\\r']",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_command_line_is_quoted_as_the_c_quotes_it"
+    ]
+  },
+  {
+    "name": "command line: backslashes as they are",
+    "file": "crates/core/src/output.rs",
+    "old": ".replace('\\\\', \"\\\\\\\\\")",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::a_command_line_is_quoted_as_the_c_quotes_it"
+    ]
+  },
+  {
+    "name": "command line: the XML comment is not escaped",
+    "file": "crates/core/src/output.rs",
+    "old": "\"<!--{}-->\", xml_escape(&initiated)",
+    "new": "\"<!--{}-->\", initiated",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::the_command_line_opens_the_xml_and_the_grepable_report"
+    ]
+  },
+  {
+    "name": "command line: without the program",
+    "file": "crates/cli/src/main.rs",
+    "old": "    recorded.extend(cfg.args_as_recorded(args));\n",
+    "new": "    recorded.extend(cfg.args_as_recorded(args));\n    recorded.remove(0);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "output_all",
+      "--no-fail-fast"
+    ],
+    "expect": [
+      "the_command_line_is_recorded_with_the_program_and_quotes"
+    ]
+  },
+  {
+    "name": "command line: the targets where they were typed",
+    "file": "crates/core/src/options.rs",
+    "old": "let is_target = |i: &usize| self.target_positions.binary_search(i).is_ok();",
+    "new": "let is_target = |i: &usize| *i > args.len() && self.target_positions.binary_search(i).is_ok();",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "options::tests"
+    ],
+    "expect": [
+      "options::tests::targets_are_recorded_after_the_options"
+    ]
   }
 ]

@@ -79,7 +79,11 @@ fuzz_target!(|data: &[u8]| {
         udp_port_base: c.u16(),
         tcp_seq_base: c.u32(),
         tcp_acks: acks,
-        hop_limit: c.u8(),
+        hop_limits: {
+            // One byte, as the seeds have it.
+            let first = c.u8();
+            std::array::from_fn(|i| first.wrapping_add(i as u8))
+        },
         icmp_seq: c.u16(),
         directly_connected: c.u8() & 1 == 0,
     };
@@ -99,7 +103,7 @@ fuzz_target!(|data: &[u8]| {
         if probe.id == Fp6Probe::Ns {
             assert_eq!(hlim, 255, "NS must use hop limit 255");
         } else {
-            assert_eq!(hlim, params.hop_limit, "{:?} wrong hop limit", probe.id);
+            assert_eq!(hlim, params.hop_limits[rank(probe.id)], "{:?} wrong hop limit", probe.id);
         }
 
         // Strictly increasing rank: nmap's order, no duplicates.

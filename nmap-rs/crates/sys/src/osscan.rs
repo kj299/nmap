@@ -507,6 +507,9 @@ pub struct OsScanRules {
     pub submission: SubmissionInputs,
     /// What we know of the host's distance ourselves.
     pub host: HostFacts,
+    /// `--ttl`, for the TCP and ICMP probes; `U1` keeps its own. [`os_scan_host`] gives it to
+    /// the probes, and [`scan_host_rounds`] takes them as they are.
+    pub ttl: Option<u8>,
 }
 
 /// Run OS detection against one host, retrying until it matches or the tries run out.
@@ -620,7 +623,7 @@ pub async fn os_scan_host(
     use crate::capture::pcap_source::PcapSource;
     use crate::rawio::RawIpv4Sender;
     use crate::route::route_for;
-    use nmap_core::osprobe::build::{port_base, udp_ttl_at};
+    use nmap_core::osprobe::build::{port_base, udp_ttl_at, ProbeHeader};
     use nmap_core::osscan::select_probe_ports;
 
     let mut sender = RawIpv4Sender::new()?;
@@ -641,14 +644,14 @@ pub async fn os_scan_host(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
         ),
+        headers: std::array::from_fn(|_| ProbeHeader::draw(rand_u32(), rules.ttl)),
     };
     let first = fresh();
     let params = ProbeParams {
         src: route.src.octets(),
         dst: target.octets(),
-        ttl: 64,
+        headers: first.headers,
         udp_ttl: first.udp_ttl,
-        ip_id: 0x1042,
         tcp_port_base: port_base(rand_u32()),
         udp_port_base: port_base(rand_u32()),
         tcp_seq_base: first.tcp_seq_base,
@@ -708,7 +711,7 @@ mod tests {
     use super::*;
     use crate::rawio::MockSender;
     use nmap_core::osdb::model::TestId;
-    use nmap_core::osprobe::build::ICMP_ECHO_SEQ;
+    use nmap_core::osprobe::build::{ProbeHeader, ICMP_ECHO_SEQ, PROBE_COUNT};
     use std::io;
     use std::sync::{Arc, Mutex};
 
@@ -716,9 +719,11 @@ mod tests {
         ProbeParams {
             src: [10, 0, 0, 1],
             dst: [10, 0, 0, 2],
-            ttl: 64,
+            headers: [ProbeHeader {
+                ttl: 64,
+                ip_id: 0x1111,
+            }; PROBE_COUNT],
             udp_ttl: 57,
-            ip_id: 0x1111,
             tcp_port_base: 40000,
             udp_port_base: 44444,
             tcp_seq_base: 0x1000_0000,
@@ -738,6 +743,10 @@ mod tests {
             tcp_ack: 5,
             icmp_echo_id: 0x4321,
             udp_ttl: 60,
+            headers: [ProbeHeader {
+                ttl: 41,
+                ip_id: 0x2222,
+            }; PROBE_COUNT],
         }
     }
 
@@ -815,6 +824,7 @@ mod tests {
             max_tries,
             submission,
             host: HostFacts::default(),
+            ttl: None,
         };
         let db = FingerPrintDb::default();
         let r = scan_host_rounds(&mut sender, silent, params(), numbers, &db, &rules, None).await;
@@ -854,6 +864,7 @@ mod tests {
             max_tries: 2,
             submission: SubmissionInputs::default(),
             host: HostFacts::default(),
+            ttl: None,
         };
         let open = |p: &ProbeParams| {
             captures.push(bpf_filter(p));
@@ -868,6 +879,8 @@ mod tests {
         assert_eq!(first(1)[20..22], 40256u16.to_be_bytes());
         assert_eq!(first(0)[24..28], 0x1000_0000u32.to_be_bytes());
         assert_eq!(first(1)[24..28], 0x2000_0000u32.to_be_bytes());
+        assert_eq!((first(0)[4..6].to_vec(), first(0)[8]), (vec![0x11; 2], 64));
+        assert_eq!((first(1)[4..6].to_vec(), first(1)[8]), (vec![0x22; 2], 41));
         assert!(captures[0].contains("portrange 40000-40019"));
         assert!(captures[1].contains("portrange 40256-40275"));
     }
@@ -996,6 +1009,7 @@ mod tests {
                 ..SubmissionInputs::default()
             },
             host: HostFacts::default(),
+            ttl: None,
         };
         let mut sender = Timed::default();
         let db = FingerPrintDb::default();

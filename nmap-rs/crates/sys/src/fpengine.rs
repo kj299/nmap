@@ -276,6 +276,8 @@ where
 /// `run_round` — is differential-tested or mock-tested; this function is the wiring that
 /// cannot be, and is validated on a privileged host with real IPv6.
 ///
+/// `ttl` is `--ttl`, the hop limit of every probe but `NS`.
+///
 /// # Errors
 /// Returns `PermissionDenied` without raw-socket/capture privilege, `AddrNotAvailable`
 /// when no route exists or the next hop never answers, or another OS error if the
@@ -286,6 +288,7 @@ pub async fn os_scan_host6(
     target: std::net::Ipv6Addr,
     ports: &[nmap_core::model::Port],
     model: &FpModel,
+    ttl: Option<u8>,
 ) -> std::io::Result<(Fp6Observation, Fp6Results, Build6Params)> {
     use crate::capture::pcap_source::PcapSource;
     use crate::rawio::pcap_sender::PcapSender;
@@ -357,7 +360,7 @@ pub async fn os_scan_host6(
         udp_port_base: 33000u16.wrapping_add(u16::try_from(rand() % 32261).unwrap_or(0)),
         tcp_seq_base: rand(),
         tcp_acks: std::array::from_fn(|_| rand()),
-        hop_limit: 64,
+        hop_limits: nmap_core::build6::draw_hop_limits(rand, ttl),
         icmp_seq: 0,
         directly_connected: route.directly_connected,
     };
@@ -453,7 +456,7 @@ mod tests {
             udp_port_base: 34000,
             tcp_seq_base: 0x1000,
             tcp_acks: [7; 13],
-            hop_limit: 64,
+            hop_limits: [64; 17],
             icmp_seq: 0x1234,
             directly_connected: true,
         }

@@ -1168,6 +1168,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
                 max_tries: cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
                 submission: known,
                 host: facts,
+                ttl: cfg.ttl,
             },
         )
         .await;
@@ -1328,7 +1329,7 @@ async fn run_os_detection6(
         }
     };
 
-    let outcome = nmap_sys::fpengine::os_scan_host6(v6, &host.ports, &model).await;
+    let outcome = nmap_sys::fpengine::os_scan_host6(v6, &host.ports, &model, cfg.ttl).await;
     let (observation, results, _params) = match outcome {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

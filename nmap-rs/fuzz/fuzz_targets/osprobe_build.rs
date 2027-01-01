@@ -14,7 +14,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use nmap_core::headers::ipv4::Ipv4Header;
-use nmap_core::osprobe::build::{build_probe, source_port, OsProbe, ProbeParams};
+use nmap_core::osprobe::build::{build_probe, source_port, OsProbe, ProbeHeader, ProbeParams};
 
 /// Little cursor over the fuzzer's bytes — avoids pulling `arbitrary` into the fuzz
 /// crate's dependency set just to build a parameter struct.
@@ -55,12 +55,21 @@ fn probe_of(kind: u8, index: u8) -> OsProbe {
 
 fuzz_target!(|data: &[u8]| {
     let mut c = Cursor { data, pos: 0 };
+    let udp_ttl;
     let params = ProbeParams {
         src: [c.u8(), c.u8(), c.u8(), c.u8()],
         dst: [c.u8(), c.u8(), c.u8(), c.u8()],
-        ttl: c.u8(),
-        udp_ttl: c.u8(),
-        ip_id: c.u16(),
+        // In the order of the seeds' bytes: TTL, `U1`'s TTL, IP ID.
+        headers: {
+            let ttl = c.u8();
+            udp_ttl = c.u8();
+            let ip_id = c.u16();
+            std::array::from_fn(|i| ProbeHeader {
+                ttl: ttl.wrapping_add(i as u8),
+                ip_id: ip_id.wrapping_add(i as u16),
+            })
+        },
+        udp_ttl,
         tcp_port_base: c.u16(),
         udp_port_base: c.u16(),
         tcp_seq_base: c.u32(),

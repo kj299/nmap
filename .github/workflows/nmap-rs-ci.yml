@@ -41,6 +41,8 @@ on:
             'nse_main.lua', 'liblua/**', 'lpeg.c', 'nse_lpeg.cc', 'nse_lpeg.h',
             'nse_lua.h', 'libnetutil/**', 'nbase/**',
             'libdnet-stripped/include/**', 'FPModel.cc']
+  # The Actions tab's "Run workflow" button: a run with no pull request.
+  workflow_dispatch:
 
 # Supersede a PR's in-flight run when it is force-pushed: with a ~40-minute fuzz
 # matrix, a stale run is pure waste and its result is about code that no longer
@@ -58,6 +60,31 @@ defaults:
     working-directory: nmap-rs
 
 jobs:
+  # Does the program work at all, on each system people run it on? It is built as
+  # a user builds it (no packet capture, so no libpcap or Npcap) and scans servers
+  # that the test starts on 127.0.0.1. It is the only job that runs on Windows,
+  # and each system reports for itself (`fail-fast: false`). Git on the Windows
+  # runner checks text files out with CRLF line ends, so the data files and
+  # scripts are read that way there.
+  smoke:
+    name: smoke test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.0" }
+      - run: cargo build --release --locked -p nmap-cli
+      # bash on both, so that one line serves both; cargo adds `.exe` on Windows.
+      - run: python tests/smoke/smoke.py --port "target/release/nmap-rs$([ "$RUNNER_OS" = Windows ] && echo .exe)"
+        shell: bash
+
   build-test:
     name: build + test + clippy + fmt
     runs-on: ubuntu-latest

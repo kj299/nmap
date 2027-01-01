@@ -1143,10 +1143,9 @@ narrower *rendering* of the same result.
       behind it. Without any argument the help is still printed, but the run now
       fails (`nmap.cc:1885-1888`). *Measured* on 117 command lines. What
       still differs is which options are refused, not the order: one the port
-      does not have (`-f -V`) or reads more strictly (`-T4abc`, `--ttl 5x`), and
-      `short-options-run-together-refused`, `long-option-abbreviations-refused`,
-      `attached-output-name-accepted`, `value-of-a-plain-option-dropped` and
-      `count-options-past-int-accepted`.
+      does not have (`-f -V`) or reads more strictly (`-T4abc`, `--ttl 5x`),
+      `short-options-run-together-refused`, `long-option-abbreviations-refused`
+      and `attached-input-list-name`.
 - [x] `dash-not-hyphen-read-as-target` (`core::options::starts_with_another_dash`;
       ports `nmap.cc:632-649`) — **An option whose dash an editor had changed was
       read as a target.** 7.94 looks for such a dash at the start of every argument
@@ -1158,20 +1157,34 @@ narrower *rendering* of the same result.
       behind one dash are not taken apart.** 7.94 reads `-nV` as `-n -V`, `-sTU`
       as both scan types, and `--` as the end of the options; the port
       refuses each as unknown, and scans nothing. *Measured*. Open.
-- [ ] `attached-output-name-accepted` (`core::options`; `test_file_name`,
-      `nmap.cc`) — **`-oNout` is taken as `-oN out`.** 7.94 reads it as its
-      old `-o` and quits: "You are using a deprecated option in a dangerous
-      way. Did you mean: -oN out". The port writes the file. So for `-oX`,
-      `-oG` and `-oA`. *Measured*, `-oNout -V` and `-oXout -V`. Open.
-- [ ] `value-of-a-plain-option-dropped` (`core::options::long_flag`) — **A
-      value given to an option that takes none is dropped.** 7.94 refuses
-      `--reason=x`, `--open=x` and `--allports=x` ("doesn't allow an
-      argument"); the port takes the option and not the value. *Measured*. Open.
-- [ ] `count-options-past-int-accepted` (`core::options`) — **`--max-retries`,
-      `--min-parallelism` and `-M` past 32 bits are not read as `atoi` reads
-      them.** `--max-retries 4294967295` is -1 to 7.94, and 4294967296 is 0 to
-      the other two: each is refused. The port uses a large number.
-      *Measured*. Open.
+- [x] `attached-output-name-accepted` (`core::options::misspelled`; ports
+      `nmap.cc:501-509`) — **`-oNout` was taken as `-oN out`.** `-oN` is a long
+      option to getopt, whose value is never run on to its name, so 7.94 reads
+      its old `-o` with the value `Nout` and quits; the port wrote the file. So
+      for `-oX`, `-oG`, `-oA`, and `-oX-`. Each is now refused with 7.94's
+      words, and `--oNout` as unknown. `-oN=out` is right in both. *Measured*.
+- [x] `attached-input-list-name` (`core::options::misspelled`; `nmap.cc:1091-1104`)
+      — **`-iLhosts` is refused.** 7.94 reads its old `-i`, and so the file
+      `Lhosts`; the port read `hosts`. It has no `-i`, so it now says
+      what was likely meant, even where a file `Lhosts` exists, which 7.94
+      would scan. *Measured*.
+- [x] `value-of-a-plain-option-dropped` (`core::options::misspelled`) — **A
+      value given to an option that takes none was dropped.** 7.94 refuses
+      `--reason=x`, `--open=x` and `--allports=x`; the port took the option and
+      not the value. It now refuses them in getopt's words. *Measured*.
+- [x] `count-options-past-int-accepted` (`core::options`; ports
+      `nmap.cc:732-738`, `:798-801`, `:1045-1048`, `:1105-1111`, `:1413-1416`)
+      — **Counts past 32 bits were not read as `atoi` reads them.**
+      `--max-retries 4294967295` is -1 to 7.94, and `--min-parallelism` or `-M`
+      `4294967296` is 0: each is refused. The port used a large number, or,
+      for `--max-retries` past `u32`, dropped the option and kept the default.
+      `-v` and `-d` likewise: `-v4294967296` is `-v0`, which prints nothing,
+      and was `-v10`. *Measured*.
+- [ ] `input-list-with-targets` (`cli::main`; `grab_next_host_spec`) — **With
+      `-iL`, the targets on the command line are scanned too.** 7.94 reads only
+      the file, and says nothing of the others; the C tree here
+      (`libnetutil/netutil.cc:3786`) scans both, as the port does. *Measured*:
+      `-iL hosts 127.0.0.1`. Open, for the maintainer to decide.
 - [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
       cut short is not known.** getopt takes any prefix that only one option
       has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses

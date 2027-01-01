@@ -577,26 +577,13 @@ fn bump(level: u8) -> u8 {
     level.saturating_add(1).min(MAX_LEVEL)
 }
 
-/// If `rest` begins with a digit, parse its leading decimal run (atoi-style,
-/// trailing junk ignored — matching nmap's `isdigit(optarg[0])` + `atoi`) and
-/// clamp to 0..=10. Otherwise `None`.
+/// If `rest` begins with a digit, its level: nmap's `isdigit(optarg[0])`, `atoi` into
+/// an `int`, and `box(0, 10, i)`. Otherwise `None`.
 fn leading_level(rest: &str) -> Option<u8> {
-    let bytes = rest.as_bytes();
-    let first = *bytes.first()?;
-    if !first.is_ascii_digit() {
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let mut n: u32 = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        // Widen before subtracting so the op can't underflow a u8.
-        n = n
-            .saturating_mul(10)
-            .saturating_add(u32::from(b).saturating_sub(u32::from(b'0')));
-    }
-    Some(u8::try_from(n.min(u32::from(MAX_LEVEL))).unwrap_or(MAX_LEVEL))
+    u8::try_from(c_int(atoi(rest)).clamp(0, i32::from(MAX_LEVEL))).ok()
 }
 
 /// A number's text less the space around it, or `0` if that leaves nothing:
@@ -648,7 +635,7 @@ fn apply_d(cfg: &mut RunConfig, rest: &str) {
 }
 
 /// The value for an option that takes an argument, supporting both the attached
-/// (`-p22`, `-oXfile`) and separate (`-p 22`, `-oX file`) forms. Returns the
+/// (`-p22`) and separate (`-p 22`) forms. Returns the
 /// value and how many *extra* argv entries were consumed (0 or 1).
 ///
 /// With no value there, it is empty and still counted, which puts the parser
@@ -703,7 +690,7 @@ fn long_flag<'a>(arg: &str, name: &str, buf: &'a mut String) -> Option<&'a str> 
 /// `--name value`, `--name=value`, `-name value` and `-name=value`.
 ///
 /// [`opt_value`] slices straight after the prefix, which is right for a short
-/// option's attached form (`-oNfile`) but leaves the `=` on `--exclude=host`.
+/// option's attached form (`-p22`) but leaves the `=` on `--exclude=host`.
 /// Stripping it here and not there matters: `-p=80` is a *short* option in C's
 /// getopt string, so its value really is `=80`, and stripping globally would
 /// silently change what `-p=80` scans. Only the attached form is touched — in
@@ -901,6 +888,36 @@ fn output_file(invalid: &mut Vec<String>, raw: &str, option: &str) -> Option<Str
     }
 }
 
+/// What is wrong with a known option spelled as getopt does not take it, if that is
+/// what `arg` is. In 7.94's words, except for `-iL`, which it does not refuse.
+///
+/// - `-oNout`: a long option's value is never run on to its name, so this is the old
+///   `-o` with the value `Nout`, which 7.94 refuses (`test_file_name`,
+///   `nmap.cc:501-509`).
+/// - `-iLhosts`: likewise the old `-i`, and the file `Lhosts`. 7.94 reads that file if
+///   there is one. The port has no `-i`, and says what was likely meant.
+/// - `--reason=x`: a value for an option that takes none.
+fn misspelled(arg: &str) -> Option<String> {
+    for name in ["allports", "open", "reason"] {
+        let mut buf = String::new();
+        if let Some(key) = long_flag(arg, name, &mut buf) {
+            return Some(format!("option '{key}' doesn't allow an argument"));
+        }
+    }
+    if let Some(list) = arg.strip_prefix("-iL") {
+        return Some(format!(
+            "You are using a deprecated option in a dangerous way. Did you mean: -iL {list}"
+        ));
+    }
+    // `-oS` itself is a long option, which the port does not have.
+    let old = arg
+        .strip_prefix("-o")
+        .filter(|v| !matches!(v.split('=').next(), Some("S")))?;
+    crate::logfile::validate(old, "o")
+        .err()
+        .map(|e| e.message())
+}
+
 /// Whether `arg` asks for the version, in the spellings 7.94 takes (*measured*). No
 /// long option starts with a `V`, so `-V` and anything after it is the short option.
 fn asks_version(arg: &str) -> bool {
@@ -997,14 +1014,14 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // `--allports` takes no argument. It only widens what `-sV`
             // probes; see the field docs for why it is not related to
             // `--exclude-ports` despite the name.
-            _ if long_flag(s, "allports", &mut keybuf).is_some() => cfg.allports = true,
+            "--allports" | "-allports" => cfg.allports = true,
             // `--open` also sets C's `defeat_rst_ratelimit`, with the comment
             // "If they only want open, don't spend extra time (potentially)
             // distinguishing closed from filtered": a closed answer to a
             // retransmission then adjusts no timing. `timing_params` carries
             // it to the scan engine (`TimingParams::defeat_rst_ratelimit`).
-            _ if long_flag(s, "open", &mut keybuf).is_some() => cfg.open_only = true,
-            _ if long_flag(s, "reason", &mut keybuf).is_some() => cfg.reason = true,
+            "--open" | "-open" => cfg.open_only = true,
+            "--reason" | "-reason" => cfg.reason = true,
             // ---- port selection (M7.8) ----------------------------------
             // `-F`: fast scan. C sets `o.fastscan`, which `gettoppts` turns
             // into `level = 100` when no explicit level was given.
@@ -1176,7 +1193,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 let key = long_flag(s, "max-retries", &mut keybuf2).unwrap_or("--max-retries");
                 let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
-                let n = atoi(&v);
+                let n = c_int(atoi(&v));
                 if n < 0 {
                     cfg.invalid.push("max-retries must be positive".to_string());
                 } else {
@@ -1188,7 +1205,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     long_flag(s, "min-parallelism", &mut keybuf2).unwrap_or("--min-parallelism");
                 let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
-                let n = atoi(&v);
+                let n = c_int(atoi(&v));
                 if n < 1 {
                     cfg.invalid
                         .push("Argument to --min-parallelism must be at least 1!".to_string());
@@ -1214,7 +1231,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     long_opt_value(args, i, key)
                 };
                 consumed_extra = adv;
-                let n = atoi(&v);
+                let n = c_int(atoi(&v));
                 if n < 1 {
                     cfg.invalid
                         .push("Argument to -M must be at least 1!".to_string());
@@ -1445,8 +1462,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             // `-iL` and `--iL` both, as with the output flags: getopt_long_only
             // matches a long option after one dash or two.
-            _ if s.starts_with("-iL") || s.starts_with("--iL") => {
-                let key = if s.starts_with("--") { "--iL" } else { "-iL" };
+            _ if long_flag(s, "iL", &mut keybuf).is_some() => {
+                let key = long_flag(s, "iL", &mut keybuf2).unwrap_or("-iL");
                 let (v, adv) = long_opt_value(args, i, key);
                 only_once(
                     &mut cfg.invalid,
@@ -1471,21 +1488,21 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // where the operator asked for a dated series -- and `-oN -foo`
             // happily created a file whose name later shell commands read as a
             // flag.
-            _ if s.starts_with("-oN") || s.starts_with("--oN") => {
-                let (v, adv) =
-                    long_opt_value(args, i, if s.starts_with("--") { "--oN" } else { "-oN" });
+            _ if long_flag(s, "oN", &mut keybuf).is_some() => {
+                let key = long_flag(s, "oN", &mut keybuf2).unwrap_or("-oN");
+                let (v, adv) = long_opt_value(args, i, key);
                 cfg.out_normal = output_file(&mut cfg.invalid, &v, "oN");
                 consumed_extra = adv;
             }
-            _ if s.starts_with("-oX") || s.starts_with("--oX") => {
-                let (v, adv) =
-                    long_opt_value(args, i, if s.starts_with("--") { "--oX" } else { "-oX" });
+            _ if long_flag(s, "oX", &mut keybuf).is_some() => {
+                let key = long_flag(s, "oX", &mut keybuf2).unwrap_or("-oX");
+                let (v, adv) = long_opt_value(args, i, key);
                 cfg.out_xml = output_file(&mut cfg.invalid, &v, "oX");
                 consumed_extra = adv;
             }
-            _ if s.starts_with("-oG") || s.starts_with("--oG") => {
-                let (v, adv) =
-                    long_opt_value(args, i, if s.starts_with("--") { "--oG" } else { "-oG" });
+            _ if long_flag(s, "oG", &mut keybuf).is_some() => {
+                let key = long_flag(s, "oG", &mut keybuf2).unwrap_or("-oG");
+                let (v, adv) = long_opt_value(args, i, key);
                 cfg.out_grep = output_file(&mut cfg.invalid, &v, "oG");
                 consumed_extra = adv;
             }
@@ -1497,9 +1514,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // later `-oN` overrides just that one -- which is C's behaviour,
             // since they all assign to the same `delayed_options` members in
             // argument order.
-            _ if s.starts_with("-oA") || s.starts_with("--oA") => {
-                let (v, adv) =
-                    long_opt_value(args, i, if s.starts_with("--") { "--oA" } else { "-oA" });
+            _ if long_flag(s, "oA", &mut keybuf).is_some() => {
+                let key = long_flag(s, "oA", &mut keybuf2).unwrap_or("-oA");
+                let (v, adv) = long_opt_value(args, i, key);
                 consumed_extra = adv;
                 match crate::logfile::validate(&v, "oA") {
                     Err(e) => cfg.invalid.push(e.message()),
@@ -1533,6 +1550,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             _ if s.starts_with("-v") => apply_v(&mut cfg, &s[2..]),
             _ if s.starts_with("-d") => apply_d(&mut cfg, &s[2..]),
+            // Known, and still not usable as spelled.
+            _ if misspelled(s).is_some() => cfg.invalid.extend(misspelled(s)),
             // Any other dash-led token longer than "-" is an option we don't
             // parse yet — record it rather than misread it as a target.
             _ if s.starts_with('-') && s.len() > 1 => cfg.unrecognized.push(s.to_string()),
@@ -2035,7 +2054,7 @@ mod tests {
         assert!(!cfg(&["-oA", "base"]).stdout_is_null());
         // A destination of `-` takes stdout over (`log_open`).
         assert!(cfg(&["-oX", "-"]).stdout_is_null());
-        assert!(cfg(&["-oG-"]).stdout_is_null());
+        assert!(cfg(&["-oG=-"]).stdout_is_null());
         // So does a name that comes to `-`.
         let mut c = cfg(&["-oX", "%-", "-oN", "n-%Y"]);
         c.expand_output_names(0);
@@ -2569,10 +2588,113 @@ mod tests {
         assert!(crossed("5", "inf").is_empty());
     }
 
+    /// Each *measured* against 7.94, which refuses all of them; the port took the value,
+    /// or dropped it.
+    #[test]
+    fn a_known_option_spelled_as_getopt_does_not_take_it_is_refused() {
+        for (arg, says) in [
+            ("-oNout", "Did you mean: -oN out"),
+            ("-oXout", "Did you mean: -oX out"),
+            ("-oGout", "Did you mean: -oG out"),
+            ("-oAout", "Did you mean: -oA out"),
+            ("-oX-", "Did you mean: -oX -"),
+            ("-oN-x", "Did you mean: -oN -x"),
+            ("-iLhosts", "Did you mean: -iL hosts"),
+            ("--reason=x", "option '--reason' doesn't allow an argument"),
+            ("-reason=", "option '-reason' doesn't allow an argument"),
+            ("--open=x", "option '--open' doesn't allow an argument"),
+            (
+                "-allports=x",
+                "option '-allports' doesn't allow an argument",
+            ),
+        ] {
+            let c = cfg(&[arg, "10.0.0.1"]);
+            assert!(
+                c.invalid[..].iter().any(|m| m.ends_with(says)),
+                "{arg}: {c:?}"
+            );
+            assert_eq!(c.invalid.len(), 1, "{arg}");
+            assert!(!c.reason && !c.open_only && !c.allports, "{arg}");
+            assert!(
+                c.out_normal.is_none() && c.out_xml.is_none() && c.out_grep.is_none(),
+                "{arg}"
+            );
+            assert!(c.input_file.is_none(), "{arg}");
+        }
+        for arg in [
+            "--oNout",
+            "--oAout",
+            "--iLhosts",
+            "-oS",
+            "-oS=x",
+            "-oMout",
+            "-oout",
+        ] {
+            assert_eq!(cfg(&[arg]).unrecognized, [arg]);
+        }
+        for (arg, on) in [("-reason", true), ("--reason", true), ("-open", false)] {
+            let c = cfg(&[arg]);
+            assert_eq!((c.reason, c.open_only), (on, !on), "{arg}");
+        }
+        assert_eq!(cfg(&["-iL=hosts"]).input_file.as_deref(), Some("hosts"));
+    }
+
+    /// `atoi` into an `int`. Each *measured*.
+    #[test]
+    fn a_count_past_32_bits_is_read_as_atoi_reads_it() {
+        for v in ["4294967295", "2147483648", "99999999999999999999"] {
+            assert_eq!(
+                cfg(&["--max-retries", v]).invalid,
+                ["max-retries must be positive"],
+                "{v}"
+            );
+        }
+        for v in ["4294967295", "4294967296", "2147483648"] {
+            assert_eq!(
+                cfg(&["--min-parallelism", v]).invalid,
+                ["Argument to --min-parallelism must be at least 1!"],
+                "{v}"
+            );
+            for o in ["-M", "--max-parallelism"] {
+                let c = cfg(&[o, v]);
+                assert_eq!(c.invalid, ["Argument to -M must be at least 1!"], "{v}");
+            }
+        }
+        // 99999999999 was past `u32`, and dropped.
+        for (v, n) in [
+            ("4294967296", 0),
+            ("4294967297", 1),
+            ("2147483647", 2_147_483_647),
+            ("99999999999", 1_215_752_191),
+            ("-99999999999999999999", 0),
+        ] {
+            let c = cfg(&["--max-retries", v]);
+            assert_eq!((c.max_retries, c.invalid.len()), (Some(n), 0), "{v}");
+        }
+        for (v, n) in [
+            ("4294967295", 0),
+            ("4294967296", 0),
+            ("2147483648", 0),
+            ("99999999999999999999", 0),
+            ("4294967297", 1),
+            ("4294967299x", 3),
+            ("2147483647", 10),
+        ] {
+            let c = cfg(&[&format!("-v{v}")]);
+            assert_eq!((c.verbose, c.verbose_zero), (n, n == 0), "-v{v}");
+            let d = cfg(&[&format!("-d{v}")]);
+            assert_eq!((d.debugging, d.verbose, d.reason), (n, n, true), "-d{v}");
+        }
+        let c = cfg(&["-M", "4294967297", "--min-parallelism", "4294967297"]);
+        assert_eq!((c.max_parallelism, c.min_parallelism), (Some(1), Some(1)));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
     #[test]
     fn output_files_parse_separate_and_attached() {
         assert_eq!(cfg(&["-oX", "out.xml"]).out_xml.as_deref(), Some("out.xml"));
-        assert_eq!(cfg(&["-oX-"]).out_xml.as_deref(), Some("-"));
+        assert_eq!(cfg(&["-oX=-"]).out_xml.as_deref(), Some("-"));
+        assert_eq!(cfg(&["--oX=o"]).out_xml.as_deref(), Some("o"));
         let c = cfg(&["-oG", "-", "-oN", "n.txt"]);
         assert_eq!(c.out_grep.as_deref(), Some("-"));
         assert_eq!(c.out_normal.as_deref(), Some("n.txt"));
@@ -2765,8 +2887,10 @@ mod tests {
                 "{long} must not eat the target"
             );
 
-            let att_s = cfg(&[&format!("{short}out.txt"), "127.0.0.1"]);
-            let att_l = cfg(&[&format!("{long}out.txt"), "127.0.0.1"]);
+            // Attached by `=`; run on to the name, neither is this option.
+            let att_s = cfg(&[&format!("{short}=out.txt"), "127.0.0.1"]);
+            let att_l = cfg(&[&format!("{long}=out.txt"), "127.0.0.1"]);
+            assert!(att_l.unrecognized.is_empty(), "{long}= must not be refused");
             assert_eq!(
                 att_s, att_l,
                 "attached {short}/{long} must parse identically"
@@ -2813,7 +2937,7 @@ mod tests {
         for args in [
             vec!["-iL", "hosts.txt"],
             vec!["--iL", "hosts.txt"],
-            vec!["-iLhosts.txt"],
+            vec!["-iL=hosts.txt"],
             vec!["--iL=hosts.txt"],
         ] {
             let c = one(args.clone());

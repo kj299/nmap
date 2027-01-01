@@ -310,3 +310,37 @@ fn only_the_first_failed_option_is_spoken_of() {
         );
     }
 }
+
+/// Options 7.94 refuses as they are spelled, or for their value. The port took
+/// them: it wrote the file, scanned the list, or dropped the value.
+#[test]
+fn a_misspelled_option_scans_nothing_and_writes_nothing() {
+    let dir = std::env::temp_dir().join(format!("nmap-rs-misspelled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join("hosts"), "127.0.0.2\n").expect("a list");
+    for (arg, says) in [
+        ("-oNout", "Did you mean: -oN out"),
+        ("-oXout", "Did you mean: -oX out"),
+        ("-oAout", "Did you mean: -oA out"),
+        ("-iLhosts", "Did you mean: -iL hosts"),
+        ("--oNout", "'--oNout'"),
+        ("--open=x", "option '--open' doesn't allow an argument"),
+        ("--max-retries=4294967295", "max-retries must be positive"),
+        ("-M4294967296", "Argument to -M must be at least 1!"),
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args(["-sL", "-n", arg, "127.0.0.1"])
+            .output()
+            .expect("nmap-rs runs");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{arg}");
+        assert!(err.contains(says), "{arg}: {err}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the directory")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["hosts"]);
+    std::fs::remove_dir_all(&dir).expect("removed");
+}

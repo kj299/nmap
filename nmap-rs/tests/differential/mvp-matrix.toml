@@ -82,6 +82,16 @@ args = ["-sL", "-n", "127.0.0.1-3"]
 name = "list-scan-with-exclusion"
 args = ["-sL", "-n", "--exclude", "127.0.0.2", "127.0.0.1-3"]
 
+# A netmask after a name: the block, for a target and for an exclusion. The port
+# had dropped both, scanning one host of the first and excluding one of the second.
+[[case]]
+name = "list-scan-name-with-netmask"
+args = ["-sL", "-n", "localhost/30", "127.0.0.9"]
+
+[[case]]
+name = "list-scan-excluded-name-with-netmask"
+args = ["-sL", "-n", "--exclude", "localhost/30", "127.0.0.0/29"]
+
 # ---- the -T group (M7.7) ---------------------------------------------------
 # Timing options change *pacing*, which the output does not show — so what
 # these cases actually prove is the thing most worth proving: that selecting a

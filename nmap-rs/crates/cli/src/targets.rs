@@ -11,9 +11,9 @@
 //! exclusion covers, and stops at the cap.
 
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
-use nmap_core::targets::{parse_target, ExcludeSet, TargetSpec};
+use nmap_core::targets::{parse_target, ExcludeSet, Ipv4Ranges, TargetParseError, TargetSpec};
 use nmap_sys::net::resolve_host;
 
 /// The most targets a run draws. Not in C; kept from the MVP
@@ -27,6 +27,43 @@ pub enum Expr {
     Range(String),
     /// One address, with the name it was resolved from.
     One(IpAddr, Option<String>),
+    /// The block of a netmask around the address a name resolved to. Only that
+    /// address has the name, as in nmap.
+    Around(Ipv4Addr, u32, String),
+}
+
+/// The block of `bits` around `ip`. `None` cannot happen: it is always numeric.
+fn block(ip: Ipv4Addr, bits: u32) -> Option<Ipv4Ranges> {
+    match parse_target(&format!("{ip}/{bits}"), false) {
+        Ok(TargetSpec::Ipv4(r)) => Some(*r),
+        _ => None,
+    }
+}
+
+/// What to scan for a name that resolved to `ips`, and how many addresses it
+/// is. `None` when no address is of the family its netmask is for.
+///
+/// Without a netmask it is the first address. With one it is the block around
+/// the first of the family being scanned, the only ones the C looks up
+/// (`NetBlockHostname::resolve`). A mask over 32 is one host, as the C has it.
+fn named(
+    name: String,
+    netmask_bits: Option<u32>,
+    ips: &[IpAddr],
+    ipv6: bool,
+) -> Result<Option<(Expr, u64)>, TargetParseError> {
+    let Some(bits) = netmask_bits else {
+        return Ok(ips.first().map(|&ip| (Expr::One(ip, Some(name)), 1)));
+    };
+    Ok(match ips.iter().find(|ip| ip.is_ipv6() == ipv6) {
+        None => None,
+        // As for an address: a block the port cannot scan is not one host.
+        Some(IpAddr::V6(_)) if bits != 128 => return Err(TargetParseError::Ipv6RangeUnsupported),
+        Some(&IpAddr::V4(ip)) if bits < 32 => {
+            block(ip, bits).map(|r| (Expr::Around(ip, bits, name), r.count()))
+        }
+        Some(&ip) => Some((Expr::One(ip, Some(name)), 1)),
+    })
 }
 
 /// What [`prepare`] made of the target list.
@@ -82,14 +119,21 @@ pub async fn prepare<E>(
                 planned = planned.saturating_add(1);
                 out.push(Expr::One(IpAddr::V6(ip), None));
             }
-            Ok(TargetSpec::Hostname { name, .. }) => match resolve_host(&name).await {
-                Ok(ips) if !ips.is_empty() => {
-                    // Scan the first resolved address (nmap's default), tagged
-                    // with the name for the report.
-                    planned = planned.saturating_add(1);
-                    out.push(Expr::One(ips[0], Some(name)));
-                }
-                Ok(_) => eprintln!("nmap-rs: failed to resolve \"{name}\": no addresses"),
+            Ok(TargetSpec::Hostname { name, netmask_bits }) => match resolve_host(&name).await {
+                Ok(ips) => match named(name.clone(), netmask_bits, &ips, ipv6) {
+                    Ok(Some((e, count))) => {
+                        planned = planned.saturating_add(count);
+                        out.push(e);
+                    }
+                    Ok(None) if ips.is_empty() => {
+                        eprintln!("nmap-rs: failed to resolve \"{name}\": no addresses");
+                    }
+                    Ok(None) => eprintln!(
+                        "nmap-rs: bad target \"{expr}\": \"{name}\" has no {} address",
+                        if ipv6 { "IPv6" } else { "IPv4" }
+                    ),
+                    Err(e) => eprintln!("nmap-rs: bad target \"{expr}\": {e:?}"),
+                },
                 Err(e) => eprintln!("nmap-rs: failed to resolve \"{name}\": {e}"),
             },
             Err(e) => eprintln!("nmap-rs: bad target \"{expr}\": {e:?}"),
@@ -105,7 +149,9 @@ pub async fn prepare<E>(
 pub struct TargetSource {
     exprs: VecDeque<Expr>,
     ipv6: bool,
-    current: Option<Box<dyn Iterator<Item = std::net::Ipv4Addr>>>,
+    current: Option<Box<dyn Iterator<Item = Ipv4Addr>>>,
+    /// The address in `current` that a name resolved to, with the name.
+    current_name: Option<(Ipv4Addr, String)>,
     excludes: ExcludeSet,
     /// Targets drawn, before exclusion: what [`MAX_TARGETS`] bounds.
     drawn: usize,
@@ -123,6 +169,7 @@ impl TargetSource {
             exprs: exprs.into(),
             ipv6,
             current: None,
+            current_name: None,
             excludes,
             drawn: 0,
             excluded: 0,
@@ -148,9 +195,11 @@ impl TargetSource {
         loop {
             if let Some(it) = self.current.as_mut() {
                 if let Some(ip) = it.next() {
-                    return Some((IpAddr::V4(ip), None));
+                    let name = self.current_name.take_if(|(named, _)| *named == ip);
+                    return Some((IpAddr::V4(ip), name.map(|(_, name)| name)));
                 }
                 self.current = None;
+                self.current_name = None;
             }
             match self.exprs.pop_front()? {
                 Expr::Range(spec) => {
@@ -161,6 +210,12 @@ impl TargetSource {
                     }
                 }
                 Expr::One(ip, name) => return Some((ip, name)),
+                Expr::Around(ip, bits, name) => {
+                    if let Some(r) = block(ip, bits) {
+                        self.current = Some(Box::new(r.into_addresses()));
+                        self.current_name = Some((ip, name));
+                    }
+                }
             }
         }
     }
@@ -210,7 +265,6 @@ impl Iterator for TargetSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     fn range(spec: &str) -> Expr {
         assert!(
@@ -251,6 +305,53 @@ mod tests {
         );
         assert_eq!((src.drawn(), src.excluded()), (5, 1));
         assert_eq!(src.next(), None, "stays ended");
+    }
+
+    /// A name with a netmask is the block around its address, in order, and
+    /// the name is on that address alone; an exclusion may take that one.
+    #[test]
+    fn a_names_netmask_is_the_block_around_its_address() {
+        let around = || Expr::Around([10, 0, 0, 5].into(), 30, "h".into());
+        let exprs = vec![around(), range("10.0.0.5")];
+        let got: Vec<_> = TargetSource::new(exprs, false, ExcludeSet::new()).collect();
+        let want = [(4, None), (5, Some("h")), (6, None), (7, None), (5, None)];
+        let want = want.map(|(d, n)| (v4([10, 0, 0, d]), n.map(str::to_string)));
+        assert_eq!(got, want);
+
+        let mut ex = ExcludeSet::new();
+        ex.add("10.0.0.5", false).expect("exclude");
+        let got: Vec<_> = TargetSource::new(vec![around()], false, ex).collect();
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|(_, name)| name.is_none()), "{got:?}");
+    }
+
+    /// Which address of a name is scanned, for each netmask and family.
+    #[test]
+    fn a_name_is_scanned_as_its_netmask_says() {
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let (a, b) = (v4([10, 0, 0, 5]), v4([10, 9, 9, 9]));
+        let show = |bits, ips: &[IpAddr], ipv6| {
+            named("h".into(), bits, ips, ipv6).map(|o| {
+                o.map(|(e, n)| match e {
+                    Expr::One(ip, name) => (ip.to_string(), name.is_some(), n),
+                    Expr::Around(ip, bits, _) => (format!("{ip}/{bits}"), true, n),
+                    Expr::Range(s) => (s, false, n),
+                })
+            })
+        };
+        let is = |s: &str, n| Ok(Some((s.to_string(), true, n)));
+        assert_eq!(show(None, &[a, b], false), is("10.0.0.5", 1));
+        assert_eq!(show(Some(24), &[a, b], false), is("10.0.0.5/24", 256));
+        // The mask is for the family scanned, whichever address came first.
+        assert_eq!(show(Some(24), &[v6, a], false), is("10.0.0.5/24", 256));
+        assert_eq!(show(Some(0), &[a], false), is("10.0.0.5/0", 1 << 32));
+        assert_eq!(show(Some(32), &[a], false), is("10.0.0.5", 1));
+        assert_eq!(show(Some(33), &[a], false), is("10.0.0.5", 1));
+        assert_eq!(show(Some(128), &[a, v6], true), is("2001:db8::1", 1));
+        let refused = Err(TargetParseError::Ipv6RangeUnsupported);
+        assert_eq!(show(Some(64), &[v6], true), refused);
+        assert_eq!(show(Some(24), &[v6], false), Ok(None));
+        assert_eq!(show(None, &[], false), Ok(None));
     }
 
     /// A range is drawn one address at a time: a /8 costs nothing until it

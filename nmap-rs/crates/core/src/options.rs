@@ -60,9 +60,10 @@ pub struct RunConfig {
     pub verbose: u8,
     /// Debugging level (nmap `o.debugging`, 0..=10).
     pub debugging: u8,
-    /// `--version` was requested.
+    /// `--version` or `-V` was requested, and no option before it was refused. Those
+    /// after it have not been read.
     pub show_version: bool,
-    /// `-h` / `--help` was requested.
+    /// `-h` / `--help` was requested, as [`RunConfig::show_version`].
     pub show_help: bool,
     /// Positional target expressions, in order (parsed by `core::targets`).
     pub targets: Vec<String>,
@@ -900,6 +901,45 @@ fn output_file(invalid: &mut Vec<String>, raw: &str, option: &str) -> Option<Str
     }
 }
 
+/// Whether `arg` asks for the version, in the spellings 7.94 takes (*measured*). No
+/// long option starts with a `V`, so `-V` and anything after it is the short option.
+fn asks_version(arg: &str) -> bool {
+    arg == "--version" || arg == "-version" || arg.starts_with("-V")
+}
+
+/// Whether `arg` asks for help, in the spellings 7.94 takes (*measured*). After one
+/// dash getopt looks for a long option first, and only then reads the short `-h` with
+/// more letters behind it: `-ho` is `--host-timeout` cut short, and `-h=3` could be
+/// either long option, so neither is help.
+fn asks_help(arg: &str) -> bool {
+    if arg == "--help" {
+        return true;
+    }
+    let Some(word) = arg.strip_prefix('-').filter(|w| w.starts_with('h')) else {
+        return false;
+    };
+    let (name, valued) = match word.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (word, false),
+    };
+    if "help".starts_with(name) {
+        !valued
+    } else {
+        !"host-timeout".starts_with(name)
+    }
+}
+
+/// Whether `arg` starts with a dash that is not `-`, as an editor or a web page may
+/// have made of one: U+2010 to U+2015, or the two dashes of Windows' code pages (bytes
+/// 0x96 and 0x97, here as [`crate::argtext`] carries them). Read as a target it
+/// would cost the run the option: `–exclude h` scanned `h`.
+fn starts_with_another_dash(arg: &str) -> bool {
+    matches!(
+        arg.chars().next(),
+        Some('\u{2010}'..='\u{2015}' | '\u{10FF96}' | '\u{10FF97}')
+    )
+}
+
 /// Parse argv (without the program name) into a [`RunConfig`]. Total and
 /// panic-free over any input.
 // Index arithmetic is bounded by `args.len()` and only ever advances.
@@ -912,6 +952,14 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     let mut kinds: Vec<ScanKind> = Vec::new();
     // `-O` itself, as against the OS scan `-A` turns on only as root.
     let mut explicit_os = false;
+    // Before any option is read, as in 7.94 (`nmap.cc:632-649`).
+    if let Some(i) = args.iter().position(|a| starts_with_another_dash(a)) {
+        cfg.invalid.push(format!(
+            "Unparseable option (dash, not '-') in argument {}",
+            i + 1
+        ));
+        return cfg;
+    }
     let mut i = 0;
     while i < args.len() {
         let s = args[i].as_str();
@@ -919,8 +967,16 @@ pub fn parse_args(args: &[String]) -> RunConfig {
         let complaints = cfg.invalid.len();
         let failed = Failed::at(&cfg);
         match s {
-            "--version" => cfg.show_version = true,
-            "-h" | "--help" => cfg.show_help = true,
+            // 7.94 prints and exits as it reads either (`nmap.cc:1079-1081`,
+            // `:1404-1411`): what follows is not looked at, nor are the checks made
+            // after every option. It does not get here past an option it refused.
+            _ if asks_version(s) || asks_help(s) => {
+                if failed.is_none() {
+                    cfg.show_version = asks_version(s);
+                    cfg.show_help = !cfg.show_version;
+                    return cfg;
+                }
+            }
             "--verbose" => cfg.verbose = bump(cfg.verbose),
             // `{"debug", optional_argument, 0, 'd'}` (`nmap.cc:531`): `-d`.
             "--debug" => apply_d(&mut cfg, ""),
@@ -2035,11 +2091,101 @@ mod tests {
         assert_eq!((c.debugging, c.verbose), (1, 1));
     }
 
+    /// 7.94 stops at the first of `--version`, `-h` and an option it refuses. Each case
+    /// *measured*.
+    #[test]
+    fn version_and_help_are_read_in_order() {
+        for bad in [
+            &["--bogus"][..],
+            &["--max-os-tries", "0"],
+            &["-p", "1", "-p", "2"],
+            &["--max-hostgroup", "1", "--min-hostgroup", "5"],
+        ] {
+            for ask in ["--version", "-V", "-h", "--help"] {
+                let mut a = bad.to_vec();
+                a.push(ask);
+                let c = cfg(&a);
+                assert!(!c.show_version && !c.show_help, "{a:?}");
+                assert!(Failed::at(&c).is_some(), "{a:?}");
+                let mut a = vec![ask];
+                a.extend(bad);
+                let c = cfg(&a);
+                assert!(c.show_version || c.show_help, "{a:?}");
+                assert!(Failed::at(&c).is_none(), "{a:?}");
+            }
+        }
+        let c = cfg(&["-V", "-h"]);
+        assert!(c.show_version && !c.show_help);
+        let c = cfg(&["-h", "-V"]);
+        assert!(c.show_help && !c.show_version);
+        // The checks made after every option are not reached.
+        assert!(cfg(&["-sT", "-sS", "-V"]).show_version);
+        // An option's value is its value, and a missing one comes too late.
+        let c = cfg(&["-p", "--version"]);
+        assert!(!c.show_version);
+        assert_eq!(c.port_spec.as_deref(), Some("--version"));
+        let c = cfg(&["-h", "-oN"]);
+        assert!(c.show_help && c.invalid.is_empty());
+    }
+
+    /// `nmap.cc:632-649`: looked for before any option is read.
+    #[test]
+    fn a_dash_that_is_not_one_is_refused() {
+        for dash in [
+            "\u{2010}",
+            "\u{2013}",
+            "\u{2014}",
+            "\u{2015}",
+            "\u{10FF96}",
+            "\u{10FF97}",
+        ] {
+            let c = cfg(&["-V", "10.0.0.1", &format!("{dash}exclude"), "h"]);
+            assert_eq!(
+                c.invalid,
+                ["Unparseable option (dash, not '-') in argument 3"],
+                "{dash:?}"
+            );
+            assert!(!c.show_version && c.targets.is_empty(), "{dash:?}");
+        }
+        for not in ["\u{2016}", "\u{200F}", "a\u{2013}", "\u{10FF98}", ""] {
+            assert!(cfg(&["-sL", not]).invalid.is_empty(), "{not:?}");
+        }
+    }
+
     #[test]
     fn version_help_and_targets() {
-        assert!(cfg(&["--version"]).show_version);
-        assert!(cfg(&["-h"]).show_help);
-        assert!(cfg(&["--help"]).show_help);
+        for a in ["--version", "-version", "-V", "-Vv", "-V4", "-Vh", "-V=3"] {
+            let c = cfg(&[a]);
+            assert!(c.show_version && !c.show_help, "{a}");
+        }
+        for a in [
+            "-h",
+            "--help",
+            "-help",
+            "-he",
+            "-hv",
+            "-hV",
+            "-hox",
+            "-hosttime",
+        ] {
+            let c = cfg(&[a]);
+            assert!(c.show_help && !c.show_version, "{a}");
+        }
+        // Each refused by 7.94, or `--host-timeout` to it.
+        for a in [
+            "--version=3",
+            "-version=3",
+            "--help=x",
+            "-help=x",
+            "-h=3",
+            "-ho",
+            "--V",
+        ] {
+            let c = cfg(&[a, "5"]);
+            assert!(!c.show_version && !c.show_help, "{a}");
+            assert!(!c.unrecognized.is_empty(), "{a}");
+        }
+        assert_eq!(cfg(&["-host-timeout=5"]).host_timeout_ms, Some(5000));
         let c = cfg(&["scanme.nmap.org", "10.0.0.0/24"]);
         assert_eq!(c.targets, vec!["scanme.nmap.org", "10.0.0.0/24"]);
     }

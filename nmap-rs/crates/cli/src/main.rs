@@ -57,13 +57,28 @@ async fn main() -> ExitCode {
     nmap_core::log::init(cfg.verbose, cfg.debugging);
     nmap_core::debug!(1, "parsed config: {cfg:?}");
 
-    if cfg.show_version {
-        println!("nmap-rs {}", env!("CARGO_PKG_VERSION"));
+    if cfg.show_version || cfg.show_help {
+        // What 7.94 does as it reads the options before this one: it warns, and it
+        // opens the `-iL` file.
+        for msg in &cfg.warnings {
+            eprintln!("{msg}");
+        }
+        if let Some(Err(e)) = cfg.input_file.as_deref().map(open_input_file) {
+            eprintln!("nmap-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+        if cfg.show_help {
+            print_usage();
+        } else if !cfg.verbose_zero {
+            // Not after `-v0`, which has sent the log's standard output away.
+            println!("nmap-rs {}", env!("CARGO_PKG_VERSION"));
+        }
         return ExitCode::SUCCESS;
     }
-    if cfg.show_help || (cfg.targets.is_empty() && args.is_empty()) {
+    if args.is_empty() {
+        // `nmap.cc:1885-1888`.
         print_usage();
-        return ExitCode::SUCCESS;
+        return ExitCode::FAILURE;
     }
     // Refuse to scan on an option we do not implement.
     //
@@ -147,10 +162,10 @@ async fn main() -> ExitCode {
     // opened now and read as targets are needed (`targets::prepare`).
     let input_list = match cfg.input_file.clone() {
         None => None,
-        Some(path) => match open_host_list(&path) {
+        Some(path) => match open_input_file(&path) {
             Ok(r) => Some((path, r)),
             Err(e) => {
-                eprintln!("nmap-rs: failed to read input file \"{path}\": {e}");
+                eprintln!("nmap-rs: {e}");
                 return ExitCode::FAILURE;
             }
         },
@@ -1842,6 +1857,13 @@ fn open_host_list(
         ))
     };
     Ok(nmap_core::HostSpecReader::new(reader))
+}
+
+/// [`open_host_list`] for `-iL`, whose failure is said in these words.
+fn open_input_file(
+    path: &str,
+) -> Result<nmap_core::HostSpecReader<Box<dyn std::io::BufRead>>, String> {
+    open_host_list(path).map_err(|e| format!("failed to read input file \"{path}\": {e}"))
 }
 
 /// Build the exclusion set from `--exclude` and `--excludefile` combined.

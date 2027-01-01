@@ -1128,12 +1128,50 @@ narrower *rendering* of the same result.
       **A missing `-iL` file is spoken of too late.** 7.94 opens it as it
       reads the option, so it is named before a bad option after it; the port
       opens it once every option is read, so `-iL missing --max-os-tries 0`
-      speaks of the tries. Nothing is scanned either way. *Measured*. Open.
-- [ ] `version-and-help-before-errors` (`cli::main`; `nmap.cc:1079-1081`,
-      `:1404-1411`) — **`--version` and `-h` win over an earlier error.** 7.94
-      takes the options in order, so `--bogus --version` is refused and exits
-      non-zero; the port prints the version and exits 0. *Measured*, also
-      after `--max-os-tries 0`. Open.
+      speaks of the tries. Before a `-V` or `-h` it is an error, as in 7.94,
+      but a warning of an option between them is given first. Nothing is
+      scanned either way. *Measured*. Open.
+- [x] `version-and-help-before-errors` (`core::options::parse_args`,
+      `cli::main`; ports `nmap.cc:1079-1081`, `:1404-1411`) — **`--version` and
+      `-h` won over an earlier error.** 7.94 takes the options in order, so
+      `--bogus --version` is refused and `--version --bogus` prints the version;
+      the port printed it in either order, and before `-h` even when `-h` came
+      first. It now stops at the first of the two, or at an option it
+      refuses, as 7.94 does; the warnings the port has for the options before
+      it are given, and an `-iL` file that cannot be opened is an error. `-V` itself, the usual short form, was
+      not known, nor were `-version`, `-help`, and `-V` or `-h` with more letters
+      behind it. Without any argument the help is still printed, but the run now
+      fails (`nmap.cc:1885-1888`). *Measured* on 117 command lines. What
+      still differs is which options are refused, not the order: one the port
+      does not have (`-f -V`) or reads more strictly (`-T4abc`, `--ttl 5x`), and
+      `short-options-run-together-refused`, `long-option-abbreviations-refused`,
+      `attached-output-name-accepted`, `value-of-a-plain-option-dropped` and
+      `count-options-past-int-accepted`.
+- [x] `dash-not-hyphen-read-as-target` (`core::options::starts_with_another_dash`;
+      ports `nmap.cc:632-649`) — **An option whose dash an editor had changed was
+      read as a target.** 7.94 looks for such a dash at the start of every argument
+      before it reads any, and quits; the port took the word for a host name,
+      failed to resolve it, and scanned the rest, so `–exclude 127.0.0.2
+      127.0.0.1-3` scanned the host it was to leave out. It is now refused, with
+      7.94's words. *Measured*.
+- [ ] `short-options-run-together-refused` (`core::options`) — **Short options
+      behind one dash are not taken apart.** 7.94 reads `-nV` as `-n -V`, `-sTU`
+      as both scan types, and `--` as the end of the options; the port
+      refuses each as unknown, and scans nothing. *Measured*. Open.
+- [ ] `attached-output-name-accepted` (`core::options`; `test_file_name`,
+      `nmap.cc`) — **`-oNout` is taken as `-oN out`.** 7.94 reads it as its
+      old `-o` and quits: "You are using a deprecated option in a dangerous
+      way. Did you mean: -oN out". The port writes the file. So for `-oX`,
+      `-oG` and `-oA`. *Measured*, `-oNout -V` and `-oXout -V`. Open.
+- [ ] `value-of-a-plain-option-dropped` (`core::options::long_flag`) — **A
+      value given to an option that takes none is dropped.** 7.94 refuses
+      `--reason=x`, `--open=x` and `--allports=x` ("doesn't allow an
+      argument"); the port takes the option and not the value. *Measured*. Open.
+- [ ] `count-options-past-int-accepted` (`core::options`) — **`--max-retries`,
+      `--min-parallelism` and `-M` past 32 bits are not read as `atoi` reads
+      them.** `--max-retries 4294967295` is -1 to 7.94, and 4294967296 is 0 to
+      the other two: each is refused. The port uses a large number.
+      *Measured*. Open.
 - [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
       cut short is not known.** getopt takes any prefix that only one option
       has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
@@ -1323,8 +1361,7 @@ narrower *rendering* of the same result.
       `NmapOps.cc:522-524`) — **A bad `--min-rate` or `--max-rate` was
       dropped, not refused**, so `--max-rate abc`, or one with no value after
       it, scanned with no limit at all, and a `--min-rate` above `--max-rate`
-      kept to the lower. Each now stops the run with 7.94's message (after
-      `-h` and `--version`, which the port answers first). A rate is
+      kept to the lower. Each now stops the run with 7.94's message. A rate is
       read as `sscanf` reads a `float`: the number at the head of a longer
       word (`100/s` is 100, `1O0` is 1), hexadecimal, and `inf`, which was
       dropped and is now a probe a microsecond. The two are compared as

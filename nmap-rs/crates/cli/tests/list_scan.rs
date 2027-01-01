@@ -136,6 +136,26 @@ fn exclusions_apply_to_the_preview() {
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3"]);
 }
 
+/// A netmask after a name is the block around its address, which alone has the
+/// name. The port had listed that one host.
+#[test]
+fn a_target_names_netmask_lists_its_block() {
+    let (stdout, stderr, ok) = run(&["-sL", "-n", "localhost/30", "127.0.0.9"]);
+    assert!(ok, "{stderr}");
+    let want = [
+        "127.0.0.0",
+        "localhost (127.0.0.1)",
+        "127.0.0.2",
+        "127.0.0.3",
+        "127.0.0.9",
+    ];
+    assert_eq!(hosts_in(&stdout), want);
+    // Exclusions see the block too.
+    let (stdout, _, ok) = run(&["-sL", "-n", "--exclude", "127.0.0.1-2", "localhost/30"]);
+    assert!(ok);
+    assert_eq!(hosts_in(&stdout), ["127.0.0.0", "127.0.0.3"]);
+}
+
 #[test]
 fn an_input_file_feeds_the_preview() {
     let mut p = std::env::temp_dir();

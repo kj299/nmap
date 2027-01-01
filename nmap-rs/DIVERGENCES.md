@@ -4237,24 +4237,25 @@ removed: that one was theatre, this one is unobservable.
       `an_exclusion_that_cannot_be_applied_refuses_to_scan` and
       `an_excluded_names_netmask_covers_its_block`.
 
-- [ ] `target-name-netmask-dropped` (`cli::targets::prepare`; ports
-      `NetBlockHostname`) — **`localhost/30` as a target is one host.** 7.94
-      scans the block around the address. The port parses the netmask and does
-      not use it, and says nothing. It scans less than was asked, never more.
+- [ ] `target-name-of-the-other-family` (`cli::targets::named`; ports
+      `NetBlockHostname::resolve`) — **a name with no address of the family in
+      use is scanned at the address it has.** `-6 -sL localhost`, where it is
+      127.0.0.1 alone, lists 127.0.0.1. 7.94 says the name "resolves, but not to
+      any IPv6 address" and lists nothing (*measured* 2027-01-01). The port takes
+      the resolver's first address, whatever its family, unless the name has a
+      netmask.
 
-- [x] `exclude-block-after-an-address-in-it` (`core::targets::ExcludeSet`;
-      ports `nbase/nbase_addrset.c`) — **7.94 scans hosts it was told to leave
-      out; the port does not.** `--exclude 10.0.0.200,10.0.0.0/24` leaves 127 of
-      the 256 hosts in the scan (*measured* against 7.94 with `-sL`). The other
-      order excludes all of them. When a block is added after an address in it,
-      and the two share exactly the block's bits, `trie_split` should drop the
-      address's node for the block (`nbase_addrset.c:302`) but tests `>` where
-      it needs `>=`. It splits the node instead, and the half with the address
-      keeps matching that address alone. This tree's copy has the same code. The
-      port keeps merged intervals, so the order cannot matter. Found by 400
-      random lists given to both with `-sL`: 4 differed, each of them this.
-      Pinned by `a_block_after_an_address_in_it_is_excluded_whole`. Not reported
-      upstream.
+- [x] `target-name-netmask-dropped` (`cli::targets`; ports
+      `NetBlockHostname::resolve`) — **`localhost/30` as a target was one
+      host.** 7.94 scans the block around the first address of the family in
+      use, and only that address has the name (*measured* with `-sL`). The port
+      parsed the netmask and dropped it, saying nothing. Fixed 2027-01-01; the
+      cap counts the whole block. Pinned by
+      `a_names_netmask_is_the_block_around_its_address`,
+      `a_name_is_scanned_as_its_netmask_says` and
+      `a_target_names_netmask_lists_its_block`.
+      Still unlike 7.94: an IPv6 block after a name is refused, as one after an
+      address is, where the port had scanned one address of it.
 
 - [x] `target-list-file-read-whole` (`cli`, M7 cutover step b) — **`-iL`'s file
       is read as the target list is checked, and no further than the cap.** 7.94

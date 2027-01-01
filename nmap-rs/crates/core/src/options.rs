@@ -555,21 +555,17 @@ fn parse_rate(s: &str) -> Option<f64> {
     (rate > 0.0).then_some(f64::from(rate))
 }
 
-/// One `--min-rate` or `--max-rate`, as spelled in `args[i]`: its rate, if it
-/// is one, and how many further arguments it took. One that is not is
-/// refused, with 7.94's message: dropping it would leave the scan without the
-/// limit asked for.
-fn rate_option(cfg: &mut RunConfig, args: &[String], i: usize, name: &str) -> (Option<f64>, usize) {
-    let mut buf = String::new();
-    let key = long_flag(&args[i], name, &mut buf).unwrap_or(name);
-    let (v, adv) = long_opt_value(args, i, key);
-    let rate = parse_rate(&v);
+/// One `--min-rate` or `--max-rate`: its rate, if `v` is one. One that is not is
+/// refused, with 7.94's message: dropping it would leave the scan without the limit
+/// asked for.
+fn rate_option(cfg: &mut RunConfig, v: &str, name: &str) -> Option<f64> {
+    let rate = parse_rate(v);
     if rate.is_none() {
         cfg.invalid.push(format!(
             "Argument to --{name} must be a positive floating-point number"
         ));
     }
-    (rate, adv)
+    rate
 }
 
 /// Increment a level toward the 0..=10 ceiling (nmap's `if (x < 10) x++`).
@@ -637,53 +633,21 @@ fn apply_d(cfg: &mut RunConfig, rest: &str) {
 }
 
 /// What getopt says of `arg`, an option given last without the value it takes
-/// (*measured* against 7.94, which then quits: `case '?'`, `nmap.cc:653`).
-/// `-oN` and `-iL` are long options to it.
-fn missing_value(arg: &str) -> String {
+/// (*measured* against 7.94, which then quits: `case '?'`, `nmap.cc:653`). `name` is
+/// its whole name if it is a long one. `-oN` and `-iL` are long options to it.
+fn missing_value(arg: &str, name: &str) -> String {
     // The letter that wants one is the last of those behind the dash.
     match arg.chars().last().filter(|_| is_short(arg)) {
         Some(letter) => format!("option requires an argument -- '{letter}'"),
-        None => format!("option '{arg}' requires an argument"),
+        None => format!("option '{}' requires an argument", spelled(arg, name)),
     }
 }
 
-/// Does `arg` name the long option `name`, in any spelling `getopt_long_only`
-/// accepts? That is one dash or two, with the value attached after `=` or given
-/// as the next argument: `--exclude`, `-exclude`, `--exclude=h`, `-exclude=h`.
-///
-/// Returns the prefix actually used, so [`long_opt_value`] slices the right
-/// number of bytes off the attached form.
-fn long_flag<'a>(arg: &str, name: &str, buf: &'a mut String) -> Option<&'a str> {
-    for dashes in ["--", "-"] {
-        buf.clear();
-        buf.push_str(dashes);
-        buf.push_str(name);
-        if arg == buf
-            || arg
-                .strip_prefix(buf.as_str())
-                .is_some_and(|r| r.starts_with('='))
-        {
-            return Some(buf.as_str());
-        }
-    }
-    None
-}
-
-/// Value of a **long** option, which `getopt_long_only` accepts in four forms:
-/// `--name value`, `--name=value`, `-name value` and `-name=value`. Returns the value
-/// and how many *extra* arguments it took (0 or 1). `args[i]` is `prefix`, with
-/// nothing or `=` behind it ([`long_flag`]).
-///
-/// With no value there, it is empty and still counted, which puts the parser past the
-/// last argument: how [`parse_args`] knows to refuse the option ([`missing_value`]).
-fn long_opt_value(args: &[String], i: usize, prefix: &str) -> (String, usize) {
-    let attached = args[i].strip_prefix(prefix).unwrap_or_default();
-    if let Some(v) = attached.strip_prefix('=') {
-        (v.to_string(), 0)
-    } else {
-        let next = args.get(i.saturating_add(1)).cloned();
-        (next.unwrap_or_default(), 1)
-    }
+/// The whole name `name` of a long option, with as many dashes as `arg` gave it: how
+/// getopt names it.
+fn spelled(arg: &str, name: &str) -> String {
+    let extra = usize::from(name.starts_with("--") && !arg.starts_with("--"));
+    name.chars().skip(extra).collect()
 }
 
 /// C's `%g` with the default precision of 6 significant digits.
@@ -870,139 +834,8 @@ fn output_file(invalid: &mut Vec<String>, raw: &str, option: &str) -> Option<Str
     }
 }
 
-/// What getopt says of `arg` if it gives a value to an option that takes none:
-/// `--reason=x`.
-fn unwanted_value(arg: &str) -> Option<String> {
-    ["allports", "open", "reason"].iter().find_map(|name| {
-        let mut buf = String::new();
-        let key = long_flag(arg, name, &mut buf)?;
-        Some(format!("option '{key}' doesn't allow an argument"))
-    })
-}
-
-/// Whether `arg` is the long option for the version. The short one is read by
-/// [`read_shorts`].
-fn asks_version(arg: &str) -> bool {
-    arg == "--version" || arg == "-version"
-}
-
-/// Whether `arg` is the long option for help, in the spellings 7.94 takes
-/// (*measured*). `-he` is `--help` cut short, as no other option starts so; `-h` and
-/// what follows it is the short one, unless it is the start of a long name
-/// ([`is_short`]).
-fn asks_help(arg: &str) -> bool {
-    matches!(arg, "--help" | "-help" | "-hel" | "-he")
-}
-
-/// 7.94's long options (`nmap.cc:525-630`), but for a joke one that no short option
-/// shares a letter with. One the port does not have is here all the same: getopt takes
-/// an argument with one dash for a long option first, and only if none starts so for
-/// short ones, so `-ns` is `--nsock-engine` and not `-n -s`.
-const LONG_OPTIONS: &[&str] = &[
-    "version",
-    "verbose",
-    "datadir",
-    "servicedb",
-    "versiondb",
-    "debug",
-    "help",
-    "iflist",
-    "release-memory",
-    "nogcc",
-    "max-os-tries",
-    "max-parallelism",
-    "min-parallelism",
-    "timing",
-    "max-rtt-timeout",
-    "min-rtt-timeout",
-    "initial-rtt-timeout",
-    "excludefile",
-    "exclude",
-    "max-hostgroup",
-    "min-hostgroup",
-    "open",
-    "scanflags",
-    "defeat-rst-ratelimit",
-    "defeat-icmp-ratelimit",
-    "host-timeout",
-    "scan-delay",
-    "max-scan-delay",
-    "max-retries",
-    "oA",
-    "oN",
-    "oM",
-    "oG",
-    "oS",
-    "oH",
-    "oX",
-    "iL",
-    "iR",
-    "sI",
-    "source-port",
-    "randomize-hosts",
-    "nsock-engine",
-    "proxies",
-    "proxy",
-    "discovery-ignore-rst",
-    "osscan-limit",
-    "osscan-guess",
-    "fuzzy",
-    "packet-trace",
-    "version-trace",
-    "data",
-    "data-string",
-    "data-length",
-    "send-eth",
-    "send-ip",
-    "stylesheet",
-    "no-stylesheet",
-    "webxml",
-    "rH",
-    "vv",
-    "ff",
-    "privileged",
-    "unprivileged",
-    "mtu",
-    "append-output",
-    "noninteractive",
-    "spoof-mac",
-    "thc",
-    "badsum",
-    "ttl",
-    "traceroute",
-    "reason",
-    "allports",
-    "version-intensity",
-    "version-light",
-    "version-all",
-    "system-dns",
-    "resolve-all",
-    "unique",
-    "log-errors",
-    "deprecated-xml-osclass",
-    "dns-servers",
-    "port-ratio",
-    "exclude-ports",
-    "top-ports",
-    "script",
-    "script-trace",
-    "script-updatedb",
-    "script-args",
-    "script-args-file",
-    "script-help",
-    "script-timeout",
-    "ip-options",
-    "min-rate",
-    "max-rate",
-    "adler32",
-    "stats-every",
-    "disable-arp-ping",
-    "route-dst",
-    "resume",
-];
-
-/// Whether a short option takes a value (7.94's option string, `nmap.cc:653`).
-#[derive(Clone, Copy, PartialEq)]
+/// Whether an option takes a value.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Takes {
     Nothing,
     /// What is behind it in the same argument, if anything is.
@@ -1011,6 +844,168 @@ enum Takes {
     Value,
 }
 
+/// 7.94's long options (`nmap.cc:525-630`), but for a joke one that no short option
+/// shares a letter with. One the port does not have is here all the same: getopt takes
+/// an argument with one dash for a long option first, and only if none starts so for
+/// short ones, so `-ns` is `--nsock-engine` and not `-n -s`.
+const LONG_OPTIONS: &[(&str, Takes)] = &[
+    ("--version", Takes::Nothing),
+    ("--verbose", Takes::Nothing),
+    ("--datadir", Takes::Value),
+    ("--servicedb", Takes::Value),
+    ("--versiondb", Takes::Value),
+    ("--debug", Takes::Attached),
+    ("--help", Takes::Nothing),
+    ("--iflist", Takes::Nothing),
+    ("--release-memory", Takes::Nothing),
+    ("--nogcc", Takes::Nothing),
+    ("--max-os-tries", Takes::Value),
+    ("--max-parallelism", Takes::Value),
+    ("--min-parallelism", Takes::Value),
+    ("--timing", Takes::Value),
+    ("--max-rtt-timeout", Takes::Value),
+    ("--min-rtt-timeout", Takes::Value),
+    ("--initial-rtt-timeout", Takes::Value),
+    ("--excludefile", Takes::Value),
+    ("--exclude", Takes::Value),
+    ("--max-hostgroup", Takes::Value),
+    ("--min-hostgroup", Takes::Value),
+    ("--open", Takes::Nothing),
+    ("--scanflags", Takes::Value),
+    ("--defeat-rst-ratelimit", Takes::Nothing),
+    ("--defeat-icmp-ratelimit", Takes::Nothing),
+    ("--host-timeout", Takes::Value),
+    ("--scan-delay", Takes::Value),
+    ("--max-scan-delay", Takes::Value),
+    ("--max-retries", Takes::Value),
+    ("--oA", Takes::Value),
+    ("--oN", Takes::Value),
+    ("--oM", Takes::Value),
+    ("--oG", Takes::Value),
+    ("--oS", Takes::Value),
+    ("--oH", Takes::Value),
+    ("--oX", Takes::Value),
+    ("--iL", Takes::Value),
+    ("--iR", Takes::Value),
+    ("--sI", Takes::Value),
+    ("--source-port", Takes::Value),
+    ("--randomize-hosts", Takes::Nothing),
+    ("--nsock-engine", Takes::Value),
+    ("--proxies", Takes::Value),
+    ("--proxy", Takes::Value),
+    ("--discovery-ignore-rst", Takes::Nothing),
+    ("--osscan-limit", Takes::Nothing),
+    ("--osscan-guess", Takes::Nothing),
+    ("--fuzzy", Takes::Nothing),
+    ("--packet-trace", Takes::Nothing),
+    ("--version-trace", Takes::Nothing),
+    ("--data", Takes::Value),
+    ("--data-string", Takes::Value),
+    ("--data-length", Takes::Value),
+    ("--send-eth", Takes::Nothing),
+    ("--send-ip", Takes::Nothing),
+    ("--stylesheet", Takes::Value),
+    ("--no-stylesheet", Takes::Nothing),
+    ("--webxml", Takes::Nothing),
+    ("--rH", Takes::Nothing),
+    ("--vv", Takes::Nothing),
+    ("--ff", Takes::Nothing),
+    ("--privileged", Takes::Nothing),
+    ("--unprivileged", Takes::Nothing),
+    ("--mtu", Takes::Value),
+    ("--append-output", Takes::Nothing),
+    ("--noninteractive", Takes::Nothing),
+    ("--spoof-mac", Takes::Value),
+    ("--thc", Takes::Nothing),
+    ("--badsum", Takes::Nothing),
+    ("--ttl", Takes::Value),
+    ("--traceroute", Takes::Nothing),
+    ("--reason", Takes::Nothing),
+    ("--allports", Takes::Nothing),
+    ("--version-intensity", Takes::Value),
+    ("--version-light", Takes::Nothing),
+    ("--version-all", Takes::Nothing),
+    ("--system-dns", Takes::Nothing),
+    ("--resolve-all", Takes::Nothing),
+    ("--unique", Takes::Nothing),
+    ("--log-errors", Takes::Nothing),
+    ("--deprecated-xml-osclass", Takes::Nothing),
+    ("--dns-servers", Takes::Value),
+    ("--port-ratio", Takes::Value),
+    ("--exclude-ports", Takes::Value),
+    ("--top-ports", Takes::Value),
+    ("--script", Takes::Value),
+    ("--script-trace", Takes::Nothing),
+    ("--script-updatedb", Takes::Nothing),
+    ("--script-args", Takes::Value),
+    ("--script-args-file", Takes::Value),
+    ("--script-help", Takes::Value),
+    ("--script-timeout", Takes::Value),
+    ("--ip-options", Takes::Value),
+    ("--min-rate", Takes::Value),
+    ("--max-rate", Takes::Value),
+    ("--adler32", Takes::Nothing),
+    ("--stats-every", Takes::Value),
+    ("--disable-arp-ping", Takes::Nothing),
+    ("--route-dst", Takes::Value),
+    ("--resume", Takes::Value),
+];
+
+/// A long option as given.
+struct Long<'a> {
+    /// Its whole name, from [`LONG_OPTIONS`].
+    name: &'static str,
+    takes: Takes,
+    /// What is behind its `=`, if it has one.
+    attached: Option<&'a str>,
+}
+
+/// The long option `arg` is, if it is one, as getopt finds it: with one dash or two,
+/// by its name or by any start of it that no other option has. One that several have
+/// is refused, with getopt's message. So `--max-os=3` is `--max-os-tries=3`, and
+/// `--exc` could be three.
+///
+/// `-v` is the short option, though long ones start so: a letter alone is, if it is
+/// one.
+fn long_option(arg: &str) -> Option<Result<Long<'_>, String>> {
+    let (dashes, word) = match arg.strip_prefix("--") {
+        Some(word) => ("--", word),
+        None => ("-", arg.strip_prefix('-')?),
+    };
+    let mut letters = word.chars();
+    let first = letters.next()?;
+    if dashes == "-" && letters.next().is_none() && short_option(first).is_some() {
+        return None;
+    }
+    let (start, attached) = match word.split_once('=') {
+        Some((start, value)) => (start, Some(value)),
+        None => (word, None),
+    };
+    let could_be: Vec<_> = LONG_OPTIONS
+        .iter()
+        .filter(|(name, _)| name[2..].starts_with(start))
+        .collect();
+    let exact = could_be.iter().find(|(name, _)| name[2..] == *start);
+    match (exact, &could_be[..]) {
+        (None, []) => None,
+        (Some((name, takes)), _) | (None, [(name, takes)]) => Some(Ok(Long {
+            name,
+            takes: *takes,
+            attached,
+        })),
+        (None, several) => {
+            let names: String = several
+                .iter()
+                .map(|(name, _)| format!(" '{dashes}{}'", &name[2..]))
+                .collect();
+            Some(Err(format!(
+                "option '{arg}' is ambiguous; possibilities:{names}"
+            )))
+        }
+    }
+}
+
+/// The short option `letter`, if it is one (7.94's option string, `nmap.cc:653`).
 fn short_option(letter: char) -> Option<Takes> {
     match letter {
         '4' | '6' | 'A' | 'F' | 'f' | 'h' | 'I' | 'n' | 'q' | 'R' | 'r' | 'V' => {
@@ -1023,14 +1018,10 @@ fn short_option(letter: char) -> Option<Takes> {
 }
 
 /// Whether getopt reads `arg` as short options: one dash, a letter it knows, and not
-/// the name of a long option or the start of one. `-p=80` is not: `p` starts several.
+/// a long option or the start of one. `-p=80` is not: `p` starts several.
 fn is_short(arg: &str) -> bool {
-    let Some(word) = arg.strip_prefix('-') else {
-        return false;
-    };
-    let name = word.split('=').next().unwrap_or_default();
-    word.chars().next().and_then(short_option).is_some()
-        && (word.len() == 1 || !LONG_OPTIONS.iter().any(|long| long.starts_with(name)))
+    let first = arg.strip_prefix('-').and_then(|word| word.chars().next());
+    first.and_then(short_option).is_some() && long_option(arg).is_none()
 }
 
 /// What [`parse_args`] has to know of the short options given once it has read all.
@@ -1119,7 +1110,7 @@ fn read_shorts(cfg: &mut RunConfig, given: &mut Given, arg: &str, next: Option<&
             'p' => only_once(
                 &mut cfg.invalid,
                 &mut cfg.port_spec,
-                value.to_string(),
+                value,
                 "Only 1 -p option allowed, separate multiple ranges with commas.",
             ),
             'S' => {
@@ -1128,7 +1119,7 @@ fn read_shorts(cfg: &mut RunConfig, given: &mut Given, arg: &str, next: Option<&
                 only_once(
                     &mut cfg.invalid,
                     &mut cfg.spoof_source,
-                    value.to_string(),
+                    value,
                     "You can only use the source option once!",
                 );
             }
@@ -1250,8 +1241,6 @@ fn starts_with_another_dash(arg: &str) -> bool {
 #[allow(clippy::arithmetic_side_effects)]
 pub fn parse_args(args: &[String]) -> RunConfig {
     let mut cfg = RunConfig::default();
-    let mut keybuf = String::new();
-    let mut keybuf2 = String::new();
     let mut given = Given::default();
     // Before any option is read, as in 7.94 (`nmap.cc:632-649`).
     if let Some(i) = args.iter().position(|a| starts_with_another_dash(a)) {
@@ -1263,11 +1252,35 @@ pub fn parse_args(args: &[String]) -> RunConfig {
     }
     let mut i = 0;
     while i < args.len() {
-        let s = args[i].as_str();
+        let arg = args[i].as_str();
+        let long = long_option(arg);
+        // `s` is a long option by its whole name, and `v` the value of one that takes
+        // one. With none there it is empty and still counted, which puts the parser
+        // past the last argument: how it knows to refuse the option, below.
+        let (s, takes, attached) = match &long {
+            Some(Ok(found)) => (found.name, Some(found.takes), found.attached),
+            _ => (arg, None, None),
+        };
         let mut consumed_extra = 0;
+        let v = if takes == Some(Takes::Value) && attached.is_none() {
+            consumed_extra = 1;
+            args.get(i.saturating_add(1)).map_or("", String::as_str)
+        } else {
+            attached.unwrap_or_default()
+        };
         let complaints = cfg.invalid.len();
         let failed = Failed::at(&cfg);
         match s {
+            // Said once: getopt's list of what it could be is long.
+            _ if matches!(long, Some(Err(_))) => {
+                if failed.is_none() {
+                    cfg.invalid.extend(long.and_then(Result::err));
+                }
+            }
+            _ if takes == Some(Takes::Nothing) && attached.is_some() => cfg.invalid.push(format!(
+                "option '{}' doesn't allow an argument",
+                spelled(arg, s)
+            )),
             // The end of the options: a target after it may start with a dash.
             "--" => {
                 for (at, target) in args.iter().enumerate().skip(i + 1) {
@@ -1279,9 +1292,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // 7.94 prints and exits as it reads either (`nmap.cc:1079-1081`,
             // `:1404-1411`): what follows is not looked at, nor are the checks made
             // after every option. It does not get here past an option it refused.
-            _ if asks_version(s) || asks_help(s) => {
+            "--version" | "--help" => {
                 if failed.is_none() {
-                    cfg.show_version = asks_version(s);
+                    cfg.show_version = s == "--version";
                     cfg.show_help = !cfg.show_version;
                     return cfg;
                 }
@@ -1295,36 +1308,33 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             "--verbose" => cfg.verbose = bump(cfg.verbose),
             // `{"debug", optional_argument, 0, 'd'}` (`nmap.cc:531`): `-d`.
-            "--debug" => apply_d(&mut cfg, ""),
+            "--debug" => apply_d(&mut cfg, v),
             // A long option of its own to getopt, which adds 2 (`nmap.cc:946-949`).
-            "-vv" | "--vv" => apply_v(&mut cfg, "v"),
+            "--vv" => apply_v(&mut cfg, "v"),
             // Accepted as a no-op: see ALREADY_SATISFIED.
             _ if ALREADY_SATISFIED.iter().any(|(opt, _)| *opt == s) => {}
             // `--allports` takes no argument. It only widens what `-sV`
             // probes; see the field docs for why it is not related to
             // `--exclude-ports` despite the name.
-            "--allports" | "-allports" => cfg.allports = true,
+            "--allports" => cfg.allports = true,
             // `--open` also sets C's `defeat_rst_ratelimit`, with the comment
             // "If they only want open, don't spend extra time (potentially)
             // distinguishing closed from filtered": a closed answer to a
             // retransmission then adjusts no timing. `timing_params` carries
             // it to the scan engine (`TimingParams::defeat_rst_ratelimit`).
-            "--open" | "-open" => cfg.open_only = true,
-            "--reason" | "-reason" => cfg.reason = true,
+            "--open" => cfg.open_only = true,
+            "--reason" => cfg.reason = true,
             // ---- port selection (M7.8) ----------------------------------
             // `--top-ports` and `--port-ratio` write the SAME field in C
             // (`o.topportlevel`), so the last one wins. Mirrored exactly: two
             // separate fields would let both apply and silently invent a
             // combination nmap has no way to express.
-            _ if long_flag(s, "top-ports", &mut keybuf).is_some() => {
-                let key = long_flag(s, "top-ports", &mut keybuf2).unwrap_or("--top-ports");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--top-ports" => {
                 // C: `strtod`, then reject anything below 1 or non-integral.
                 // The tail is ignored, so `--top-ports 5abc` is five and
                 // `--top-ports 0x10` is sixteen -- both confirmed against the
                 // reference, both a consequence of using strtod at all.
-                let level = crate::timespec::strtod_value(&v);
+                let level = crate::timespec::strtod_value(v);
                 if !level.is_finite() || level < 1.0 || level.trunc() != level {
                     cfg.invalid
                         .push("--top-ports should be an integer 1 or greater".to_string());
@@ -1332,11 +1342,8 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     cfg.top_port_level = Some(level);
                 }
             }
-            _ if long_flag(s, "port-ratio", &mut keybuf).is_some() => {
-                let key = long_flag(s, "port-ratio", &mut keybuf2).unwrap_or("--port-ratio");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                let level = crate::timespec::strtod_value(&v);
+            "--port-ratio" => {
+                let level = crate::timespec::strtod_value(v);
                 // C's range test is `< 0 || >= 1`, so zero passes HERE and is
                 // caught later by gettoppts ("should be a positive ratio below
                 // 1"). Both messages are reproduced, at the same two points.
@@ -1348,10 +1355,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     cfg.top_port_level = Some(level);
                 }
             }
-            _ if long_flag(s, "exclude-ports", &mut keybuf).is_some() => {
-                let key = long_flag(s, "exclude-ports", &mut keybuf2).unwrap_or("--exclude-ports");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--exclude-ports" => {
                 only_once(
                     &mut cfg.invalid,
                     &mut cfg.exclude_ports,
@@ -1361,19 +1365,13 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
 
             // ---- the -T group (M7.7) ------------------------------------
-            // `--max-rtt-timeout` before `--max-retries`? No: they share no
-            // prefix. But `--max-scan-delay` and `--max-retries` do not either,
-            // so these may be ordered freely — unlike --excludefile/--exclude.
-            _ if long_flag(s, "max-rtt-timeout", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "max-rtt-timeout", &mut keybuf2).unwrap_or("--max-rtt-timeout");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--timing" => parse_timing_template(&mut cfg, v),
+            "--max-rtt-timeout" => {
                 // C checks `l < 5` BEFORE the unit guard, and warns below 20ms.
                 cfg.max_rtt_timeout_ms = time_option(
                     &mut cfg,
                     "--max-rtt-timeout",
-                    &v,
+                    v,
                     5,
                     "Bogus --max-rtt-timeout argument specified, must be at least 5ms",
                     50 * 1000,
@@ -1387,104 +1385,75 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     }
                 }
             }
-            _ if long_flag(s, "min-rtt-timeout", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "min-rtt-timeout", &mut keybuf2).unwrap_or("--min-rtt-timeout");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--min-rtt-timeout" => {
                 cfg.min_rtt_timeout_ms = time_option(
                     &mut cfg,
                     "--min-rtt-timeout",
-                    &v,
+                    v,
                     0,
                     "Bogus --min-rtt-timeout argument specified",
                     50 * 1000,
                     GuardPhrasing::SecondsUseMs,
                 );
             }
-            _ if long_flag(s, "initial-rtt-timeout", &mut keybuf).is_some() => {
-                let key = long_flag(s, "initial-rtt-timeout", &mut keybuf2)
-                    .unwrap_or("--initial-rtt-timeout");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--initial-rtt-timeout" => {
                 // C's floor here is `l <= 0`, not `l < 0`: an initial RTT of
                 // zero is refused where a minimum of zero is allowed.
                 cfg.initial_rtt_timeout_ms = time_option(
                     &mut cfg,
                     "--initial-rtt-timeout",
-                    &v,
+                    v,
                     1,
                     "Bogus --initial-rtt-timeout argument specified.  Must be positive",
                     50 * 1000,
                     GuardPhrasing::SecondsUseMs,
                 );
             }
-            // BEFORE `--scan-delay`: `--max-scan-delay` would otherwise never
-            // match, because `long_flag(s, "scan-delay")` does not match it —
-            // but the reverse ordering trap is the same shape as
-            // --excludefile/--exclude, so keep the specific one first as a rule.
-            _ if long_flag(s, "max-scan-delay", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "max-scan-delay", &mut keybuf2).unwrap_or("--max-scan-delay");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--max-scan-delay" => {
                 cfg.max_scan_delay_ms = time_option(
                     &mut cfg,
                     "--max-scan-delay",
-                    &v,
+                    v,
                     0,
                     "Bogus --max-scan-delay argument specified.",
                     100 * 1000,
                     GuardPhrasing::MinutesUseS,
                 );
             }
-            _ if long_flag(s, "scan-delay", &mut keybuf).is_some() => {
-                let key = long_flag(s, "scan-delay", &mut keybuf2).unwrap_or("--scan-delay");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--scan-delay" => {
                 cfg.scan_delay_ms = time_option(
                     &mut cfg,
                     "--scan-delay",
-                    &v,
+                    v,
                     0,
                     "Bogus --scan-delay argument specified.",
                     100 * 1000,
                     GuardPhrasing::MinutesUseMs,
                 );
             }
-            _ if long_flag(s, "host-timeout", &mut keybuf).is_some() => {
-                let key = long_flag(s, "host-timeout", &mut keybuf2).unwrap_or("--host-timeout");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--host-timeout" => {
                 // The guard here is 10000 seconds, not 50 or 100: a host
                 // timeout legitimately runs to hours.
                 cfg.host_timeout_ms = time_option(
                     &mut cfg,
                     "--host-timeout",
-                    &v,
+                    v,
                     0,
                     "Bogus --host-timeout argument specified",
                     10_000 * 1000,
                     GuardPhrasing::HoursUseS,
                 );
             }
-            _ if long_flag(s, "max-retries", &mut keybuf).is_some() => {
-                let key = long_flag(s, "max-retries", &mut keybuf2).unwrap_or("--max-retries");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                let n = c_int(atoi(&v));
+            "--max-retries" => {
+                let n = c_int(atoi(v));
                 if n < 0 {
                     cfg.invalid.push("max-retries must be positive".to_string());
                 } else {
                     cfg.max_retries = u32::try_from(n).ok();
                 }
             }
-            _ if long_flag(s, "min-parallelism", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "min-parallelism", &mut keybuf2).unwrap_or("--min-parallelism");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                let n = c_int(atoi(&v));
+            "--min-parallelism" => {
+                let n = c_int(atoi(v));
                 if n < 1 {
                     cfg.invalid
                         .push("Argument to --min-parallelism must be at least 1!".to_string());
@@ -1497,21 +1466,12 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     cfg.min_parallelism = u32::try_from(n).ok();
                 }
             }
-            _ if long_flag(s, "max-parallelism", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "max-parallelism", &mut keybuf2).unwrap_or("--max-parallelism");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                max_parallelism(&mut cfg, &v);
-            }
-            _ if long_flag(s, "max-hostgroup", &mut keybuf).is_some() => {
-                let key = long_flag(s, "max-hostgroup", &mut keybuf2).unwrap_or("--max-hostgroup");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--max-parallelism" => max_parallelism(&mut cfg, v),
+            "--max-hostgroup" => {
                 // `o.setMaxHostGroupSz(atoi(optarg))` (`nmap.cc:710-711`;
                 // `NmapOps.cc:584-589`). The `int` becomes the `unsigned` the
                 // setter takes, and is compared unsigned.
-                let sz = c_int(atoi(&v)).cast_unsigned();
+                let sz = c_int(atoi(v)).cast_unsigned();
                 let min = cfg.min_hostgroup.unwrap_or(1);
                 if cfg.hostgroup_fatal.is_none() {
                     if sz < min {
@@ -1527,13 +1487,10 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     }
                 }
             }
-            _ if long_flag(s, "min-hostgroup", &mut keybuf).is_some() => {
-                let key = long_flag(s, "min-hostgroup", &mut keybuf2).unwrap_or("--min-hostgroup");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--min-hostgroup" => {
                 // `o.setMinHostGroupSz(atoi(optarg))`, then the warning
                 // (`nmap.cc:712-715`; `NmapOps.cc:578-582`).
-                let n = c_int(atoi(&v));
+                let n = c_int(atoi(v));
                 let sz = n.cast_unsigned();
                 let max = cfg.max_hostgroup.unwrap_or(100_000);
                 if cfg.hostgroup_fatal.is_none() {
@@ -1556,44 +1513,21 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // nmap accepts both spellings for the same behaviour.
             "--osscan-guess" | "--fuzzy" => cfg.osscan_guess = true,
             "--osscan-limit" => cfg.osscan_limit = true,
-            _ if long_flag(s, "max-os-tries", &mut keybuf).is_some() => {
-                let key = long_flag(s, "max-os-tries", &mut keybuf2).unwrap_or("--max-os-tries");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                match usize::try_from(c_int(atoi(&v))) {
-                    Ok(n @ 1..=50) => cfg.max_os_tries = Some(n),
-                    _ => cfg.invalid.push(
-                        "Bogus --max-os-tries argument specified, must be between 1 and 50 \
+            "--max-os-tries" => match usize::try_from(c_int(atoi(v))) {
+                Ok(n @ 1..=50) => cfg.max_os_tries = Some(n),
+                _ => cfg.invalid.push(
+                    "Bogus --max-os-tries argument specified, must be between 1 and 50 \
                          (inclusive)"
-                            .to_string(),
-                    ),
-                }
-            }
+                        .to_string(),
+                ),
+            },
             // ---- NSE (M6.4e) --------------------------------------------
-            // Matched before any long option that is a prefix of another:
-            // `--script` is a prefix of `--script-args`, so the longer names
-            // come first.
-            _ if long_flag(s, "script-args-file", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "script-args-file", &mut keybuf2).unwrap_or("--script-args-file");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                cfg.script_args_file = Some(v);
-            }
-            _ if long_flag(s, "script-args", &mut keybuf).is_some() => {
-                let key = long_flag(s, "script-args", &mut keybuf2).unwrap_or("--script-args");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                cfg.script_args = Some(v);
-            }
-            _ if long_flag(s, "script-timeout", &mut keybuf).is_some() => {
-                let key =
-                    long_flag(s, "script-timeout", &mut keybuf2).unwrap_or("--script-timeout");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--script-args-file" => cfg.script_args_file = Some(v.to_string()),
+            "--script-args" => cfg.script_args = Some(v.to_string()),
+            "--script-timeout" => {
                 // `if (d < 0 || d > LONG_MAX) fatal(...)`; `tval2secs`'s -1
                 // failure is caught by the first test.
-                let d = crate::timespec::tval2secs(&v);
+                let d = crate::timespec::tval2secs(v);
                 #[allow(clippy::cast_precision_loss)]
                 let too_big = d > i64::MAX as f64;
                 if d.is_nan() || d < 0.0 || too_big {
@@ -1603,10 +1537,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                     cfg.script_timeout = Some(d);
                 }
             }
-            _ if long_flag(s, "script", &mut keybuf).is_some() => {
-                let key = long_flag(s, "script", &mut keybuf2).unwrap_or("--script");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--script" => {
                 cfg.script = true;
                 cfg.script_rules.extend(
                     crate::nse::selection::split_arg(v.as_bytes())
@@ -1614,12 +1545,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                         .map(|r| String::from_utf8_lossy(r).into_owned()),
                 );
             }
-            _ if long_flag(s, "datadir", &mut keybuf).is_some() => {
-                let key = long_flag(s, "datadir", &mut keybuf2).unwrap_or("--datadir");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                cfg.datadir = Some(v);
-            }
+            "--datadir" => cfg.datadir = Some(v.to_string()),
             "--version-light" => {
                 cfg.service_version = true;
                 cfg.version_intensity = 2; // nmap: light = intensity 2
@@ -1633,13 +1559,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 cfg.service_version = true;
                 cfg.debugging = bump(cfg.debugging);
             }
-            _ if long_flag(s, "version-intensity", &mut keybuf).is_some() => {
-                let key = long_flag(s, "version-intensity", &mut keybuf2)
-                    .unwrap_or("--version-intensity");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--version-intensity" => {
                 // As in C, junk reads as 0, the lightest scan.
-                match u8::try_from(c_int(atoi(&v))) {
+                match u8::try_from(c_int(atoi(v))) {
                     Ok(n @ 0..=9) => cfg.version_intensity = n,
                     _ => cfg
                         .invalid
@@ -1649,14 +1571,11 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // Packet-shaping options (M7.5). These affect only raw probes; the
             // CLI warns when the chosen scan cannot honour them, as C does at
             // nmap.cc:1817. Each sets `raw_scan_options` for exactly that check.
-            "--badsum" | "-badsum" => {
+            "--badsum" => {
                 cfg.bad_sum = true;
                 cfg.raw_scan_options = true;
             }
-            _ if long_flag(s, "ttl", &mut keybuf).is_some() => {
-                let key = long_flag(s, "ttl", &mut keybuf2).unwrap_or("--ttl");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
+            "--ttl" => {
                 cfg.raw_scan_options = true;
                 // C: `o.ttl = atoi(optarg)` then fatal unless 0..=255. `atoi`
                 // yields 0 for junk, which would silently become a valid TTL of
@@ -1665,7 +1584,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
                 // The message is C's. So are refused a `-0`, and a value past
                 // an `int`, which `atoi` cuts to one that may be in range.
                 // An empty value is no junk but nothing, and 0 as in C.
-                match empty_is_0(&v).parse::<u8>() {
+                match empty_is_0(v).parse::<u8>() {
                     Ok(n) => cfg.ttl = Some(n),
                     Err(_) => cfg.invalid.push(
                         "ttl option must be a number between 0 and 255 (inclusive)".to_string(),
@@ -1675,44 +1594,18 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // Scope options. These take a value, so they MUST consume it: an
             // unimplemented value-taking option used to leave its argument in
             // argv where the positional handler read it as a target, which is
-            // how `--exclude H` got H scanned (M7.0). Now they are implemented,
-            // and `long_opt_value` consumes the argument in either spelling.
-            _ if long_flag(s, "excludefile", &mut keybuf).is_some() => {
-                let key = long_flag(s, "excludefile", &mut keybuf2).unwrap_or("--excludefile");
-                let (v, adv) = long_opt_value(args, i, key);
-                cfg.exclude_file = Some(v);
-                consumed_extra = adv;
-            }
-            // AFTER excludefile: `--exclude` is a prefix of it, and matching in
-            // the other order would read `--excludefile x` as `--exclude` with
-            // the attached value "file", silently excluding a host named "file"
-            // and leaving the real list unread.
-            _ if long_flag(s, "exclude", &mut keybuf).is_some() => {
-                let key = long_flag(s, "exclude", &mut keybuf2).unwrap_or("--exclude");
-                let (v, adv) = long_opt_value(args, i, key);
-                cfg.exclude = Some(v);
-                consumed_extra = adv;
-            }
-            // `-iL` and `--iL` both, as with the output flags: getopt_long_only
-            // matches a long option after one dash or two.
-            _ if long_flag(s, "iL", &mut keybuf).is_some() => {
-                let key = long_flag(s, "iL", &mut keybuf2).unwrap_or("-iL");
-                let (v, adv) = long_opt_value(args, i, key);
+            // how `--exclude H` got H scanned (M7.0). Now every option in
+            // `LONG_OPTIONS` that takes one does, in the port or not.
+            "--excludefile" => cfg.exclude_file = Some(v.to_string()),
+            "--exclude" => cfg.exclude = Some(v.to_string()),
+            "--iL" => {
                 only_once(
                     &mut cfg.invalid,
                     &mut cfg.input_file,
                     v,
                     "Only one input filename allowed",
                 );
-                consumed_extra = adv;
             }
-            // Both spellings, because C nmap accepts both. `getopt_long_only`
-            // (nmap.cc:653) matches a long option after a SINGLE dash, and the
-            // table carries "oN"/"oX"/"oG" as long options — so `-oN f` and
-            // `--oN f` are the same command there. This port matched only the
-            // short spelling, so `--oN` was refused while `-oN` worked: a parity
-            // gap in a feature that is fully implemented, and one found by
-            // running the binary rather than reading it (as M7.0's was).
             // Each of these validates its argument and expands the
             // strftime-style escapes in it, exactly as C does for all four
             // (`nmap.cc:890-915`). Before M7.9 this port did neither, so
@@ -1721,24 +1614,9 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // where the operator asked for a dated series -- and `-oN -foo`
             // happily created a file whose name later shell commands read as a
             // flag.
-            _ if long_flag(s, "oN", &mut keybuf).is_some() => {
-                let key = long_flag(s, "oN", &mut keybuf2).unwrap_or("-oN");
-                let (v, adv) = long_opt_value(args, i, key);
-                cfg.out_normal = output_file(&mut cfg.invalid, &v, "oN");
-                consumed_extra = adv;
-            }
-            _ if long_flag(s, "oX", &mut keybuf).is_some() => {
-                let key = long_flag(s, "oX", &mut keybuf2).unwrap_or("-oX");
-                let (v, adv) = long_opt_value(args, i, key);
-                cfg.out_xml = output_file(&mut cfg.invalid, &v, "oX");
-                consumed_extra = adv;
-            }
-            _ if long_flag(s, "oG", &mut keybuf).is_some() => {
-                let key = long_flag(s, "oG", &mut keybuf2).unwrap_or("-oG");
-                let (v, adv) = long_opt_value(args, i, key);
-                cfg.out_grep = output_file(&mut cfg.invalid, &v, "oG");
-                consumed_extra = adv;
-            }
+            "--oN" => cfg.out_normal = output_file(&mut cfg.invalid, v, "oN"),
+            "--oX" => cfg.out_xml = output_file(&mut cfg.invalid, v, "oX"),
+            "--oG" => cfg.out_grep = output_file(&mut cfg.invalid, v, "oG"),
             // `-oA <base>`: all three formats at once, as <base>.nmap,
             // <base>.gnmap and <base>.xml. The suffixes are not the option
             // letters, and `-oA` does NOT imply `-oS`.
@@ -1747,35 +1625,35 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             // later `-oN` overrides just that one -- which is C's behaviour,
             // since they all assign to the same `delayed_options` members in
             // argument order.
-            _ if long_flag(s, "oA", &mut keybuf).is_some() => {
-                let key = long_flag(s, "oA", &mut keybuf2).unwrap_or("-oA");
-                let (v, adv) = long_opt_value(args, i, key);
-                consumed_extra = adv;
-                match crate::logfile::validate(&v, "oA") {
+            "--oA" => {
+                match crate::logfile::validate(v, "oA") {
                     Err(e) => cfg.invalid.push(e.message()),
                     Ok(()) => {
                         // The suffix is appended BEFORE expansion, which is
                         // safe because no suffix contains a '%': expanding
                         // "s-%Y" and then appending ".nmap" gives the same
                         // string as appending first and expanding after.
-                        let (normal, grep, xml) = crate::logfile::all_formats(&v);
+                        let (normal, grep, xml) = crate::logfile::all_formats(v);
                         cfg.out_normal = Some(normal);
                         cfg.out_grep = Some(grep);
                         cfg.out_xml = Some(xml);
                     }
                 }
             }
-            _ if long_flag(s, "min-rate", &mut keybuf).is_some() => {
-                (cfg.min_rate, consumed_extra) = rate_option(&mut cfg, args, i, "min-rate");
-            }
-            _ if long_flag(s, "max-rate", &mut keybuf).is_some() => {
-                (cfg.max_rate, consumed_extra) = rate_option(&mut cfg, args, i, "max-rate");
-            }
-            // Known, and still not usable as spelled.
-            _ if unwanted_value(s).is_some() => cfg.invalid.extend(unwanted_value(s)),
+            "--min-rate" => cfg.min_rate = rate_option(&mut cfg, v, "min-rate"),
+            "--max-rate" => cfg.max_rate = rate_option(&mut cfg, v, "max-rate"),
             // Any other dash-led token longer than "-" is an option we don't
             // parse yet — record it rather than misread it as a target.
-            _ if s.starts_with('-') && s.len() > 1 => cfg.unrecognized.push(s.to_string()),
+            _ if s.starts_with('-') && s.len() > 1 => {
+                let whole = spelled(arg, s);
+                // Cut short, it says which option it was taken for.
+                cfg.unrecognized
+                    .push(if s == arg || arg.split('=').next() == Some(&whole) {
+                        arg.to_string()
+                    } else {
+                        format!("{arg} ({s})")
+                    });
+            }
             // Everything else is a target expression.
             _ => {
                 cfg.targets.push(s.to_string());
@@ -1800,7 +1678,7 @@ pub fn parse_args(args: &[String]) -> RunConfig {
             }
             if matches!(failed, None | Some(Failed::Invalid)) {
                 cfg.hostgroup_fatal = None;
-                cfg.invalid.push(missing_value(s));
+                cfg.invalid.push(missing_value(arg, s));
             }
         }
     }
@@ -1845,11 +1723,11 @@ pub fn parse_args(args: &[String]) -> RunConfig {
 /// Keep the value of an option that may be given once. A second is refused with
 /// 7.94's words: to use either alone would scan, or leave out, something other than
 /// was asked.
-fn only_once(invalid: &mut Vec<String>, slot: &mut Option<String>, v: String, says: &str) {
+fn only_once(invalid: &mut Vec<String>, slot: &mut Option<String>, v: &str, says: &str) {
     if slot.is_some() {
         invalid.push(says.to_string());
     } else {
-        *slot = Some(v);
+        *slot = Some(v.to_string());
     }
 }
 
@@ -2406,6 +2284,7 @@ mod tests {
             "--help",
             "-help",
             "-he",
+            "--he",
             "-hv",
             "-hV",
             "-hox",
@@ -2421,13 +2300,14 @@ mod tests {
             "--help=x",
             "-help=x",
             "-h=3",
-            "-ho",
+            "--h",
             "--V",
         ] {
             let c = cfg(&[a, "5"]);
             assert!(!c.show_version && !c.show_help, "{a}");
-            assert!(!c.unrecognized.is_empty(), "{a}");
+            assert_eq!(c.unrecognized.len() + c.invalid.len(), 1, "{a}");
         }
+        assert_eq!(cfg(&["-ho", "5"]).host_timeout_ms, Some(5000));
         assert_eq!(cfg(&["-host-timeout=5"]).host_timeout_ms, Some(5000));
         let c = cfg(&["scanme.nmap.org", "10.0.0.0/24"]);
         assert_eq!(c.targets, vec!["scanme.nmap.org", "10.0.0.0/24"]);
@@ -2640,41 +2520,10 @@ mod tests {
             assert!(c.unrecognized.is_empty(), "{arg}: {:?}", c.unrecognized);
             assert!(c.warnings.is_empty(), "{arg}: {:?}", c.warnings);
         };
-        for name in [
-            "datadir",
-            "exclude",
-            "exclude-ports",
-            "excludefile",
-            "host-timeout",
-            "initial-rtt-timeout",
-            "max-hostgroup",
-            "max-os-tries",
-            "max-parallelism",
-            "max-rate",
-            "max-retries",
-            "max-rtt-timeout",
-            "max-scan-delay",
-            "min-hostgroup",
-            "min-parallelism",
-            "min-rate",
-            "min-rtt-timeout",
-            "port-ratio",
-            "scan-delay",
-            "script",
-            "script-args",
-            "script-args-file",
-            "script-timeout",
-            "top-ports",
-            "ttl",
-            "version-intensity",
-            "iL",
-            "oA",
-            "oG",
-            "oN",
-            "oX",
-        ] {
-            let long = format!("--{name}");
-            refused(&long, format!("option '{long}' requires an argument"));
+        // In the port or not.
+        let long = LONG_OPTIONS.iter().filter(|(_, t)| *t == Takes::Value);
+        for (long, _) in long {
+            refused(long, format!("option '{long}' requires an argument"));
             let one = &long[1..];
             refused(one, format!("option '{one}' requires an argument"));
         }
@@ -2819,12 +2668,25 @@ mod tests {
         let c = String::from_utf8_lossy(include_bytes!("../../../../nmap.cc"));
         let table = c.split("struct option long_options[] = {").nth(1);
         let table = table.and_then(|t| t.split("{0, 0, 0, 0}").next());
-        let names: Vec<&str> = table
+        let table: Vec<(String, Takes)> = table
             .expect("the table")
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("{\"")?.split('"').next())
+            .filter_map(|l| {
+                let (name, rest) = l.trim().strip_prefix("{\"")?.split_once("\", ")?;
+                let takes = match rest.split(',').next()? {
+                    "no_argument" => Takes::Nothing,
+                    "optional_argument" => Takes::Attached,
+                    "required_argument" => Takes::Value,
+                    other => panic!("{name}: {other}"),
+                };
+                Some((format!("--{name}"), takes))
+            })
             .collect();
-        assert_eq!(names, LONG_OPTIONS);
+        let ours: Vec<_> = LONG_OPTIONS
+            .iter()
+            .map(|(n, t)| (n.to_string(), *t))
+            .collect();
+        assert_eq!(table, ours);
         let call = c.split("getopt_long_only(argc, argv, \"").nth(1);
         let letters = call.and_then(|t| t.split('"').next()).expect("the letters");
         let mut ours = String::new();
@@ -2932,13 +2794,6 @@ mod tests {
             ("-sTn", "-sn (in -sTn)"),
             ("-sP", "-sP"),
             ("-eth0", "-eth0"),
-            // The start of a long option, and so none of these.
-            ("-ns", "-ns"),
-            ("-no", "-no"),
-            ("-n=3", "-n=3"),
-            ("-v=2", "-v=2"),
-            ("-po=1", "-po=1"),
-            ("-ver", "-ver"),
             ("-xn", "-xn"),
         ] {
             let c = cfg(&[arg]);
@@ -2968,6 +2823,98 @@ mod tests {
         }
         // What a failed option stopped is not answered.
         assert!(!cfg(&["--bogus", "-nV"]).show_version);
+    }
+
+    /// Each *measured* against 7.94: as the option by its whole name.
+    #[test]
+    fn a_long_option_is_known_by_one_dash_and_by_its_start() {
+        for (short, whole) in [
+            (&["-verbose"][..], &["--verbose"][..]),
+            (&["--verb"], &["-v"]),
+            (&["-debug"], &["-d"]),
+            (&["--debug=3"], &["-d3"]),
+            (&["--deb="], &["-d"]),
+            (&["-debug", "3"], &["-d", "3"]),
+            (&["-osscan-guess"], &["--osscan-guess"]),
+            (&["-fuz"], &["--fuzzy"]),
+            (&["-osscan-l"], &["--osscan-limit"]),
+            (&["-version-light"], &["--version-light"]),
+            (&["--version-a"], &["--version-all"]),
+            (&["-version-trace"], &["--version-trace"]),
+            (&["--version-int", "3"], &["--version-intensity", "3"]),
+            (&["--version-i=3"], &["--version-intensity", "3"]),
+            (&["--max-os", "3"], &["--max-os-tries", "3"]),
+            (&["--max-re=5"], &["--max-retries", "5"]),
+            (&["--max-par", "5"], &["-M5"]),
+            (&["--timing", "4"], &["-T4"]),
+            (&["-tim=sneaky"], &["-T1"]),
+            (&["--ope"], &["--open"]),
+            (&["-rea"], &["--reason"]),
+            (&["--excludef", "f", "h"], &["--excludefile", "f", "h"]),
+            (&["--exclude", "f", "h"], &["-exclude=f", "h"]),
+            (&["--script-args-f", "f"], &["--script-args-file", "f"]),
+            (&["--script-args", "a"], &["-script-args=a"]),
+            (&["-port", "0.5"], &["--port-ratio", "0.5"]),
+            (&["--bads"], &["--badsum"]),
+            (&["-l"], &["--log-errors"]),
+            (&["--init", "50ms"], &["--initial-rtt-timeout", "50ms"]),
+            (&["-oN", "f", "--iL", "l"], &["--oN=f", "-iL=l"]),
+        ] {
+            let (s, mut w) = (cfg(short), cfg(whole));
+            w.target_positions.clone_from(&s.target_positions);
+            assert_eq!(s, w, "{short:?}");
+            assert!(
+                s.unrecognized.is_empty() && s.invalid.is_empty(),
+                "{short:?}"
+            );
+            assert_eq!(s == RunConfig::default(), short == ["-l"], "{short:?}");
+        }
+    }
+
+    /// Each *measured* to be refused by 7.94, in these words, but for the last, which
+    /// the port does not have.
+    #[test]
+    fn a_long_option_that_cannot_be_used_is_named_in_full() {
+        for (arg, says) in [
+            ("--osscan", "option '--osscan' is ambiguous; possibilities: '--osscan-limit' '--osscan-guess'"),
+            ("-h=3", "option '-h=3' is ambiguous; possibilities: '-help' '-host-timeout'"),
+            ("--exc=h", "option '--exc=h' is ambiguous; possibilities: '--excludefile' '--exclude' '--exclude-ports'"),
+            ("-u", "option '-u' is ambiguous; possibilities: '-unprivileged' '-unique'"),
+            ("--reas=x", "option '--reason' doesn't allow an argument"),
+            ("-log-e=", "option '-log-errors' doesn't allow an argument"),
+            ("--webxml=x", "option '--webxml' doesn't allow an argument"),
+            ("--max-os", "option '--max-os-tries' requires an argument"),
+            ("-ns", "option '-nsock-engine' requires an argument"),
+            ("--mtu", "option '--mtu' requires an argument"),
+            ("--debug=x", "Invalid argument to -d: \"x\"."),
+        ] {
+            let c = cfg(&[arg]);
+            assert_eq!(c.invalid, [says], "{arg}");
+            assert!(c.unrecognized.is_empty(), "{arg}");
+        }
+        for arg in ["-no", "-n=3", "-v=2", "-ver", "--=x", "-=x", "-p=80"] {
+            let c = cfg(&[arg, "h"]);
+            assert!(c.invalid[0].contains("is ambiguous"), "{arg}: {c:?}");
+            assert_eq!(
+                (c.invalid.len(), &c.targets[..]),
+                (1, &["h".to_string()][..])
+            );
+        }
+        for (arg, says) in [
+            ("--mtu", "--mtu"),
+            ("-mtu=8", "-mtu=8"),
+            ("--script-h", "--script-h (--script-help)"),
+            ("-ns", "-ns (--nsock-engine)"),
+            ("--no-such=8", "--no-such=8"),
+            ("--Verbose", "--Verbose"),
+            ("-c", "-c"),
+        ] {
+            assert_eq!(cfg(&[arg, "8"]).unrecognized, [says], "{arg}");
+        }
+        assert_eq!(cfg(&["--=", "--=", "-="]).invalid.len(), 1);
+        // The value of one the port does not have is no target.
+        let c = cfg(&["--data-len", "8", "h"]);
+        assert_eq!(c.targets, ["h"]);
     }
 
     /// *Measured*. Before it `--` was refused.
@@ -3027,7 +2974,7 @@ mod tests {
             "-oMout",
             "-oout",
         ] {
-            assert_eq!(cfg(&[arg]).unrecognized, [arg]);
+            assert_eq!(cfg(&[arg, "f"]).unrecognized, [arg]);
         }
         for (arg, on) in [("-reason", true), ("--reason", true), ("-open", false)] {
             let c = cfg(&[arg]);
@@ -3406,7 +3353,7 @@ mod tests {
             Some("=10.0.0.9")
         );
         let c = cfg(&["-p=80", "127.0.0.1"]);
-        assert_eq!((c.port_spec, c.unrecognized.len()), (None, 1));
+        assert_eq!((c.port_spec, c.invalid.len()), (None, 1));
         assert_eq!(
             cfg(&["--exclude=10.0.0.2", "127.0.0.1"]).exclude.as_deref(),
             Some("10.0.0.2")

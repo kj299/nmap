@@ -143,10 +143,9 @@ narrower *rendering* of the same result.
         `options::tests::verbosity_two_and_any_debug_turn_on_reason` (12
         command lines); `-vv -p 1` against 7.94 then prints the same table and
         host line, latency apart (`host-line-latency`).
-- [ ] `cli-debug-equals-refused` (`cli`, owner `core::options`) — nmap
-      takes `--debug=N` (`{"debug", optional_argument, 0, 'd'}`,
-      `nmap.cc:531`); the port refuses it, fail-closed, and takes `--debug`
-      and `-dN`. Found by the lfs step's review.
+- [x] `cli-debug-equals-refused` (`core::options`; ports `nmap.cc:531`) —
+      **`--debug=N` was refused.** It is `-dN` to nmap, whose `--debug` takes an
+      optional value, and now to the port. *Measured*.
 - [x] ~~`ipv6-raw-port-scans-unported`~~ — **resolved** at IPv6 scans step e. nmap's
       SYN, UDP, ACK, Window, Maimon, FIN, NULL and Xmas scans over IPv6, to any
       host, all run on the one engine (`sys::group`; `docs/IPV6-SCAN-ANALYSIS.md`):
@@ -1144,7 +1143,7 @@ narrower *rendering* of the same result.
       fails (`nmap.cc:1885-1888`). *Measured* on 117 command lines. What
       still differs is which options are refused, not the order: one the port
       does not have (`-f -V`) or reads more strictly (`-T4abc`, `--ttl 5x`),
-      `long-option-abbreviations-refused` and `attached-input-list-name`.
+      besides `attached-input-list-name`.
 - [x] `dash-not-hyphen-read-as-target` (`core::options::starts_with_another_dash`;
       ports `nmap.cc:632-649`) — **An option whose dash an editor had changed was
       read as a target.** 7.94 looks for such a dash at the start of every argument
@@ -1183,7 +1182,7 @@ narrower *rendering* of the same result.
       `Lhosts`; the port read `hosts`. It has no `-i`, so it now says
       what was likely meant, even where a file `Lhosts` exists, which 7.94
       would scan. *Measured*.
-- [x] `value-of-a-plain-option-dropped` (`core::options::unwanted_value`) — **A
+- [x] `value-of-a-plain-option-dropped` (`core::options::parse_args`) — **A
       value given to an option that takes none was dropped.** 7.94 refuses
       `--reason=x`, `--open=x` and `--allports=x`; the port took the option and
       not the value. It now refuses them in getopt's words. *Measured*.
@@ -1200,12 +1199,17 @@ narrower *rendering* of the same result.
       the file, and says nothing of the others; the C tree here
       (`libnetutil/netutil.cc:3786`) scans both, as the port does. *Measured*:
       `-iL hosts 127.0.0.1`. Open, for the maintainer to decide.
-- [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
-      cut short is not known.** getopt takes any prefix that only one option
-      has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
-      them as unknown options, and scans nothing. Nor does it know these whole with
-      one dash: `-verbose`, `-debug`, `-osscan-guess`, `-fuzzy`, `-osscan-limit`,
-      `-version-light`, `-version-all`, `-version-trace`. *Measured*. Open.
+- [x] `long-option-abbreviations-refused` (`core::options::long_option`; ports
+      getopt's reading of `nmap.cc:525-653`) — **A long option cut short was not
+      known, nor were some with one dash.** getopt takes one dash or two, and any
+      start of a name that only one option has, so 7.94 reads `-verbose`,
+      `--version-int 3` and `--max-os 3`; the port refused them. It now finds
+      every long option as getopt does, but for 7.94's joke `--yoloscan`, and refuses a start that several have
+      (`--osscan`) with getopt's list of them, a value for an option that takes
+      none (`--webxml=x`), and a last one without its value, by its whole name.
+      An option the port does not have takes its value too, which was read as a
+      target (the run was refused). `--timing`, 7.94's long `-T`, is now known.
+      *Measured*, 155 command lines.
 - [x] `osscan-tries-not-capped` (`core::osscan::rounds_allowed`,
       `sys::osscan`, `cli`; ports `osscan2.cc:926-928`,
       `FingerPrintResults.cc:151-201`) — **The OS scan took more rounds than

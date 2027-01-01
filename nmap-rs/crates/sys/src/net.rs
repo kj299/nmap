@@ -172,8 +172,68 @@ fn handshake(local: io::Result<SocketAddr>, addr: SocketAddr) -> Result<(), Conn
 /// - `timeout` elapsed, or any other error → **filtered** (`no-response`).
 ///
 /// Never panics; all outcomes map to a [`ConnectResult`].
-pub async fn tcp_connect(addr: SocketAddr, timeout: Duration) -> ConnectResult {
-    judge(tokio::net::TcpStream::connect(addr), addr, timeout).await
+///
+/// It is made from `source`, if there is one (`-S`): see [`connect_from`].
+pub async fn tcp_connect(
+    source: Option<IpAddr>,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> ConnectResult {
+    judge(connect_from(source, addr), addr, timeout).await
+}
+
+/// A connection to `remote`, from `source` if there is one, as 7.94 binds its sockets
+/// to `-S` (`init_socket`, `scan_engine_connect.cc:436-443`).
+///
+/// 7.94 goes on without an address it cannot bind, from whichever the system picks.
+/// This does not: no connection is made from an address that was not asked for. It is
+/// said once, since [`check_source`] has found the address good before the scan.
+async fn connect_from(
+    source: Option<IpAddr>,
+    remote: SocketAddr,
+) -> io::Result<tokio::net::TcpStream> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let socket = if remote.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    if let Some(source) = source {
+        socket.bind(SocketAddr::new(source, 0)).map_err(|e| {
+            let says = format!("cannot connect from {source}: {e}");
+            SAID.call_once(|| eprintln!("nmap-rs: {says}"));
+            // Not the target's doing, so without the error number of one that is.
+            io::Error::other(says)
+        })?;
+    }
+    socket.connect(remote).await
+}
+
+/// Whether connections can be made from `source`: it is an address of one of the
+/// host's interfaces, which 7.94 wants of `-S` without `-e` (`ipaddr2devname`,
+/// `nmap.cc:1734-1737`), and the system lets a socket have it, which it does not for
+/// an IPv6 link-local one without its interface.
+///
+/// For IPv6, that the system allows it is enough: on a point-to-point interface
+/// [`crate::netif::interfaces`] gives the far end's address for our own, and only IPv4
+/// has addresses that are no interface's but can be bound (`127.0.0.5`).
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_source(source: IpAddr) -> Result<(), String> {
+    let ours = match source {
+        IpAddr::V4(ip) => crate::netif::interfaces()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|i| i.ipv4.iter().any(|n| n.addr == ip)),
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none()
+        }
+    };
+    if !ours {
+        return Err("it is not an address of this machine".to_string());
+    }
+    std::net::UdpSocket::bind((source, 0)).map_or_else(|e| Err(e.to_string()), |_| Ok(()))
 }
 
 /// [`tcp_connect`] with the connect to `addr` given, for a test to make one
@@ -228,9 +288,12 @@ pub struct BannerResult {
 /// [`tcp_connect`], which drops it). Total, non-panicking: connect failure yields
 /// `connected == false`; any read error or the timeout simply ends the window.
 ///
+/// The connection is made from `source`, if there is one (`-S`).
+///
 /// This is the I/O primitive `nmap-core::servicescan` drives — one probe send +
 /// response read. Built on tokio's safe socket API — **no `unsafe`**.
 pub async fn grab_banner(
+    source: Option<IpAddr>,
     addr: SocketAddr,
     send: &[u8],
     connect_timeout: Duration,
@@ -240,18 +303,17 @@ pub async fn grab_banner(
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let start = Instant::now();
-    let mut stream =
-        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                return BannerResult {
-                    connected: false,
-                    data: Vec::new(),
-                    closed: false,
-                    elapsed: start.elapsed(),
-                }
+    let mut stream = match tokio::time::timeout(connect_timeout, connect_from(source, addr)).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            return BannerResult {
+                connected: false,
+                data: Vec::new(),
+                closed: false,
+                elapsed: start.elapsed(),
             }
-        };
+        }
+    };
 
     // Send the probe payload (if any), bounded by the read window.
     if !send.is_empty()
@@ -446,10 +508,48 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let r = tcp_connect(addr, Duration::from_secs(2)).await;
+        let r = tcp_connect(None, addr, Duration::from_secs(2)).await;
         assert_eq!(r.state, PortState::Open);
         assert_eq!(r.reason, Reason::ConnAccept);
         assert!(r.rtt.is_some());
+    }
+
+    /// `-S`: a scan's and a version probe's connections, and a script's sockets, come
+    /// from it. (On Linux all of 127/8 can be bound.)
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
+    #[tokio::test]
+    async fn connections_come_from_the_source_given() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = Some(IpAddr::from([127, 0, 0, 5]));
+        let t = Duration::from_secs(2);
+        assert_eq!(tcp_connect(source, addr, t).await.state, PortState::Open);
+        assert_eq!(Some(listener.accept().await.unwrap().1.ip()), source);
+        let short = Duration::from_millis(50);
+        assert!(grab_banner(source, addr, b"", t, short, 9).await.connected);
+        assert_eq!(Some(listener.accept().await.unwrap().1.ip()), source);
+        // One that cannot be had: no connection, rather than one from elsewhere.
+        let foreign = Some(IpAddr::from([192, 0, 2, 50]));
+        let r = tcp_connect(foreign, addr, t).await;
+        assert_eq!(
+            (r.state, r.reason),
+            (PortState::Filtered, Reason::NoResponse)
+        );
+        assert!(!grab_banner(foreign, addr, b"", t, short, 9).await.connected);
+        let more = tokio::time::timeout(short, listener.accept()).await;
+        assert!(more.is_err(), "{more:?}");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_source_is_one_of_our_own_addresses() {
+        assert_eq!(check_source(Ipv4Addr::LOCALHOST.into()), Ok(()));
+        for foreign in ["192.0.2.50", "0.0.0.0", "127.0.0.5", "2001:db8::50"] {
+            assert!(check_source(foreign.parse().unwrap()).is_err(), "{foreign}");
+        }
     }
 
     #[cfg_attr(miri, ignore = "miri cannot execute real network syscalls")]
@@ -462,7 +562,7 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let r = tcp_connect(addr, Duration::from_secs(2)).await;
+        let r = tcp_connect(None, addr, Duration::from_secs(2)).await;
         assert_eq!(r.state, PortState::Open);
         // Linux keeps a connection reset in the accept queue, and the read
         // gets ECONNRESET. FreeBSD drops it from the queue, and `accept`
@@ -493,7 +593,7 @@ mod tests {
             .unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let r = tcp_connect(addr, Duration::from_secs(2)).await;
+        let r = tcp_connect(None, addr, Duration::from_secs(2)).await;
         assert_eq!(r.state, PortState::Closed);
         assert_eq!(r.reason, Reason::ConnRefused);
     }

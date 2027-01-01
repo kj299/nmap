@@ -1948,7 +1948,8 @@ lands, `[x]` = confirmed by that module's gates.
       `nmap.cc:1734`). The port routes by the target and sends from the address
       whatever it is. *(Found in review at IPv6 scans
       step e and fixed there; the IPv4 half dated from M7.5, and step d's
-      `spoof_src6` had carried it to IPv6.)*
+      `spoof_src6` had carried it to IPv6.)* This is the port scans' sending;
+      OS detection's is `osscan-ignores-spoof-source`.
 - [x] ~~`flagscan-ack-probe-attempt-in-sequence`~~ — **resolved** at IPv6 scans step c:
       nmap puts the encoded attempt in the **acknowledgment** of a probe carrying the
       ACK flag (`-sA`, `-sW`, `-sM`), with sequence 0, because a reply reflects our ack
@@ -4235,14 +4236,39 @@ removed: that one was theatre, this one is unobservable.
       that wrong, measured, and it was undone.) It goes when the engine
       forces `-S`'s device as C does.
 
-- [ ] `connect-scan-ignores-spoof-source` (`cli`) — **a connect scan's
-      sockets are not bound to `-S`; 7.94 binds them.** 7.94's connect engine
-      binds each socket to `-S`'s address (`scan_engine_connect.cc:436-442`),
-      which takes effect when it is one of the host's own addresses, as its
-      warning says (`NmapOps.cc:405`). The port treats `-S` as a raw-only
-      option for a connect scan, says it "will not be honored", and lets the
-      kernel choose the source. Older than M7 step b; the step's host groups
-      still key on `-S`, as 7.94's do.
+- [x] `connect-scan-ignores-spoof-source` (`sys::net::connect_from`,
+      `sys::nsenet`'s `local`; ports `scan_engine_connect.cc:436-443`,
+      `service_scan.cc:2142`, `nse_nsock.cc:423-430`, `:547-555`) — **the
+      run's own connections did not come from `-S`.** 7.94 binds to it the
+      sockets of a connect scan, of `-sV` and of the scripts, unless a script
+      binds its own. The port's came from the address the system chose: a
+      connect scan said so, and `-sS -sV -S` and a script did not. All are now
+      bound to it. Where the address is not this machine's, 7.94 without `-e`
+      refuses the run (`nmap.cc:1734-1737`); so does the port now, if the run
+      may make a connection, a raw scan that falls back to a connect scan
+      too. A raw scan alone may use any address (`spoof-source-receives-too`).
+      *Measured*, 30 command lines, IPv4; IPv6 was not (no IPv6 where this was
+      done). As in 7.94, a script's socket still has the system's address where
+      the script binds it to a port alone, or connects it to an address of the
+      family `-S` is not.
+- [x] `source-bind-failure-ends-the-probe` (`sys::net::connect_from`) — **a
+      socket that cannot be bound to `-S` makes no connection.** 7.94 says so
+      and goes on from the address the system picks (`bind_failed`, and
+      nsock's `mksock_bind_addr`). The port has checked the address before the
+      scan, so this takes one lost while scanning. A connect scan and `-sV` say
+      so once and count the probe as unanswered; a script's `connect` or
+      `sendto` fails, and the script is told. By choice: a target would see an
+      address that was not asked for. An IPv6 link-local `-S`, which cannot be
+      bound without its interface, is refused at the start.
+- [ ] `osscan-ignores-spoof-source` (`sys::osscan::os_scan_host`,
+      `sys::fpengine`) — **`-O`'s probes are not sent from `-S`; 7.94's
+      are** (the target's source, `nmap.cc:2144-2147`). The port sends them
+      from the address it routes the target by, in both families, while the
+      port scan before them goes out from `-S`. *Measured*, with 127.0.0.1 and
+      10.9.9.9 both on the loopback, `-sS -O -S 127.0.0.1 127.0.0.1`: 7.94
+      sends all its TCP, UDP and ICMP probes from 127.0.0.1, the port its OS
+      probes from 10.9.9.9. Found by the review of
+      `connect-scan-ignores-spoof-source`. Open.
 
 - [ ] `special-address-routes` (`sys::route::choose_route`, grouping since M7
       cutover step b) — **for 0.0.0.0, multicast and the limited broadcast,

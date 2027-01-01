@@ -80,6 +80,7 @@ pub struct TokioNet {
     socks: Socks,
     /// Each pending operation's task, and the socket it is on.
     tasks: HashMap<OpId, (Option<SockId>, AbortHandle)>,
+    source: Option<IpAddr>,
 }
 
 impl TokioNet {
@@ -96,7 +97,22 @@ impl TokioNet {
             rx,
             socks: Arc::new(Mutex::new(HashMap::new())),
             tasks: HashMap::new(),
+            source: None,
         })
+    }
+
+    /// With `source` (`-S`) the address of every socket that a script does not bind
+    /// itself (`nse_nsock.cc:423-430`, `:547-555`).
+    #[must_use]
+    pub fn from_source(self, source: Option<IpAddr>) -> Self {
+        Self { source, ..self }
+    }
+
+    /// Where a socket of that family is bound: as the script says, else `-S`, which a
+    /// socket of the other family cannot have.
+    fn local(&self, bound: Option<SocketAddr>, v6: bool) -> Option<SocketAddr> {
+        let source = self.source.filter(|ip| ip.is_ipv6() == v6);
+        bound.or(source.map(|ip| SocketAddr::new(ip, 0)))
     }
 
     fn sock(&self, id: SockId) -> Option<Sock> {
@@ -305,6 +321,7 @@ impl ScriptNet for TokioNet {
         timeout: Option<Duration>,
     ) {
         self.close(sock);
+        let local = self.local(local, remote.is_ipv6());
         let socks = self.socks.clone();
         self.spawn(op, Some(sock), async move {
             let made = match proto {
@@ -342,6 +359,7 @@ impl ScriptNet for TokioNet {
         sni: Option<Vec<u8>>,
     ) {
         self.close(sock);
+        let local = self.local(local, remote.is_ipv6());
         let socks = self.socks.clone();
         self.spawn(op, Some(sock), async move {
             // One time-out for the TCP connect and the handshake together
@@ -400,7 +418,7 @@ impl ScriptNet for TokioNet {
         v6: bool,
         local: Option<SocketAddr>,
     ) -> Result<(), String> {
-        let bind = local.unwrap_or_else(|| unspecified(v6));
+        let bind = self.local(local, v6).unwrap_or_else(|| unspecified(v6));
         let u = self
             .rt
             .block_on(UdpSocket::bind(bind))

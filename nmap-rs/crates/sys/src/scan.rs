@@ -50,6 +50,8 @@ pub struct ConnectScanConfig {
     /// validated, and then did nothing. Passing the resolved set in is what
     /// makes those options real.
     pub params: TimingParams,
+    /// `-S`: the address to connect from.
+    pub source: Option<IpAddr>,
     /// Hard ceiling on concurrent connects per host (nmap's `--max-parallelism`;
     /// `0` = the template default). Caps each congestion window.
     pub max_parallelism: usize,
@@ -103,7 +105,9 @@ const CONNECT_PING_SCORE: u32 = 10;
 /// [`ScanResults`] in target order.
 pub async fn connect_scan(targets: &[IpAddr], config: &ConnectScanConfig) -> ScanResults {
     let sockets = max_sockets_allowed(config.max_parallelism);
-    connect_scan_with(targets, config, sockets, tcp_connect).await
+    let source = config.source;
+    let connect = move |addr, timeout| tcp_connect(source, addr, timeout);
+    connect_scan_with(targets, config, sockets, connect).await
 }
 
 /// [`connect_scan`] with the connect each probe makes given: `tcp_connect`, or in
@@ -1024,6 +1028,7 @@ mod tests {
             ports,
             template: TimingTemplate::Normal,
             params: TimingParams::default(),
+            source: None,
             max_parallelism: 0,
         }
     }
@@ -1345,7 +1350,10 @@ mod tests {
         ];
         let mut group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         let mut rate = RateLimiter::new(None, None);
-        run_group(&mut ctxs, &mut group, &mut rate, tcp_connect).await;
+        run_group(&mut ctxs, &mut group, &mut rate, |a, t| {
+            tcp_connect(None, a, t)
+        })
+        .await;
         let now = hostclock::now();
         let fast = &ctxs[0].host.clock;
         assert!(!fast.is_running());

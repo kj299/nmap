@@ -187,6 +187,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A connection can be made only from an address of this machine. 7.94 wants that of
+    // `-S` in every run without `-e` (`nmap.cc:1734-1737`), which the port does not
+    // have: a raw scan alone may use another (`spoof-source-receives-too`).
+    let once = RunOnce {
+        // One of the two, by the scan's family.
+        source: (overrides.spoof_src.map(IpAddr::from)).or(overrides.spoof_src6.map(IpAddr::from)),
+        ..RunOnce::default()
+    };
+    if once.source.is_some() && may_connect(&cfg) && !once.can_connect() {
+        return ExitCode::FAILURE;
+    }
     // Raw-only options with a scan that cannot send raw packets. C warns and
     // continues here (nmap.cc:1817) and so do we — these options shape packets
     // rather than constrain scope, so ignoring one does not scan more hosts or
@@ -200,18 +211,18 @@ async fn main() -> ExitCode {
         if cfg.bad_sum {
             dropped.push("--badsum");
         }
-        if cfg.spoof_source.is_some() {
-            dropped.push("-S");
+        // `-S` is honored: the scan's connections are made from it.
+        if !dropped.is_empty() {
+            eprintln!(
+                "nmap-rs: {} {} raw socket access and will not be honored for TCP connect scan",
+                dropped.join(", "),
+                if dropped.len() == 1 {
+                    "requires"
+                } else {
+                    "require"
+                }
+            );
         }
-        eprintln!(
-            "nmap-rs: {} {} raw socket access and will not be honored for TCP connect scan",
-            dropped.join(", "),
-            if dropped.len() == 1 {
-                "requires"
-            } else {
-                "require"
-            }
-        );
     }
 
     // One timestamp for the whole run: the banner, the XML, and every `%`
@@ -357,7 +368,9 @@ async fn main() -> ExitCode {
     // NSE (M6.4e): `open_nse`, then the pre-scan phase, before any scanning
     // (`nmap.cc:2084-2099`).
     let nse = if cfg.script {
-        match tokio::task::block_in_place(|| nse::Nse::start(nse_setup(&cfg, services.as_ref()))) {
+        match tokio::task::block_in_place(|| {
+            nse::Nse::start(nse_setup(&cfg, services.as_ref(), once.source))
+        }) {
             Ok(n) => Some(n),
             Err(e) => {
                 eprintln!("NSE: failed to initialize the script engine:\n{e}\n\nQUITTING!");
@@ -416,9 +429,7 @@ async fn main() -> ExitCode {
     // port count and timing, held within --min/--max-hostgroup, and, when the
     // run routes its targets, homogeneous in route.
     // `-S` is every routed target's source, whatever the scan type, as in
-    // 7.94 (`nmap.cc:2144-2147`), which also binds a connect scan's sockets
-    // to it (`scan_engine_connect.cc:436-442`); the port's connect scan does
-    // not (`connect-scan-ignores-spoof-source`), but its groups are 7.94's.
+    // 7.94 (`nmap.cc:2144-2147`); a connect scan's sockets are bound to it too.
     let router = if routes_targets(&cfg) {
         nmap_sys::route::GroupRouter::new(
             overrides.spoof_src.map(std::net::Ipv4Addr::from),
@@ -438,7 +449,6 @@ async fn main() -> ExitCode {
                 item: name,
             });
 
-    let once = RunOnce::default();
     let mut totals = nmap_core::output::RunTotals::default();
     let mut os_block = String::new();
     for (k, group) in nmap_core::hostgroup::HostGroups::new(members, sizing).enumerate() {
@@ -552,6 +562,25 @@ fn routes_targets(cfg: &RunConfig) -> bool {
         let _ = cfg;
         false
     }
+}
+
+/// Whether the run may make connections of its own: a connect scan, `-sV`, scripts, or
+/// a raw scan that cannot be done here and so will be a connect scan.
+fn may_connect(cfg: &RunConfig) -> bool {
+    #[cfg(feature = "pcap")]
+    let falls_back = || {
+        nmap_sys::rawio::RawIpv4Sender::new()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    #[cfg(not(feature = "pcap"))]
+    let falls_back = || true;
+    cfg.service_version
+        || cfg.script
+        || match cfg.scan {
+            ScanKind::List => false,
+            ScanKind::Connect => true,
+            _ => falls_back(),
+        }
 }
 
 /// What `determineScanGroupSize` reads of the run (`scan_engine.cc:1218`).
@@ -750,6 +779,8 @@ impl Sinks {
 /// send raw packets, does not try again for the next group.
 #[derive(Default)]
 struct RunOnce {
+    /// `-S`.
+    source: Option<IpAddr>,
     /// `-sV`'s probe database, parsed and compiled on first use. `None` inside
     /// when the file is missing: the warning is printed once.
     probes: std::cell::OnceCell<Option<(Arc<ProbeDb>, Arc<CompiledDb>)>>,
@@ -774,11 +805,33 @@ struct RunOnce {
 }
 
 impl RunOnce {
-    /// Fall back to a connect scan, saying why the first time only.
+    /// Fall back to a connect scan, saying why the first time only. With a `-S` that
+    /// it cannot be made from, the run ends: it would show the targets another address
+    /// than the one asked for. [`may_connect`] has seen to the lack of privilege or of
+    /// `pcap` before any output was opened, so this takes a raw scan that fails to
+    /// start, and leaves the output files as `exit_if_capture_failed` does.
     fn fall_back(&self, why: &str) {
         if !self.connect_fallback.replace(true) {
             eprintln!("{why}");
+            if !self.can_connect() {
+                std::process::exit(1);
+            }
         }
+    }
+
+    /// Whether connections can be made from `-S`, if it was given. Says so if not.
+    fn can_connect(&self) -> bool {
+        let Some(source) = self.source else {
+            return true;
+        };
+        let checked = nmap_sys::net::check_source(source);
+        if let Err(e) = &checked {
+            eprintln!(
+                "nmap-rs: cannot connect from {source} (-S): {e}. A connect scan, -sV and \
+                 scripts need one of this machine's own addresses."
+            );
+        }
+        checked.is_ok()
     }
 }
 
@@ -811,7 +864,8 @@ async fn run_scan(
             ..Default::default()
         },
         ScanKind::Connect => {
-            connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
+            let ccfg = connect_cfg(ports, template, params, max_par, once.source);
+            connect_scan(ips, &ccfg).await
         }
         ScanKind::Syn => {
             syn_or_fallback(once, ips, ports, template, params, max_par, overrides).await
@@ -906,6 +960,7 @@ fn connect_cfg(
     template: TimingTemplate,
     params: TimingParams,
     max_par: usize,
+    source: Option<IpAddr>,
 ) -> ConnectScanConfig {
     ConnectScanConfig {
         ports: ports.to_vec(),
@@ -914,6 +969,7 @@ fn connect_cfg(
         // engine used to re-derive this from the template alone, which
         // silently dropped --max-rtt-timeout, --max-retries and --scan-delay.
         params,
+        source,
         max_parallelism: max_par,
     }
 }
@@ -947,7 +1003,7 @@ async fn syn_or_fallback(
     max_par: usize,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par, once.source);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -988,7 +1044,11 @@ async fn syn_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
+    connect_scan(
+        ips,
+        &connect_cfg(ports, template, params, max_par, once.source),
+    )
+    .await
 }
 
 /// Run a `-sU` UDP scan, falling back to a connect scan on missing privilege or setup
@@ -1005,7 +1065,7 @@ async fn udp_or_fallback(
     max_par: usize,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par, once.source);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -1089,7 +1149,11 @@ async fn udp_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a TCP connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
+    connect_scan(
+        ips,
+        &connect_cfg(ports, template, params, max_par, once.source),
+    )
+    .await
 }
 
 /// Run a stateless TCP flag scan (`-sA`/`-sW`/`-sM`/`-sF`/`-sN`/`-sX`), falling back to
@@ -1109,7 +1173,7 @@ async fn flag_or_fallback(
     scan: nmap_core::classify::ScanType,
     overrides: PacketOverrides,
 ) -> ScanResults {
-    let ccfg = connect_cfg(ports, template, params, max_par);
+    let ccfg = connect_cfg(ports, template, params, max_par, once.source);
     let connect = || connect_scan(ips, &ccfg);
     if once.connect_fallback.get() {
         return connect().await;
@@ -1153,7 +1217,11 @@ async fn flag_or_fallback(
     once.fall_back(
         "nmap-rs: this build lacks raw-scan support (rebuild with --features pcap); running a TCP connect scan (-sT)",
     );
-    connect_scan(ips, &connect_cfg(ports, template, params, max_par)).await
+    connect_scan(
+        ips,
+        &connect_cfg(ports, template, params, max_par, once.source),
+    )
+    .await
 }
 
 /// Run `-sV` over every open TCP port and merge the results back into `results`.
@@ -1536,6 +1604,7 @@ async fn run_service_version(
 
     let sv_cfg = ServiceScanConfig {
         intensity: cfg.version_intensity,
+        source: once.source,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         header_month: month,
@@ -1940,7 +2009,11 @@ async fn build_excludes(cfg: &RunConfig) -> Result<ExcludeSet, String> {
 }
 
 /// What the script engine reads of the run (`open_nse`, `cnse`).
-fn nse_setup(cfg: &RunConfig, services: Option<&ServiceTable>) -> nse::Setup {
+fn nse_setup(
+    cfg: &RunConfig,
+    services: Option<&ServiceTable>,
+    source: Option<IpAddr>,
+) -> nse::Setup {
     let timeout = cfg.script_timeout_secs();
     // The stall limit (`nse-stall-limit`): `--script-timeout` when one is in
     // force, else ten minutes. A limit below a second would stop a phase
@@ -1981,6 +2054,7 @@ fn nse_setup(cfg: &RunConfig, services: Option<&ServiceTable>) -> nse::Setup {
         version_intensity: i64::from(cfg.version_intensity),
         ttl: cfg.ttl.map_or(-1, i64::from),
         ipv6: cfg.ipv6,
+        source,
         min_parallelism: cfg.min_parallelism.map_or(0, i64::from),
         max_parallelism: cfg.max_parallelism.map_or(0, i64::from),
         services: services.cloned(),

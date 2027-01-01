@@ -30,6 +30,8 @@ pub struct ServiceScanConfig {
     pub intensity: u8,
     /// Per-connect timeout for each probe.
     pub connect_timeout: Duration,
+    /// `-S`: the address to connect from.
+    pub source: Option<IpAddr>,
     /// Cap on banner bytes read per probe (bounds memory on a chatty/hostile port).
     pub max_banner_bytes: usize,
     /// Max concurrent (host, port) probes in flight.
@@ -53,6 +55,7 @@ impl Default for ServiceScanConfig {
         ServiceScanConfig {
             intensity: nmap_core::servicescan::DEFAULT_INTENSITY,
             connect_timeout: Duration::from_secs(5),
+            source: None,
             max_banner_bytes: 64 * 1024,
             max_parallelism: 16,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -210,6 +213,7 @@ async fn scan_one_port(
         };
 
         let banner = grab_banner(
+            config.source,
             addr,
             send,
             config.connect_timeout,

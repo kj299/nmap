@@ -481,8 +481,8 @@ retrospective rather than quietly picking a convention per module.
   not produce an empty trusted comment — it substitutes `timestamp:<unix>\tfile:<name>`
   — so the empty-comment case is only reachable from a non-stock signer, which is why
   it is an explicit negative test rather than assumed unreachable.
-- **`--exclude` is a linear walk per target.** `ExcludeSet::contains` tries every
-  entry for every address; nmap keeps a trie (`nbase/nbase_addrset.c`). 64,000
-  exclusions over 65,536 loopback targets took 38 s on 2026-12-31, and 0.7 s with
-  one. The answers are the same. Sorting the single addresses, or a trie, removes
-  it (`THREAT-MODEL.md` §9 declares the cost until then).
+- **A scattered exclusion is still walked per target.** `ExcludeSet` keeps
+  addresses, CIDR blocks and most ranges as sorted intervals. A spec of over 64
+  intervals, such as `172.16.*.1`, is tried for every address, as nmap tries
+  every spec with a range: 16,000 of them over 65,536 targets took 23 s on
+  2026-12-31. A bitmap of spec numbers for each octet value would remove it.

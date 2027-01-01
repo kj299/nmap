@@ -32,9 +32,12 @@ axis "items of a -p list" --sizes 1000,4000,16000 \
   --cmd "$SCAN -p \$(cat {input}) 127.0.0.1" --time-exp 1 --max-rss-mb 64
 axis "lines of an -iL file" --sizes 1000,4000,16000 --gen "$ADDRS" \
   --cmd "$SCAN -p 1 -iL {input}" --time-exp 1 --max-rss-mb 64
-# Linear in the exclusions for a fixed 2,048 targets; the two multiply.
-axis "lines of an --excludefile" --sizes 4000,16000,64000 --gen "$ADDRS" \
-  --cmd "$SCAN -p 1 --excludefile {input} 127.128.0.0/21" --time-exp 1 --mem-exp 1
+# As many targets as exclusions: with either held still, a walk of the whole
+# list for every target reads as linear. Every other address, so none merge.
+axis "lines of an --excludefile, and as many targets" --sizes 4096,16384,65536 \
+  --gen 'python3 -c "print(chr(10).join(f\"127.{i>>15}.{i>>7&255}.{2*i&255}\" for i in range(1, {n}+1)))" > {input}' \
+  --cmd "$SCAN -p 1 --excludefile {input} 127.128.0.0/\$(python3 -c 'print(33 - ({n}).bit_length())')" \
+  --time-exp 1 --max-rss-mb 64
 # Quadratic, and declared: only --min-hostgroup makes a group over 1,024.
 axis "hosts of one group (--min-hostgroup N)" --sizes 4096,8192,16384 \
   --cmd "$SCAN -p 1 --min-hostgroup {n} 127.0.0.0/\$(python3 -c 'print(33 - ({n}).bit_length())')" \

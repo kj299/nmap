@@ -5885,5 +5885,78 @@
     "expect": [
       "build6::tests::ns_uses_hop_limit_255_and_every_other_probe_its_own"
     ]
+  },
+  {
+    "name": "osscan-merge: one result a test",
+    "file": "crates/core/src/osdb/model.rs",
+    "old": ".map(|test| ((test.id, &test.values), test))",
+    "new": ".map(|test| ((test.id, &test.values[..0]), test))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osdb::model"
+    ],
+    "expect": [
+      "osdb::model::tests::merged_tests_are_each_result_once_in_the_c_order"
+    ]
+  },
+  {
+    "name": "osscan-merge: set before unset",
+    "file": "crates/core/src/osdb/model.rs",
+    "old": ".map(|test| ((test.id, &test.values), test))",
+    "new": ".map(|test| ((test.id, std::cmp::Reverse(&test.values)), test))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osdb::model"
+    ],
+    "expect": [
+      "osdb::model::tests::merged_tests_are_each_result_once_in_the_c_order"
+    ]
+  },
+  {
+    "name": "osscan-merge: the first round alone",
+    "file": "crates/core/src/osscan.rs",
+    "old": "merge_tests(r.fingerprints.iter().copied())",
+    "new": "merge_tests(r.fingerprints.iter().copied().take(1))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests"
+    ],
+    "expect": [
+      "osscan::tests::the_report_has_the_tests_of_every_round"
+    ]
+  },
+  {
+    "name": "osscan-merge: the best round alone",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "self.rounds.iter().map(|o| &o.fingerprint).collect()",
+    "new": "self.rounds.iter().skip(self.best).take(1).map(|o| &o.fingerprint).collect()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "osscan::tests::every_round_has_ports_and_numbers_of_its_own"
+    ],
+    "expect": [
+      "osscan::tests::every_round_has_ports_and_numbers_of_its_own"
+    ]
   }
 ]

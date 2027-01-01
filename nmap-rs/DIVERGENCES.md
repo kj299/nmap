@@ -362,8 +362,19 @@ narrower *rendering* of the same result.
       over a fingerprint whose every line already ends in a newline. And
       normal output has a blank line after the port table where 7.94 has
       none, a symptom of the OS block's placement after "Nmap done"
-      (`os-block-held-for-the-run`, `nse-os-block-after-scripts`). *Measured in the review of
+      (`os-block-held-for-the-run`, `nse-os-block-after-scripts`). Nor is the
+      second caller of `mergeFPs` ported: from `-d2` on, 7.94 also writes "No
+      OS matches for HOST by new os scan system." and the merged fingerprint,
+      not wrapped, for a host with no perfect match (`printFP`,
+      `osscan2.cc:890-910`; read, not measured). *Measured in the review of
       `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
+- [ ] `xml-control-characters-unescaped` (`core::output::xml_escape`; ports
+      `escape`, `xml.cc`) — **a line break in an attribute is written as it
+      is, where 7.94 writes `&#xa;`.** An XML reader turns it into a space, so
+      `<osfingerprint>` loses its lines. 7.94 escapes every control
+      character so, every byte past ASCII, and the second of two dashes
+      (`&#45;`). Found in review of `osscan-rounds-not-merged`; read, not
+      measured. Open.
 - [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
       `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's
       is.** Against a test OS database with two perfect matches for the
@@ -1237,12 +1248,20 @@ narrower *rendering* of the same result.
       `every_tcp_and_icmp_probe_has_the_ttl_and_ip_id_drawn_for_it`,
       `every_hop_limit_is_drawn_from_37_to_59_or_is_the_one_asked_for`,
       `ns_uses_hop_limit_255_and_every_other_probe_its_own`.
-- [ ] `osscan-rounds-not-merged` (`cli::run_os_detection`; ports `mergeFPs`,
-      `osscan.cc:874`, called by `output.cc:1641` and `osscan2.cc:901`) —
-      **the fingerprint printed is the best round's alone; 7.94 prints the
-      tests of all rounds**, each that differs from the others on a line of
-      its own, in the text and in `<osfingerprint>`. Found in review of
-      `osscan-rounds-reuse-ports`. Open.
+- [x] `osscan-rounds-not-merged` (`core::osdb::model::merge_tests`; ports
+      `mergeFPs` and `FingerTestCmp`, `osscan.cc:874` and `:835`, called by
+      `output.cc:1641`) — **the fingerprint printed was the best round's
+      alone; 7.94 prints the tests of all rounds**, each result once and those
+      of one test on lines of their own, in the order of their values, in the
+      text and in `<osfingerprint>`. So does the port now. Which matches are
+      named is still up to the best round alone, as in 7.94. Two limits of the
+      C are not ported: it ends the run with "Merged fingerprint too long"
+      or "Wrapped result too long!" at about 10 kB, and writes "(Too many)" in place of the tests of more
+      than 32 rounds (`--max-os-tries` goes to 50). *Measured* with
+      `ipid_target.py` (`changed`: three rounds of a host that answers
+      otherwise after the first). Tests:
+      `merged_tests_are_each_result_once_in_the_c_order`,
+      `the_report_has_the_tests_of_every_round`.
 - [ ] `osscan-battery-always-whole` (`sys::osscan::run_round`; ports
       `buildTUIProbeList`, `osscan2.cc:1467-1487`) — **the `OPS` six and `T1`
       go out in every round**, where 7.94 sends them only if the `SEQ`

@@ -6,7 +6,7 @@
 //! is entirely a function of its inputs — no socket touches any of it:
 //!
 //! * **when a host is done** — a round that produced a perfect match completes the host;
-//!   otherwise nmap retries, and the best fingerprint *across all rounds* is reported
+//!   otherwise nmap retries, and the best match *across all rounds* is reported
 //!   ([`best_round`], porting `findBestFPs`);
 //! * **how far away the host is** — [`attribute_distance`], porting the priority ladder in
 //!   `endRound`, which prefers facts we already know over anything the target told us;
@@ -16,7 +16,7 @@
 
 use crate::ipid::IpidSequence;
 use crate::model::{Port, PortState, Protocol};
-use crate::osdb::model::FingerPrint;
+use crate::osdb::model::{merge_tests, FingerPrint};
 use crate::osdb::score::{MatchResults, ScanOutcome};
 use crate::osprobe::seq::TsSequence;
 
@@ -191,7 +191,7 @@ impl Round {
     }
 }
 
-/// Pick the round whose fingerprint to report, porting `findBestFPs`.
+/// Pick the round whose matches to report, porting `findBestFPs`.
 ///
 /// nmap retries OS detection several times; each round produces its own fingerprint,
 /// because replies that were dropped in one round may arrive in the next. The round with
@@ -199,8 +199,8 @@ impl Round {
 /// matched perfectly.
 ///
 /// Returns `None` only when there were no rounds at all — a run where every round scored
-/// nothing still reports its first round, which is what carries the fingerprint the user
-/// is asked to submit.
+/// nothing still reports its first round. The fingerprint the user is asked to submit is
+/// that of all rounds ([`merge_tests`]).
 #[must_use]
 pub fn best_round(rounds: &[Round]) -> Option<usize> {
     if rounds.is_empty() {
@@ -564,8 +564,9 @@ pub struct HostOsReport {
 pub struct Report<'a> {
     /// The chosen round's match results.
     pub matches: &'a MatchResults,
-    /// The chosen round's fingerprint, printed when it is fit to submit.
-    pub fingerprint: &'a FingerPrint,
+    /// The fingerprint of every round, printed as one ([`merge_tests`]) when it is fit to
+    /// submit.
+    pub fingerprints: Vec<&'a FingerPrint>,
     /// Why the fingerprint should not be submitted, if so.
     pub submission_reason: Option<&'a str>,
     /// Hop count and how it was found.
@@ -604,6 +605,7 @@ pub struct Report<'a> {
 pub fn render(r: &Report) -> String {
     let mut out = String::new();
     let too_many = too_many_matches(r.matches, r.debugging);
+    let tests = merge_tests(r.fingerprints.iter().copied());
 
     // Not when too many match: 7.94 gives no warning about results it does
     // not show (`output.cc:1866-1869`).
@@ -618,7 +620,7 @@ pub fn render(r: &Report) -> String {
     if too_many {
         out.push_str("Too many fingerprints match this host to give specific OS details\n");
         if r.always_show_fingerprint {
-            out.push_str(&r.fingerprint.render_tests());
+            out.push_str(&tests);
         }
     } else if r.matches.outcome == Some(ScanOutcome::Success) && perfect > 0 {
         // Perfect matches: name them all on one line.
@@ -635,7 +637,7 @@ pub fn render(r: &Report) -> String {
         // A perfect match is not a submission request, but `-d`/`-vv` still shows the
         // observation the match was made from.
         if r.always_show_fingerprint {
-            out.push_str(&r.fingerprint.render_tests());
+            out.push_str(&tests);
         }
     } else if r.matches.outcome == Some(ScanOutcome::Success) {
         // Matches, but none perfect. Guesses are printed only when asked for, or when the
@@ -654,7 +656,7 @@ pub fn render(r: &Report) -> String {
         match r.submission_reason {
             None => {
                 out.push_str("No exact OS matches for host (If you know what OS is running on it, see https://nmap.org/submit/ ).\n");
-                out.push_str(&r.fingerprint.render_tests());
+                out.push_str(&tests);
             }
             Some(reason) => {
                 if r.verbose {
@@ -662,7 +664,7 @@ pub fn render(r: &Report) -> String {
                 }
                 out.push_str("No exact OS matches for host (test conditions non-ideal).\n");
                 if r.always_show_fingerprint {
-                    out.push_str(&r.fingerprint.render_tests());
+                    out.push_str(&tests);
                 }
             }
         }
@@ -670,13 +672,13 @@ pub fn render(r: &Report) -> String {
         match r.submission_reason {
             None => {
                 out.push_str("No OS matches for host (If you know what OS is running on it, see https://nmap.org/submit/ ).\n");
-                out.push_str(&r.fingerprint.render_tests());
+                out.push_str(&tests);
             }
             Some(reason) => {
                 out.push_str(&format!("OS fingerprint not ideal because: {reason}\n"));
                 out.push_str("No OS matches for host\n");
                 if r.always_show_fingerprint {
-                    out.push_str(&r.fingerprint.render_tests());
+                    out.push_str(&tests);
                 }
             }
         }
@@ -1205,7 +1207,7 @@ mod tests {
     ) -> Report<'a> {
         Report {
             matches,
-            fingerprint: fp,
+            fingerprints: vec![fp],
             submission_reason: reason,
             distance: Distance {
                 hops: Some(3),
@@ -1236,6 +1238,26 @@ mod tests {
         assert!(out.contains("Network Distance: 3 hops\n"), "{out}");
         // A perfect match is not a submission request.
         assert!(!out.contains("nmap.org/submit"), "{out}");
+    }
+
+    /// `merge_fpr` has every round, not the best alone.
+    #[test]
+    fn the_report_has_the_tests_of_every_round() {
+        use crate::osdb::model::{FingerTest, TestId};
+        let print = |window: &str| {
+            let mut ecn = FingerTest::new(TestId::Ecn);
+            ecn.set("W", window);
+            FingerPrint {
+                tests: vec![ecn],
+                ..FingerPrint::default()
+            }
+        };
+        let (one, two, seq) = (print("4000"), print("2000"), SeqReport::default());
+        let m = results(ScanOutcome::NoMatches, 0, vec![]);
+        let mut r = report_for(&m, &one, &seq, None);
+        r.fingerprints = vec![&one, &two, &one];
+        let out = render(&r);
+        assert!(out.contains("\nECN(W=2000)\nECN(W=4000)\nNetwork"), "{out}");
     }
 
     #[test]

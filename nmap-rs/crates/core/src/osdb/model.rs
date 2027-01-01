@@ -7,6 +7,8 @@
 //! `ECN`, `T1`–`T7`, `U1`, `IE` — each holding a fixed set of named attributes whose
 //! values are [`crate::osdb::expr`] expressions.
 
+use std::collections::BTreeMap;
+
 /// Number of fingerprint tests, matching the C's `NUM_FPTESTS`.
 pub const NUM_FPTESTS: usize = 13;
 /// Widest attribute list of any test, matching the C's `FP_MAX_TEST_ATTRS`.
@@ -268,15 +270,32 @@ impl FingerPrint {
     /// returns an owned `String` that always holds the whole fingerprint.
     #[must_use]
     pub fn render_tests(&self) -> String {
-        let mut out = String::new();
-        for id in TestId::ALL {
-            if let Some(test) = self.test(id) {
-                out.push_str(&test.render());
-                out.push('\n');
-            }
-        }
-        out
+        merge_tests([self])
     }
+}
+
+/// Render the tests of several observations of one host, as [`FingerPrint::render_tests`]
+/// does those of one: the C's `mergeFPs` (`osscan.cc:874`), less its `SCAN` line.
+///
+/// A test that came out the same in several is there once, and one that did not is there
+/// once for each result, those in the order of `FingerTestCmp`: by the first attribute
+/// that differs, unset before set, and the values as bytes.
+///
+/// The C ends the run ("Merged fingerprint too long", "Wrapped result too long!") at about
+/// 10 kB, and writes "(Too many)" for more than 32 rounds; this does neither (`fp-render-no-truncation`).
+#[must_use]
+pub fn merge_tests<'a>(prints: impl IntoIterator<Item = &'a FingerPrint>) -> String {
+    let tests: BTreeMap<_, &FingerTest> = prints
+        .into_iter()
+        .flat_map(|print| TestId::ALL.into_iter().filter_map(|id| print.test(id)))
+        .map(|test| ((test.id, &test.values), test))
+        .collect();
+    let mut out = String::new();
+    for test in tests.values() {
+        out.push_str(&test.render());
+        out.push('\n');
+    }
+    out
 }
 
 /// The `MatchPoints` block: how much each attribute of each test is worth when scoring.
@@ -348,6 +367,36 @@ pub struct FingerPrintDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mergeFPs` and its `FingerTestCmp`: each test in its place whatever the round, a
+    /// result seen twice once, unset before set, and the values as `strcmp` has them.
+    #[test]
+    fn merged_tests_are_each_result_once_in_the_c_order() {
+        let test = |id, values: &[(&str, &str)]| {
+            let mut t = FingerTest::new(id);
+            for (attr, value) in values {
+                t.set(attr, *value);
+            }
+            t
+        };
+        let print = |tests| FingerPrint {
+            tests,
+            ..FingerPrint::default()
+        };
+        let u1 = || test(TestId::U1, &[("R", "N")]);
+        let rounds = [
+            print(vec![u1(), test(TestId::Ecn, &[("R", "Y"), ("W", "FFFF")])]),
+            print(vec![test(TestId::Ecn, &[("R", "Y"), ("W", "10000")]), u1()]),
+            print(vec![test(TestId::Ecn, &[("R", "Y"), ("O", "")])]),
+            print(vec![test(TestId::Ecn, &[("W", "1")])]),
+            print(vec![test(TestId::Ecn, &[("R", "N")]), u1()]),
+        ];
+        assert_eq!(
+            merge_tests(&rounds),
+            "ECN(W=1)\nECN(R=N)\nECN(R=Y%O=)\nECN(R=Y%W=10000)\nECN(R=Y%W=FFFF)\nU1(R=N)\n"
+        );
+        assert_eq!(merge_tests([]), "");
+    }
 
     #[test]
     fn test_ids_round_trip_through_their_names() {

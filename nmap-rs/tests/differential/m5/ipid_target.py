@@ -17,6 +17,9 @@ namespace of its own with no other interface up, so nothing can leave the machin
   bad-ts   as shared, and the SYN/ACKs to OS probes have a timestamp of a wrong length
   reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
   ttl      as shared, and the tools are given `--ttl 99`
+  changed  as shared, for three rounds, and after the first the windows of the answers to
+           ECN and from the closed port are others: the fingerprint has the tests of all
+           rounds (in the text and in the XML)
 
 The probes of both tools are compared too: the order in which each kind is first sent
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs.
@@ -61,7 +64,7 @@ class Target(threading.Thread):
         super().__init__(daemon=True)
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
-        self.answered, self.half_open, self.wire, self.heads, self.udp = 0, {}, [], [], []
+        self.answered, self.half_open, self.wire, self.heads, self.udp, self.ecn = 0, {}, [], [], [], 0
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -116,6 +119,9 @@ class Target(threading.Thread):
             if self.mode == "reset" and len(opts) > 4:
                 self.reply(ip, dport, sport, 0, seq + 1, 0x14, 0, b"")
             reply = (self.isn, seq + 1, 0x12, 16384, o)
+            if self.mode == "changed" and flags & 0xC0:
+                self.ecn += 1
+                reply = (*reply[:3], 16384 if self.ecn == 1 else 8192, o)
             if self.mode == "half-open":
                 if len(opts) > 4 and not flags & 0xC1:
                     self.wire.append(("SYN", sport, ip[8], ip[4:6]))
@@ -124,15 +130,19 @@ class Target(threading.Thread):
                 reply = self.half_open.setdefault(sport, reply)
         elif flags & 0x10:
             self.kinds.append("T-open" if dport == OPEN else "T-closed")
-            reply = (ack, 0, 4, 0, b"")
+            reply = (ack, 0, 4, self.closed_window() if dport != OPEN else 0, b"")
         elif dport != OPEN:
             if len(opts) > 4:
                 self.kinds.append("T-closed")
-            reply = (0, seq + (flags >> 1 & 1) + (flags & 1), 0x14, 0, b"")
+            reply = (0, seq + (flags >> 1 & 1) + (flags & 1), 0x14, self.closed_window(), b"")
         elif opts:
             self.kinds.append("T-open")
         if reply:
             self.reply(ip, dport, sport, *reply)
+
+    def closed_window(self):
+        # T5, T6 and T7 are the three of a round.
+        return 512 if self.mode == "changed" and self.kinds.count("T-closed") > 3 else 0
 
     def reply(self, ip, sport, dport, seq, ack, flags, window, opts):
         t = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
@@ -169,7 +179,8 @@ class Target(threading.Thread):
 def scan(binary, mode, data):
     target = Target(mode)
     target.start()
-    cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", "2" if mode == "half-open" else "1", "-oX", "-", TARGET]
+    normal = os.path.join(data, os.path.basename(binary))
+    cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", {"half-open": "2", "changed": "3"}.get(mode, "1"), "-oX", "-", "-oN", normal, TARGET]
     cmd[1:1] = ["--ttl", "99"] if mode == "ttl" else []
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
     target.stop = True
@@ -182,6 +193,7 @@ def scan(binary, mode, data):
         sys.exit(f"{binary} did not fingerprint the target:\n{out[-1500:]}{run.stderr[-1500:]}")
     ids = re.search(r'<ipidsequence class="([^"]*)" values="([^"]*)"', out)
     ts = re.search(r'<tcptssequence class="([^"]*)"(?: values="([^"]*)")?', out)
+    xml = re.search(r'<osfingerprint fingerprint="([^"]*)"', out)
     first = list(dict.fromkeys(target.kinds))
     return {
         "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
@@ -194,6 +206,7 @@ def scan(binary, mode, data):
         "TTLs": ttls([h[0] for h in target.heads]),
         "a new IP ID for each probe": len({h[1] for h in target.heads}) > len(target.heads) // 2,
         "U1 TTL and IP ID": (all(51 <= u[0] <= 64 for u in target.udp), {u[1].hex() for u in target.udp}),
+        **({"merged text": merged(open(normal).read()) or sys.exit("no fingerprint in the text"), "merged XML": merged(xml[1]) if xml else None} if mode == "changed" else {}),
         **(rounds(target.wire, out) if mode == "half-open" else {}),
     }, (target.kinds, "TTL, IP ID", [(h[0], h[1].hex()) for h in target.heads]), run.stderr
 
@@ -201,6 +214,12 @@ def scan(binary, mode, data):
 def ttls(seen):
     """Random from 37 to 59, or what they are."""
     return "random" if len(set(seen)) > 3 and all(37 <= t <= 59 for t in seen) else sorted(set(seen))
+
+
+def merged(text):
+    """The tests of a fingerprint in their order, without what ISNs are random for."""
+    tests = re.findall(r"(?:SEQ|OPS|WIN|ECN|T[1-7]|U1|IE)\([^)]*\)", re.sub(r"\n(?:OS:)?", "", text))
+    return list(dict.fromkeys(re.sub(r"(SP|GCD|ISR)=[^%)]*%?", "", t) for t in tests))
 
 
 def rounds(wire, out):
@@ -236,7 +255,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "changed"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:

@@ -172,6 +172,28 @@ fn a_name_is_never_scanned_at_the_other_family() {
     assert_eq!(hosts_in(&stdout), ["localhost (127.0.0.1)"]);
 }
 
+/// Nor is an IPv4 address a target with `-6`, or a block of them, in any scan. (No
+/// range here: it would be looked up as a name.)
+#[test]
+fn an_ipv4_address_is_no_target_with_6() {
+    for target in ["127.0.0.1", "127.0.0.0/30"] {
+        let (stdout, stderr, ok) = run(&["-sL", "-n", "::1", target, "-6"]);
+        assert!(ok, "{stderr}");
+        assert_eq!(hosts_in(&stdout), ["::1"]);
+        assert!(
+            stderr.contains("resolves, but not to any IPv6 address. Try scanning without -6"),
+            "{stderr}"
+        );
+        let (stdout, _, ok) = run(&["-6", "-sT", "-Pn", "-n", "-p1", target]);
+        assert!(!ok && hosts_in(&stdout).is_empty(), "{stdout}");
+    }
+    // An IPv4 exclusion is read, and covers the address in its IPv6 form.
+    let mapped = "::ffff:127.0.0.1";
+    let (stdout, _, ok) = run(&["-sL", "-n", "-6", "--exclude", "127.0.0.1", "::1", mapped]);
+    assert!(ok);
+    assert_eq!(hosts_in(&stdout), ["::1"]);
+}
+
 #[test]
 fn an_input_file_feeds_the_preview() {
     let mut p = std::env::temp_dir();

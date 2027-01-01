@@ -6675,5 +6675,75 @@
     "expect": [
       "options::tests::a_long_option_that_cannot_be_used_is_named_in_full"
     ]
+  },
+  {
+    "name": "-6: an IPv4 address is a target",
+    "file": "crates/core/src/targets.rs",
+    "old": "parse_spec(expr, !want_ipv6, want_ipv6)",
+    "new": "parse_spec(expr, true, want_ipv6)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "targets::tests::an_ipv4_target_is_a_name_with_6"
+    ],
+    "expect": [
+      "targets::tests::an_ipv4_target_is_a_name_with_6"
+    ]
+  },
+  {
+    "name": "-6: an IPv4 exclusion is a name",
+    "file": "crates/core/src/targets.rs",
+    "old": "match parse_spec(spec, true, want_ipv6)? {",
+    "new": "match parse_spec(spec, !want_ipv6, want_ipv6)? {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "targets::tests::an_ipv4_target_is_a_name_with_6"
+    ],
+    "expect": [
+      "targets::tests::an_ipv4_target_is_a_name_with_6"
+    ]
+  },
+  {
+    "name": "-6: the CLI scans an IPv4 address",
+    "file": "crates/cli/src/targets.rs",
+    "old": "let parsed = parse_target(&expr, ipv6);",
+    "new": "let parsed = parse_target(&expr, ipv6 && expr.contains(':'));",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "list_scan",
+      "an_ipv4_address_is_no_target_with_6"
+    ],
+    "expect": [
+      "an_ipv4_address_is_no_target_with_6"
+    ]
+  },
+  {
+    "name": "exclusion: an address's IPv6 form is scanned",
+    "file": "crates/core/src/targets.rs",
+    "old": "self.v6.contains(&v6) || mapped.is_some_and(|v4| self.contains(v4.into()))",
+    "new": "self.v6.contains(&v6) || mapped.is_some_and(|_| false)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "targets::tests::an_ipv4_exclusion_covers_the_ipv6_address_that_stands_for_it"
+    ],
+    "expect": [
+      "targets::tests::an_ipv4_exclusion_covers_the_ipv6_address_that_stands_for_it"
+    ]
   }
 ]

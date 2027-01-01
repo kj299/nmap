@@ -340,7 +340,7 @@ async fn main() -> ExitCode {
         print_usage();
         return ExitCode::FAILURE;
     }
-    let mut source = targets::TargetSource::new(prepared.exprs, ipv6, excludes);
+    let mut source = targets::TargetSource::new(prepared.exprs, excludes);
     let Some(first) = source.next() else {
         // Distinguish "nothing resolved" from "you excluded everything". They
         // need opposite reactions from the operator, and reporting a successful

@@ -152,7 +152,6 @@ pub async fn prepare<E>(
 /// The run's targets, one at a time, with the names they came from.
 pub struct TargetSource {
     exprs: VecDeque<Expr>,
-    ipv6: bool,
     current: Option<Box<dyn Iterator<Item = Ipv4Addr>>>,
     /// The address in `current` that a name resolved to, with the name.
     current_name: Option<(Ipv4Addr, String)>,
@@ -165,13 +164,11 @@ pub struct TargetSource {
 }
 
 impl TargetSource {
-    /// A source over `exprs`, less what `excludes` covers. `ipv6` is `-6`,
-    /// which the numeric expressions are parsed again under.
+    /// A source over `exprs`, less what `excludes` covers.
     #[must_use]
-    pub fn new(exprs: Vec<Expr>, ipv6: bool, excludes: ExcludeSet) -> Self {
+    pub fn new(exprs: Vec<Expr>, excludes: ExcludeSet) -> Self {
         TargetSource {
             exprs: exprs.into(),
-            ipv6,
             current: None,
             current_name: None,
             excludes,
@@ -209,7 +206,7 @@ impl TargetSource {
                 Expr::Range(spec) => {
                     // It parsed in `prepare`; parsing is a pure function of
                     // the text, so it parses again.
-                    if let Ok(TargetSpec::Ipv4(r)) = parse_target(&spec, self.ipv6) {
+                    if let Ok(TargetSpec::Ipv4(r)) = parse_target(&spec, false) {
                         self.current = Some(Box::new(r.into_addresses()));
                     }
                 }
@@ -294,7 +291,6 @@ mod tests {
                 Expr::One(v4([192, 0, 2, 9]), Some("named".into())),
                 range("10.0.1.1"),
             ],
-            false,
             ex,
         );
         let got: Vec<_> = src.by_ref().collect();
@@ -317,14 +313,14 @@ mod tests {
     fn a_names_netmask_is_the_block_around_its_address() {
         let around = || Expr::Around([10, 0, 0, 5].into(), 30, "h".into());
         let exprs = vec![around(), range("10.0.0.5")];
-        let got: Vec<_> = TargetSource::new(exprs, false, ExcludeSet::new()).collect();
+        let got: Vec<_> = TargetSource::new(exprs, ExcludeSet::new()).collect();
         let want = [(4, None), (5, Some("h")), (6, None), (7, None), (5, None)];
         let want = want.map(|(d, n)| (v4([10, 0, 0, d]), n.map(str::to_string)));
         assert_eq!(got, want);
 
         let mut ex = ExcludeSet::new();
         ex.add("10.0.0.5", false).expect("exclude");
-        let got: Vec<_> = TargetSource::new(vec![around()], false, ex).collect();
+        let got: Vec<_> = TargetSource::new(vec![around()], ex).collect();
         assert_eq!(got.len(), 3);
         assert!(got.iter().all(|(_, name)| name.is_none()), "{got:?}");
     }
@@ -368,7 +364,7 @@ mod tests {
     /// is walked, and the cap stops it.
     #[test]
     fn a_range_is_expanded_lazily_and_capped() {
-        let mut src = TargetSource::new(vec![range("10.0.0.0/8")], false, ExcludeSet::new());
+        let mut src = TargetSource::new(vec![range("10.0.0.0/8")], ExcludeSet::new());
         assert_eq!(src.next(), Some((v4([10, 0, 0, 0]), None)));
         assert_eq!(src.drawn(), 1);
         let rest = src.by_ref().count();
@@ -379,7 +375,7 @@ mod tests {
     /// Exactly the cap is not a truncation; nothing is lost.
     #[test]
     fn exactly_the_cap_is_drawn_whole() {
-        let mut src = TargetSource::new(vec![range("10.0.0.0/16")], false, ExcludeSet::new());
+        let mut src = TargetSource::new(vec![range("10.0.0.0/16")], ExcludeSet::new());
         assert_eq!(src.by_ref().count(), 65_536);
         assert_eq!(src.drawn(), MAX_TARGETS);
     }
@@ -427,7 +423,7 @@ mod tests {
     fn everything_excluded_yields_nothing() {
         let mut ex = ExcludeSet::new();
         ex.add("10.0.0.0/24", false).expect("exclude");
-        let mut src = TargetSource::new(vec![range("10.0.0.1-5")], false, ex);
+        let mut src = TargetSource::new(vec![range("10.0.0.1-5")], ex);
         assert_eq!(src.next(), None);
         assert_eq!((src.drawn(), src.excluded()), (5, 5));
     }

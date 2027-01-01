@@ -10,7 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nmap_core::targets::{parse_target, TargetSpec};
+use nmap_core::targets::{parse_target, ExcludeSet, TargetSpec};
 
 fuzz_target!(|data: &[u8]| {
     // parse_target takes &str; feed it any UTF-8 slice of the input. Non-UTF-8
@@ -23,6 +23,8 @@ fuzz_target!(|data: &[u8]| {
 
     // Exercise both address families — the netmask/family handling differs.
     for want_ipv6 in [false, true] {
+        // An exclusion is read in both families with `-6`.
+        let _ = ExcludeSet::new().add(text, want_ipv6);
         // Must return Result, never panic. Overflow-checks are on in this
         // crate, so an arithmetic overflow would surface here as a crash.
         if let Ok(TargetSpec::Ipv4(ranges)) = parse_target(text, want_ipv6) {

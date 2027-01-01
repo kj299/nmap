@@ -295,15 +295,17 @@ fn demux_icmp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osprobe::build::{build_probe, ICMP_ECHO_SEQ};
+    use crate::osprobe::build::{build_probe, ProbeHeader, ICMP_ECHO_SEQ, PROBE_COUNT};
 
     fn params() -> ProbeParams {
         ProbeParams {
             src: [10, 0, 0, 1],
             dst: [10, 0, 0, 2],
-            ttl: 64,
+            headers: [ProbeHeader {
+                ttl: 64,
+                ip_id: 0x1111,
+            }; PROBE_COUNT],
             udp_ttl: 57,
-            ip_id: 0x1111,
             tcp_port_base: 40000,
             udp_port_base: 44444,
             tcp_seq_base: 0x1000_0000,

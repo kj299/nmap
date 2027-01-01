@@ -147,6 +147,35 @@ impl OsProbe {
     }
 }
 
+/// How many probes the battery has: the length of [`OsProbe::all`].
+pub const PROBE_COUNT: usize = 23;
+
+/// What the IP header of one TCP or ICMP probe has of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeHeader {
+    /// The TTL.
+    pub ttl: u8,
+    /// The IP ID.
+    pub ip_id: u16,
+}
+
+/// One for every probe of a round.
+pub type ProbeHeaders = [ProbeHeader; PROBE_COUNT];
+
+impl ProbeHeader {
+    /// The header that `n`, a random number, stands for. The IP ID is new for every packet,
+    /// and so is the TTL, from 37 to 59, unless `--ttl` gives one (`tcpip.cc:532-535`).
+    #[must_use]
+    pub fn draw(n: u32, ttl: Option<u8>) -> Self {
+        let [id_high, id_low, t0, t1] = n.to_be_bytes();
+        let spread = u8::try_from(u16::from_be_bytes([t0, t1]) % 23).unwrap_or(0);
+        ProbeHeader {
+            ttl: ttl.unwrap_or(spread.saturating_add(37)),
+            ip_id: u16::from_be_bytes([id_high, id_low]),
+        }
+    }
+}
+
 /// Everything the driver must decide before a probe can be built.
 ///
 /// The C keeps these in `HostOsScan`/`HostOsScanStats` and derives several of them from
@@ -158,17 +187,11 @@ pub struct ProbeParams {
     pub src: [u8; 4],
     /// Target address.
     pub dst: [u8; 4],
-    /// TTL for the TCP and ICMP probes.
-    ///
-    /// Without `--ttl` the C draws one from 37 to 59 for every packet
-    /// (`tcpip.cc:533`). There is no sentinel here: the driver decides and says so, per
-    /// the ledgered `build-explicit-fields-no-magic`.
-    pub ttl: u8,
+    /// The TTL and IP ID of each TCP and ICMP probe, by its place in [`OsProbe::all`]. That
+    /// of `U1` is not used: it has a TTL of its own and the fixed [`UDP_IP_ID`].
+    pub headers: ProbeHeaders,
     /// TTL for the `U1` probe, which the C randomises separately (`(time % 14) + 51`).
     pub udp_ttl: u8,
-    /// IP ID for the TCP and ICMP probes; the C draws a fresh random one per packet.
-    /// `U1` ignores this and uses the fixed [`UDP_IP_ID`].
-    pub ip_id: u16,
     /// Base source port for the TCP probes. Each probe takes a distinct offset from it,
     /// which is how a reply is attributed to the probe that caused it.
     pub tcp_port_base: u16,
@@ -203,6 +226,8 @@ pub struct RoundNumbers {
     pub icmp_echo_id: u16,
     /// For [`ProbeParams::udp_ttl`]; see [`udp_ttl_at`].
     pub udp_ttl: u8,
+    /// For [`ProbeParams::headers`]; see [`ProbeHeader::draw`].
+    pub headers: ProbeHeaders,
 }
 
 /// The least base source port, and how many there are: the C's 33000 and `PRIME_32K`.
@@ -242,6 +267,7 @@ impl ProbeParams {
         };
         ProbeParams {
             udp_ttl: fresh.udp_ttl,
+            headers: fresh.headers,
             tcp_port_base: step(self.tcp_port_base),
             udp_port_base: step(self.udp_port_base),
             tcp_seq_base: fresh.tcp_seq_base,
@@ -443,6 +469,14 @@ pub fn build_probe(probe: OsProbe, params: &ProbeParams) -> Result<Vec<u8>, Prob
     }
 }
 
+/// The header of one of [`OsProbe::all`].
+fn header(probe: OsProbe, params: &ProbeParams) -> Result<ProbeHeader, ProbeError> {
+    let place = OsProbe::all().into_iter().position(|p| p == probe);
+    place
+        .and_then(|i| params.headers.get(i).copied())
+        .ok_or(ProbeError::UnknownProbe(probe))
+}
+
 fn open_port(params: &ProbeParams) -> Result<u16, ProbeError> {
     params.open_tcp_port.ok_or(ProbeError::NoOpenTcpPort)
 }
@@ -473,7 +507,8 @@ fn build_tcp(
         .ok_or(ProbeError::UnknownProbe(probe))?;
     let sport = source_port(probe, params).ok_or(ProbeError::UnknownProbe(probe))?;
 
-    let mut spec = Ipv4Spec::new(params.src, params.dst, params.ttl, params.ip_id);
+    let head = header(probe, params)?;
+    let mut spec = Ipv4Spec::new(params.src, params.dst, head.ttl, head.ip_id);
     spec.tos = TOS_DEFAULT;
     spec.df = df;
 
@@ -516,7 +551,8 @@ fn build_ie(params: &ProbeParams, index: u8) -> Result<Vec<u8>, ProbeError> {
         )
     };
 
-    let mut spec = Ipv4Spec::new(params.src, params.dst, params.ttl, params.ip_id);
+    let head = header(OsProbe::Ie(index), params)?;
+    let mut spec = Ipv4Spec::new(params.src, params.dst, head.ttl, head.ip_id);
     spec.tos = tos;
     spec.df = df;
 
@@ -554,9 +590,11 @@ mod tests {
         ProbeParams {
             src: [10, 0, 0, 1],
             dst: [10, 0, 0, 2],
-            ttl: 255,
+            headers: std::array::from_fn(|i| ProbeHeader {
+                ttl: 0x80 | u8::try_from(i).unwrap(),
+                ip_id: 0xBE00 | u16::try_from(i).unwrap(),
+            }),
             udp_ttl: 57,
-            ip_id: 0xBEEF,
             tcp_port_base: 40000,
             udp_port_base: 41000,
             tcp_seq_base: 0x1000_0000,
@@ -577,6 +615,25 @@ mod tests {
         (ip, tcp)
     }
 
+    /// 37 to 59 and never another, unless `--ttl` says so; the IP ID is any.
+    #[test]
+    fn a_header_has_a_ttl_from_37_to_59_or_the_one_asked_for() {
+        let ttls: std::collections::BTreeSet<u8> = (0..=0xffff)
+            .map(|n| ProbeHeader::draw(n, None).ttl)
+            .collect();
+        assert!(ttls.into_iter().eq(37..=59));
+        let n = 0xABCD_0016;
+        let drawn = ProbeHeader::draw(n, None);
+        assert_eq!((drawn.ttl, drawn.ip_id), (59, 0xABCD));
+        for ttl in [0, 7, 255] {
+            assert_eq!(
+                ProbeHeader::draw(n, Some(ttl)),
+                ProbeHeader { ttl, ..drawn }
+            );
+        }
+        assert_eq!(OsProbe::all().len(), PROBE_COUNT);
+    }
+
     /// `reInitScanSystem` (`osscan2.cc:1378-1397`): other ports, 256 on and round from
     /// 65260 to 33000, and the numbers it is given.
     #[test]
@@ -591,11 +648,13 @@ mod tests {
             tcp_ack: 2,
             icmp_echo_id: 3,
             udp_ttl: 64,
+            headers: [ProbeHeader { ttl: 9, ip_id: 8 }; PROBE_COUNT],
         };
         let new = old.next_round(fresh);
         assert_eq!((new.tcp_port_base, new.udp_port_base), (33000, 65260));
         assert_eq!((new.tcp_seq_base, new.tcp_ack), (1, 2));
         assert_eq!((new.icmp_echo_id, new.udp_ttl), (3, 64));
+        assert_eq!(new.headers, fresh.headers);
         assert_eq!(
             (new.src, new.dst, new.open_tcp_port, new.closed_tcp_port),
             (old.src, old.dst, old.open_tcp_port, old.closed_tcp_port)
@@ -842,16 +901,16 @@ mod tests {
     }
 
     #[test]
-    fn the_tcp_and_icmp_probes_share_the_callers_ttl_and_ip_id() {
+    fn every_tcp_and_icmp_probe_has_the_ttl_and_ip_id_drawn_for_it() {
         let p = params();
-        for probe in OsProbe::all() {
+        for (i, probe) in OsProbe::all().into_iter().enumerate() {
             if probe == OsProbe::U1 {
                 continue;
             }
             let bytes = build_probe(probe, &p).unwrap();
             let ip = Ipv4Header::parse(&bytes).expect("ipv4");
-            assert_eq!(ip.ttl, p.ttl, "{probe:?} TTL");
-            assert_eq!(ip.id, p.ip_id, "{probe:?} IP ID");
+            assert_eq!(ip.ttl, p.headers[i].ttl, "{probe:?} TTL");
+            assert_eq!(ip.id, p.headers[i].ip_id, "{probe:?} IP ID");
             assert_eq!(ip.src, p.src);
             assert_eq!(ip.dst, p.dst);
         }

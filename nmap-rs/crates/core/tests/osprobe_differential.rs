@@ -31,7 +31,9 @@ use std::path::PathBuf;
 use nmap_core::headers::ipv4::Ipv4Header;
 use nmap_core::headers::tcp::TcpHeader;
 use nmap_core::headers::udp::UdpHeader;
-use nmap_core::osprobe::build::{build_probe, OsProbe, ProbeParams, ICMP_ECHO_SEQ};
+use nmap_core::osprobe::build::{
+    build_probe, OsProbe, ProbeHeader, ProbeParams, ICMP_ECHO_SEQ, PROBE_COUNT,
+};
 
 /// Fixed parameters so the vectors are reproducible. The C draws these randomly at scan
 /// start; pinning them is what makes a byte-for-byte differential possible at all.
@@ -39,9 +41,11 @@ fn params() -> ProbeParams {
     ProbeParams {
         src: [10, 0, 0, 1],
         dst: [10, 0, 0, 2],
-        ttl: 255,
+        headers: [ProbeHeader {
+            ttl: 255,
+            ip_id: 0xBEEF,
+        }; PROBE_COUNT],
         udp_ttl: 57,
-        ip_id: 0xBEEF,
         tcp_port_base: 40000,
         udp_port_base: 41000,
         tcp_seq_base: 0x1000_0000,

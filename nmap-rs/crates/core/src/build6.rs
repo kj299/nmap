@@ -227,6 +227,19 @@ const TCP_DESCS: [TcpDesc; 13] = [
 /// sent before the ICMPv6/UDP probes.
 const NUM_TIMED_TCP: usize = 6;
 
+/// How many probes the whole battery has.
+pub const PROBE6_COUNT: usize = 17;
+
+/// A hop limit for every probe: a random one from 37 to 59 for each, or the one `--ttl`
+/// gives for all (`get_hoplimit`, `FPEngine.cc:1588-1593`). `rand` gives random numbers.
+#[must_use]
+pub fn draw_hop_limits(mut rand: impl FnMut() -> u32, ttl: Option<u8>) -> [u8; PROBE6_COUNT] {
+    std::array::from_fn(|_| {
+        let spread = u8::try_from(rand() % 23).unwrap_or(0);
+        ttl.unwrap_or(spread.saturating_add(37))
+    })
+}
+
 /// Everything `build_probe_list()` reads from `FPHost6` member state or `NmapOps`.
 #[derive(Debug, Clone)]
 pub struct Build6Params {
@@ -249,12 +262,39 @@ pub struct Build6Params {
     pub tcp_seq_base: u32,
     /// Per-descriptor ACK values. Slot 6 (`TECN`) is ignored — `TECN` always sends 0.
     pub tcp_acks: [u32; 13],
-    /// Hop limit for every probe except `NS`, which always uses 255.
-    pub hop_limit: u8,
+    /// The hop limit of each probe, by its place in [`Fp6Probe`]'s order; see
+    /// [`draw_hop_limits`]. That of `NS` is not used: it always has 255.
+    pub hop_limits: [u8; PROBE6_COUNT],
     /// ICMPv6 echo sequence for `IE1`; `IE2` uses this plus one.
     pub icmp_seq: u16,
     /// Whether the target is on the same link — gates the `NS` probe.
     pub directly_connected: bool,
+}
+
+impl Build6Params {
+    /// The hop limit for `probe`.
+    fn hop_limit(&self, probe: Fp6Probe) -> u8 {
+        let place = match probe {
+            Fp6Probe::S1 => 0,
+            Fp6Probe::S2 => 1,
+            Fp6Probe::S3 => 2,
+            Fp6Probe::S4 => 3,
+            Fp6Probe::S5 => 4,
+            Fp6Probe::S6 => 5,
+            Fp6Probe::Ie1 => 6,
+            Fp6Probe::Ie2 => 7,
+            Fp6Probe::Ns => return 255,
+            Fp6Probe::U1 => 9,
+            Fp6Probe::Tecn => 10,
+            Fp6Probe::T2 => 11,
+            Fp6Probe::T3 => 12,
+            Fp6Probe::T4 => 13,
+            Fp6Probe::T5 => 14,
+            Fp6Probe::T6 => 15,
+            Fp6Probe::T7 => 16,
+        };
+        self.hop_limits.get(place).copied().unwrap_or(64)
+    }
 }
 
 /// A built probe: its identity and the wire bytes from the IPv6 header onward (no
@@ -387,7 +427,14 @@ fn build_tcp(
     write_checksum(&mut tcp, 16, sum);
 
     let plen = u16::try_from(tcp.len()).unwrap_or(u16::MAX);
-    let mut pkt = ipv6_header(params.src, params.dst, NH_TCP, params.hop_limit, plen).to_vec();
+    let mut pkt = ipv6_header(
+        params.src,
+        params.dst,
+        NH_TCP,
+        params.hop_limit(desc.id),
+        plen,
+    )
+    .to_vec();
     pkt.extend_from_slice(&tcp);
     pkt
 }
@@ -429,7 +476,7 @@ fn build_ie1(params: &Build6Params) -> Vec<u8> {
         params.src,
         params.dst,
         NH_HOPOPT,
-        params.hop_limit,
+        params.hop_limit(Fp6Probe::Ie1),
         u16::try_from(payload_len).unwrap_or(u16::MAX),
     )
     .to_vec();
@@ -459,7 +506,7 @@ fn build_ie2(params: &Build6Params) -> Vec<u8> {
         params.src,
         params.dst,
         NH_HOPOPT,
-        params.hop_limit,
+        params.hop_limit(Fp6Probe::Ie2),
         u16::try_from(payload_len).unwrap_or(u16::MAX),
     )
     .to_vec();
@@ -512,7 +559,7 @@ fn build_u1(params: &Build6Params) -> Vec<u8> {
         params.src,
         params.dst,
         NH_UDP,
-        params.hop_limit,
+        params.hop_limit(Fp6Probe::U1),
         u16::try_from(udp.len()).unwrap_or(u16::MAX),
     )
     .to_vec();
@@ -552,7 +599,7 @@ mod tests {
             tcp_acks: [
                 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
             ],
-            hop_limit: 64,
+            hop_limits: std::array::from_fn(|i| 0x80 | u8::try_from(i).unwrap()),
             icmp_seq: 0x1234,
             directly_connected: true,
         }
@@ -619,14 +666,33 @@ mod tests {
     }
 
     #[test]
-    fn ns_uses_hop_limit_255_and_others_use_the_scan_value() {
-        for probe in build_probes(&base_params()) {
-            let hlim = probe.packet[7];
-            if probe.id == Fp6Probe::Ns {
-                assert_eq!(hlim, 255);
+    fn ns_uses_hop_limit_255_and_every_other_probe_its_own() {
+        let probes = build_probes(&base_params());
+        assert_eq!(probes.len(), PROBE6_COUNT);
+        for (i, probe) in probes.iter().enumerate() {
+            let want = if probe.id == Fp6Probe::Ns {
+                255
             } else {
-                assert_eq!(hlim, 64, "{:?}", probe.id);
-            }
+                0x80 | u8::try_from(i).unwrap()
+            };
+            assert_eq!(probe.packet[7], want, "{:?}", probe.id);
+        }
+    }
+
+    #[test]
+    fn every_hop_limit_is_drawn_from_37_to_59_or_is_the_one_asked_for() {
+        let mut n = 7u32;
+        let mut next = || {
+            n = n.wrapping_add(1);
+            n
+        };
+        // 8 to 24, of which the last two start over.
+        let want = [
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 37, 38,
+        ];
+        assert_eq!(draw_hop_limits(&mut next, None), want);
+        for ttl in [0, 99, 255] {
+            assert_eq!(draw_hop_limits(&mut next, Some(ttl)), [ttl; PROBE6_COUNT]);
         }
     }
 

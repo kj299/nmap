@@ -56,7 +56,7 @@ fn parse_case(line: &str) -> Build6Params {
         tcp_port_base: f[5].parse().unwrap(),
         udp_port_base: f[6].parse().unwrap(),
         tcp_seq_base: f[7].parse().unwrap(),
-        hop_limit: u8::try_from(f[8].parse::<u32>().unwrap()).unwrap(),
+        hop_limits: [u8::try_from(f[8].parse::<u32>().unwrap()).unwrap(); 17],
         icmp_seq: u16::try_from(f[9].parse::<u32>().unwrap()).unwrap(),
         directly_connected: f[10] != "0",
         tcp_acks: acks,

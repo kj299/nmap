@@ -421,7 +421,7 @@
     "cli": {
       "unsafe_audited": {
         "files": 3,
-        "sha256": "acc36fcdc592e227a85746f508940039cd861e178ddcbda00f9d2836b4be4358"
+        "sha256": "bd9b256d870f7d79b97f83a211adc6aa6efbdd79e8ece42622a4af0e226e3943"
       }
     },
     "core::build": {
@@ -896,7 +896,7 @@
     "sys::nsefs": {
       "unsafe_audited": {
         "files": 1,
-        "sha256": "7be0c9a16020a981bd4f7f55c0a7b5fae6b46b81bbf2f6a153b6440ca91d14bf"
+        "sha256": "b7e5e6dce7ff8107ff72eba06a97389bda9f744093c7f205455639c3dd6ab37f"
       }
     },
     "sys::tls": {

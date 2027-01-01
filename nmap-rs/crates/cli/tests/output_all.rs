@@ -304,6 +304,66 @@ fn the_command_line_is_recorded_with_the_program_and_quotes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Each argument is its bytes, as in 7.94 (*measured*), where the port once panicked on
+/// one that is not UTF-8: a file is that file, a script gets that argument, a message and
+/// the recorded command line have those bytes. Not on macOS, whose files have UTF-8 names,
+/// nor on Windows, whose arguments are not bytes.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn an_argument_need_not_be_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch("bytes");
+    let run = |args: &[&[u8]]| {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .env("NMAP_RS_DATADIR", datadir())
+            .arg("-n")
+            .args(args.iter().map(|a| OsStr::from_bytes(a)))
+            .output()
+            .expect("nmap-rs runs");
+        (out.status.success(), out.stdout, out.stderr)
+    };
+    let has = |text: &[u8], part: &[u8]| text.windows(part.len()).any(|w| w == part);
+    let path = |name: &[u8]| dir.join(OsStr::from_bytes(name));
+
+    std::fs::write(path(b"l\xff"), "127.0.0.1\n127.0.0.2\n").expect("a target list");
+    std::fs::write(path(b"e\xff"), "127.0.0.2\n").expect("an exclude file");
+    let (ok, _, err) = run(&[
+        b"-sL",
+        b"-iL",
+        b"l\xff",
+        b"--excludefile",
+        b"e\xff",
+        b"-oG",
+        b"g\xff",
+        b"-oX",
+        b"x\xff",
+    ]);
+    assert!(ok, "{}", String::from_utf8_lossy(&err));
+    let grep = std::fs::read(path(b"g\xff")).expect("the -oG file");
+    assert!(has(
+        &grep,
+        b" -iL l\xff --excludefile e\xff -oG g\xff -oX x\xff\n"
+    ));
+    assert!(has(&grep, b"Host: 127.0.0.1 ") && !has(&grep, b"Host: 127.0.0.2 "));
+    let xml = std::fs::read(path(b"x\xff")).expect("the -oX file");
+    assert!(has(&xml, b" -iL l&#xff; -&#45;excludefile e&#xff; "));
+
+    // A target that is not a name is passed over, and the others are scanned.
+    let (ok, out, err) = run(&[b"-sL", b"x\xff", b"127.0.0.1"]);
+    assert!(ok && has(&out, b"Nmap scan report for 127.0.0.1"));
+    assert!(has(&err, b"failed to resolve \"x\xff\""));
+    // An exclusion that is not ends the run.
+    let (ok, out, err) = run(&[b"-sL", b"--exclude", b"x\xff", b"127.0.0.1"]);
+    assert!(!ok && out.is_empty() && has(&err, b"\"x\xff\""));
+    let (ok, _, err) = run(&[b"-sL", b"--ex\xff", b"127.0.0.1"]);
+    assert!(!ok && has(&err, b"option '--ex\xff'"));
+    let (ok, _, err) = run(&[b"-sT", b"-Pn", b"-p", b"1\xff", b"127.0.0.1"]);
+    assert!(!ok && has(&err, b"Malformed(\"\\x{ff}\")"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `-` destination takes stdout over, and `-v0` discards it; a later `-v`
 /// does not bring it back (`log_open`, `output.cc:1061-1063`;
 /// `nmap.cc:1418-1421`).

@@ -250,6 +250,11 @@ pub fn parse_port_spec(
     }
 
     let b = expr.as_bytes();
+    // The whole character, for a message: all before it is ASCII.
+    let char_at = |i: usize| {
+        let rest = expr.get(i..).unwrap_or_default();
+        rest.chars().take(1).collect::<String>()
+    };
     let mut list = PortList::default();
     let mut range_type: u8 = TCP | UDP | SCTP;
     let mut i = 0usize;
@@ -320,7 +325,7 @@ pub fn parse_port_spec(
             i = next;
             v
         } else {
-            return Err(PortSpecError::Malformed(char::from(b[i]).to_string()));
+            return Err(PortSpecError::Malformed(char_at(i)));
         };
         if start > 65535 {
             return Err(PortSpecError::OutOfRange {
@@ -340,10 +345,10 @@ pub fn parse_port_spec(
                 i = next;
                 v
             } else {
-                return Err(PortSpecError::Malformed(char::from(b[i]).to_string()));
+                return Err(PortSpecError::Malformed(char_at(i)));
             }
         } else {
-            return Err(PortSpecError::Malformed(char::from(b[i]).to_string()));
+            return Err(PortSpecError::Malformed(char_at(i)));
         };
         if end > 65535 {
             return Err(PortSpecError::OutOfRange {
@@ -425,6 +430,18 @@ domain\t53/udp\t0.213496
 
     fn table() -> ServiceTable {
         ServiceTable::parse(SAMPLE)
+    }
+
+    #[test]
+    fn a_stray_character_is_named_whole() {
+        for (expr, c) in [
+            ("1\u{e9}", "\u{e9}"),
+            ("1,\u{10FFFF}", "\u{10FFFF}"),
+            ("80!", "!"),
+        ] {
+            let got = parse_port_spec(expr, None);
+            assert_eq!(got, Err(PortSpecError::Malformed(c.into())), "{expr:?}");
+        }
     }
 
     #[test]

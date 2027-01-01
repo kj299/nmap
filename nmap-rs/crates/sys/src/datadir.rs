@@ -16,8 +16,11 @@
 //! the scan runs. This port's CLI used to look in `.`, `..` and `../..`
 //! (`datadir-no-working-directory`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::osbytes;
 
 /// nmap's compiled-in `NMAPDATADIR`, as distributions build it.
 #[cfg(all(not(windows), not(target_os = "freebsd")))]
@@ -166,7 +169,8 @@ impl DataDirs {
 
     /// `nmap_fetchfile(file)`: the first readable `dir/file`. Like nmap, warns
     /// once when a `./file` exists that is not the one used.
-    pub fn fetch(&self, file: &str) -> Option<PathBuf> {
+    pub fn fetch(&self, file: impl AsRef<Path>) -> Option<PathBuf> {
+        let file = file.as_ref();
         let found = self
             .dirs
             .iter()
@@ -174,25 +178,28 @@ impl DataDirs {
             .find(|p| readable(p))?;
         let dot = Path::new(".").join(file);
         if readable(&dot) && !same_file(&dot, &found) && !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!(
+            let warning = format!(
                 "Warning: File {} exists, but Nmap is using {} for security and consistency \
                  reasons.  set NMAPDIR=. to give priority to files in your local directory \
-                 (may affect the other data files too).",
-                dot.display(),
-                found.display()
+                 (may affect the other data files too).\n",
+                osbytes::shown(&dot),
+                osbytes::shown(&found)
             );
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(&nmap_core::argtext::to_bytes(&warning));
         }
         Some(found)
     }
 
     /// `nse_fetchfile_absolute`: an absolute name as given, otherwise
     /// [`DataDirs::fetch`].
-    pub fn fetch_absolute(&self, file: &str) -> Option<PathBuf> {
-        let p = Path::new(file);
+    pub fn fetch_absolute(&self, file: impl AsRef<Path>) -> Option<PathBuf> {
+        let p = file.as_ref();
         if p.is_absolute() {
             return readable(p).then(|| p.to_path_buf());
         }
-        self.fetch(file)
+        self.fetch(p)
     }
 }
 

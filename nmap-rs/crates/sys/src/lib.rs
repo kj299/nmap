@@ -26,6 +26,7 @@ pub mod netif;
 pub mod nsefs;
 pub mod nsehost;
 pub mod nsenet;
+pub mod osbytes;
 pub mod osscan;
 pub mod rawio;
 pub mod route;

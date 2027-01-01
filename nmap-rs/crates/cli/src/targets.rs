@@ -13,8 +13,8 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::resolve_host;
 use nmap_core::targets::{parse_target, ExcludeSet, Ipv4Ranges, TargetParseError, TargetSpec};
-use nmap_sys::net::resolve_host;
 
 /// The most targets a run draws. Not in C; kept from the MVP
 /// (`target-cap-65536`, ledgered).

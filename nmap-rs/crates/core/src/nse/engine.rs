@@ -602,7 +602,7 @@ fn finish_spending(
 }
 
 /// Take the outcome of a finished executor: `Ok` with nothing, or the
-/// error that escaped, as text.
+/// error that escaped, as text ([`crate::argtext`]).
 pub(crate) fn outcome(lua: &mut Lua, ex: &StashedExecutor) -> Result<(), String> {
     lua.enter(|ctx| {
         match ctx
@@ -611,7 +611,11 @@ pub(crate) fn outcome(lua: &mut Lua, ex: &StashedExecutor) -> Result<(), String>
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(match e {
-                piccolo::Error::Lua(v) => v.0.display().to_string(),
+                piccolo::Error::Lua(v) => match v.0 {
+                    // A message may quote a script's name, which is bytes.
+                    Value::String(s) => crate::argtext::from_bytes(s.as_bytes()),
+                    v => v.display().to_string(),
+                },
                 piccolo::Error::Runtime(r) => format!("{r:#}"),
             }),
             Err(e) => Err(e.to_string()),
@@ -733,7 +737,7 @@ impl super::runtime::NseState {
         }
         self.load_scripts(&chosen.scripts, budget)?;
         match &chosen.error {
-            Some(e) => Err(String::from_utf8_lossy(e).into_owned()),
+            Some(e) => Err(crate::argtext::from_bytes(e)),
             None => Ok(()),
         }
     }

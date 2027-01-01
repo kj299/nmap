@@ -35,14 +35,23 @@ pub enum Refusal {
     Undesignatable(PathBuf, &'static str),
 }
 
+/// The path is as [`crate::osbytes::shown`] gives it.
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::Loaded(p, what) => {
-                write!(f, "scripts may not write to {}: {what}", p.display())
+                write!(
+                    f,
+                    "scripts may not write to {}: {what}",
+                    crate::osbytes::shown(p)
+                )
             }
             Refusal::Undesignatable(p, why) => {
-                write!(f, "scripts may not write beneath {}: {why}", p.display())
+                write!(
+                    f,
+                    "scripts may not write beneath {}: {why}",
+                    crate::osbytes::shown(p)
+                )
             }
         }
     }

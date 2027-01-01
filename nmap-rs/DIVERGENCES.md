@@ -397,11 +397,25 @@ narrower *rendering* of the same result.
       `targets_are_recorded_after_the_options`,
       `the_command_line_opens_the_xml_and_the_grepable_report`,
       `the_command_line_is_recorded_with_the_program_and_quotes`.
-- [ ] `argument-not-utf8-panics` (`cli::main`) — **an argument that is not
-      UTF-8 ends the run with a panic** (`std::env::args`), before any option
-      is read. 7.94 takes each argument as bytes: it opens such a file name,
-      and such a target fails to resolve while the others are scanned.
-      *Measured* with a target `x\xff`. Open.
+- [x] `argument-not-utf8-panics` (`core::argtext`, `sys::osbytes`,
+      `cli::main`) — **an argument that is not UTF-8 ended the run with a
+      panic** (`std::env::args`), before any option was read. 7.94 takes each
+      argument as bytes, and so does the port now: as the name of a file (the
+      output files, `-iL`, `--excludefile`, `--datadir`,
+      `--script-args-file`), of a script or a directory of them, in
+      `--script-args`, in what a message quotes, and in the recorded command
+      line. A target that is not UTF-8 fails to resolve and the others are
+      scanned; such an exclusion ends the run. *Measured* against 7.94 for
+      each, with no network. The option parser still reads text: a byte that
+      is not UTF-8 goes through it as one of the characters U+10FF80 to
+      U+10FFFF, so a file read as text that holds one of those (an `-iL`
+      name) has it shown as that byte in a message, and as a target is not
+      looked up. Not carried: the position in a script's own run-time error
+      names its file with U+FFFD, and `-d`'s configuration line shows the
+      stand-in. On Windows, where an
+      argument is UTF-16, what has no UTF-8 is U+FFFD; 7.94 has its arguments
+      in the system's code page there. Tests: `argtext::tests`,
+      `an_argument_need_not_be_utf8`, `script_names_and_arguments_are_bytes`.
 - [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
       `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's
       is.** Against a test OS database with two perfect matches for the

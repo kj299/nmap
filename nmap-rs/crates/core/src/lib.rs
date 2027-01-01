@@ -9,6 +9,7 @@
 //! on every block. Keep this crate dependency-light.
 #![forbid(unsafe_code)]
 
+pub mod argtext;
 pub mod build;
 pub mod build6;
 pub mod bytes;

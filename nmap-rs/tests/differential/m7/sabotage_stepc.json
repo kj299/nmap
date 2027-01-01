@@ -5958,5 +5958,23 @@
     "expect": [
       "osscan::tests::every_round_has_ports_and_numbers_of_its_own"
     ]
+  },
+  {
+    "name": "xml: control characters as they are",
+    "file": "crates/core/src/output.rs",
+    "old": "    results::xml_escape(s.as_bytes())\n        .into_iter()\n        .map(char::from)\n        .collect()\n",
+    "new": "    s.replace('&', \"&amp;\")\n        .replace('<', \"&lt;\")\n        .replace('>', \"&gt;\")\n        .replace('\"', \"&quot;\")\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "output::tests"
+    ],
+    "expect": [
+      "output::tests::control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute"
+    ]
   }
 ]

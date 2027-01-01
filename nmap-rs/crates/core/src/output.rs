@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 
 use crate::model::{Host, PortState, Protocol, Reason, ScanResults};
-use crate::nse::results::ScriptOutput;
+use crate::nse::results::{self, ScriptOutput};
 use crate::osprobe::seq::TsSequence;
 use crate::ports::ServiceTable;
 
@@ -24,7 +24,8 @@ pub struct ScanMeta<'a> {
     pub scanner: &'a str,
     /// Scanner version, e.g. `"0.1.0"`.
     pub version: &'a str,
-    /// The full command line, for the XML `args` attribute.
+    /// The full command line, as [`join_quoted`] gives it, for the XML `args` attribute
+    /// and the opening comments.
     pub args: &'a str,
     /// Human-readable start time for the banner (normalized in diffs).
     pub started: &'a str,
@@ -864,8 +865,8 @@ pub fn grepable_header(meta: &ScanMeta) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# {} {} scan initiated {}",
-        meta.scanner, meta.version, meta.started
+        "# {} {} scan initiated {} as: {}",
+        meta.scanner, meta.version, meta.started, meta.args
     );
     out
 }
@@ -1135,19 +1136,13 @@ fn os_grepable(os: &crate::osscan::HostOsReport) -> String {
     out
 }
 
+/// The C's `escape` ([`results::xml_escape`]), whose result is always ASCII: a line break
+/// written as it is would be a space to an XML reader.
 fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
+    results::xml_escape(s.as_bytes())
+        .into_iter()
+        .map(char::from)
+        .collect()
 }
 
 /// Render the `<service …/>` element for a port. Without `-sV` (or with no probe
@@ -1210,11 +1205,39 @@ pub fn render_xml(
     out
 }
 
-/// The XML report's opening: the prolog, `<nmaprun>` and `<prescript>`.
+/// A command line as one string, the C's `join_quoted` (`output.cc:1191`): a backslash
+/// before each quote and backslash, and quotes round an argument with white space. An
+/// empty argument is nothing between two spaces, as in the C.
+#[must_use]
+pub fn join_quoted<S: AsRef<str>>(args: &[S]) -> String {
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            let arg = arg.as_ref();
+            let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+            // `isspace`: a vertical tab too, which `is_ascii_whitespace` leaves out.
+            if arg.contains([' ', '\t', '\n', '\x0b', '\x0c', '\r']) {
+                format!("\"{escaped}\"")
+            } else {
+                escaped
+            }
+        })
+        .collect();
+    quoted.join(" ")
+}
+
+/// The XML report's opening: the prolog, the comment with the command line, `<nmaprun>`
+/// and `<prescript>`.
 #[must_use]
 pub fn xml_header(meta: &ScanMeta, pre: &[ScriptOutput]) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    // Escaped, it has no "--", which would end the comment.
+    let initiated = format!(
+        " {} {} scan initiated {} as: {} ",
+        meta.scanner, meta.version, meta.started, meta.args
+    );
+    let _ = writeln!(out, "<!--{}-->", xml_escape(&initiated));
     let _ = writeln!(
         out,
         "<nmaprun scanner=\"{}\" args=\"{}\" start=\"{}\" version=\"{}\">",
@@ -1901,16 +1924,19 @@ mod tests {
             "XML gained a stylesheet PI; options::ALREADY_SATISFIED's --no-stylesheet \
              entry is now false and must be removed:\n{out}"
         );
-        // The declaration is followed directly by <nmaprun>, with no PI between.
-        let after_decl = out
-            .split_once("?>\n")
-            .expect("an XML declaration")
-            .1
-            .trim_start();
+        // Between the declaration and <nmaprun> is the comment with the command line, and
+        // no PI.
+        let mut lines = out.lines();
+        assert!(lines.next().is_some_and(|l| l.starts_with("<?xml ")));
+        let comment = lines.next().unwrap_or_default();
         assert!(
-            after_decl.starts_with("<nmaprun"),
-            "expected <nmaprun> straight after the declaration, got: {}",
-            &after_decl[..after_decl.len().min(80)]
+            comment.starts_with("<!-- ") && comment.ends_with(" -->"),
+            "expected the comment alone on its line, got: {comment}"
+        );
+        let root = lines.next().unwrap_or_default();
+        assert!(
+            root.starts_with("<nmaprun "),
+            "expected <nmaprun> straight after the comment, got: {root}"
         );
     }
 
@@ -2102,6 +2128,68 @@ mod tests {
         assert!(
             out.lines().any(|l| l.contains("OS: Linux 5.X")),
             "the OS fields must not vanish with the ports record\n{out}"
+        );
+    }
+
+    /// As 7.94 writes them (*measured*), the empty argument included.
+    #[test]
+    fn a_command_line_is_quoted_as_the_c_quotes_it() {
+        for (args, want) in [
+            (&["nmap", "-sL", "a"][..], "nmap -sL a"),
+            (&["my nmap", "a b\"c\\d"], r#""my nmap" "a b\"c\\d""#),
+            (&["q\"", "b\\", "it's"], r#"q\" b\\ it's"#),
+            (
+                &["a\tb", "a\u{b}b", "\u{a0}"],
+                "\"a\tb\" \"a\u{b}b\" \u{a0}",
+            ),
+            (&["a", "", "b", ""], "a  b "),
+        ] {
+            assert_eq!(join_quoted(args), want);
+        }
+        assert_eq!(join_quoted::<&str>(&[]), "");
+    }
+
+    /// The command line opens the XML as a comment, which nothing in it can end, and the
+    /// grepable report.
+    #[test]
+    fn the_command_line_opens_the_xml_and_the_grepable_report() {
+        let meta = ScanMeta {
+            args: "x --> <b> -",
+            ..meta()
+        };
+        let xml = xml_header(&meta, &[]);
+        assert!(
+            xml.contains(
+                "?>\n<!-- nmap-rs 0.1.0 scan initiated TIME as: x -&#45;&gt; &lt;b&gt; - -->\n<nmaprun "
+            ),
+            "{xml}"
+        );
+        assert_eq!(
+            grepable_header(&meta),
+            "# nmap-rs 0.1.0 scan initiated TIME as: x --> <b> -\n"
+        );
+    }
+
+    /// As `escape` (`xml.cc:216`) writes them, everywhere: an XML reader makes a space of a
+    /// line break or a tab in an attribute.
+    #[test]
+    fn control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute() {
+        let mut os = os_report();
+        os.fingerprint = Some("T1(R=N)\nT2(R=N)\n".to_owned());
+        os.matches[0].name = "a\tb".to_owned();
+        let meta = ScanMeta {
+            args: "-sL --open caf\u{e9}",
+            ..meta()
+        };
+        let out = render_xml(&host_with_os(os), &meta, None);
+        assert!(
+            out.contains("<osfingerprint fingerprint=\"T1(R=N)&#xa;T2(R=N)&#xa;\"/>"),
+            "{out}"
+        );
+        assert!(out.contains("<osmatch name=\"a&#x9;b\""), "{out}");
+        assert!(
+            out.contains("args=\"-sL -&#45;open caf&#xc3;&#xa9;\""),
+            "{out}"
         );
     }
 

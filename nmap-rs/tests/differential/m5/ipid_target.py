@@ -203,6 +203,7 @@ def scan(binary, mode, data):
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
+        "line breaks in the XML fingerprint": bool(re.search(r'<osfingerprint [^>]*\n', run.stdout)),
         "TTLs": ttls([h[0] for h in target.heads]),
         "a new IP ID for each probe": len({h[1] for h in target.heads}) > len(target.heads) // 2,
         "U1 TTL and IP ID": (all(51 <= u[0] <= 64 for u in target.udp), {u[1].hex() for u in target.udp}),

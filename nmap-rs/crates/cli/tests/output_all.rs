@@ -259,6 +259,51 @@ fn the_report_goes_to_stdout_alongside_output_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The command line as 7.94 records it: the program as it was called, then the options,
+/// then the targets, each quoted where it has white space (`join_quoted`,
+/// `output.cc:1191`).
+#[test]
+fn the_command_line_is_recorded_with_the_program_and_quotes() {
+    let dir = scratch("cmdline");
+    let (_, stderr, ok) = run_out(
+        &dir,
+        &[
+            "127.0.0.1",
+            "-sL",
+            "-n",
+            "-oX",
+            "my scan.xml",
+            "-oG",
+            "g.txt",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    // What is before the arguments must name the program; the rest of its path is the
+    // build directory's, which may itself need quoting.
+    let program = |line: &str, args: &str| {
+        let (_, command) = line.split_once(" as: ").unwrap_or_default();
+        command
+            .strip_suffix(args)
+            .is_some_and(|program| program.contains("nmap-rs"))
+    };
+    let grep = read("g.txt");
+    assert!(
+        program(
+            grep.lines().next().unwrap_or_default(),
+            " -sL -n -oX \"my scan.xml\" -oG g.txt 127.0.0.1"
+        ),
+        "{grep}"
+    );
+    // As `escape` (`xml.cc:216`) writes it, in the comment and in `args`.
+    let want = " -sL -n -oX &quot;my scan.xml&quot; -oG g.txt 127.0.0.1";
+    let xml = read("my scan.xml");
+    let comment = xml.lines().nth(1).unwrap_or_default();
+    assert!(program(comment, &format!("{want} -->")), "{xml}");
+    assert!(xml.contains(&format!("{want}\" start=")), "{xml}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `-` destination takes stdout over, and `-v0` discards it; a later `-v`
 /// does not bring it back (`log_open`, `output.cc:1061-1063`;
 /// `nmap.cc:1418-1421`).

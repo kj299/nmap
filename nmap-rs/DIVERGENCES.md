@@ -106,7 +106,8 @@ narrower *rendering* of the same result.
 - **`# Nmap ...` file banners / done-line.** nmap's `-oN`/`-oX`/`-oG` file format
   wraps output in `# Nmap <ver> scan initiated ... as: ...` / `# Nmap done at ...`
   comments and omits the interactive `Starting Nmap` line; the MVP uses its own
-  banner/`Nmap done:` line. `project.py` and the format's comment convention make
+  banner/`Nmap done:` line. (`-oX` and `-oG` have the opening line, with the
+  command line, since `xml-args-not-as-typed`.) `project.py` and the format's comment convention make
   this invisible to the semantic diff.
 
 - [x] `cli-stdout-silenced-by-output-files` (`cli`, owner `core::options`) —
@@ -368,13 +369,39 @@ narrower *rendering* of the same result.
       not wrapped, for a host with no perfect match (`printFP`,
       `osscan2.cc:890-910`; read, not measured). *Measured in the review of
       `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
-- [ ] `xml-control-characters-unescaped` (`core::output::xml_escape`; ports
-      `escape`, `xml.cc`) — **a line break in an attribute is written as it
-      is, where 7.94 writes `&#xa;`.** An XML reader turns it into a space, so
-      `<osfingerprint>` loses its lines. 7.94 escapes every control
-      character so, every byte past ASCII, and the second of two dashes
-      (`&#45;`). Found in review of `osscan-rounds-not-merged`; read, not
-      measured. Open.
+- [x] `xml-control-characters-unescaped` (`core::output::xml_escape`; ports
+      `escape`, `xml.cc:216`) — **a line break in an XML attribute was written
+      as it is, where 7.94 writes `&#xa;`.** An XML reader turns it into a
+      space, so `<osfingerprint>` lost its lines. 7.94 escapes every control
+      character so, every byte past ASCII (`&#xc3;&#xa9;` for an e acute), and
+      the second of two dashes, so that `args` has `-&#45;open`. The port did
+      all this for script output alone, and does now for every attribute and
+      `<cpe>`. *Measured* with `args` holding each of them, and with
+      `ipid_target.py` for the fingerprint. Found in review of
+      `osscan-rounds-not-merged`. Test:
+      `control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute`.
+- [x] `xml-args-not-as-typed` (`core::output::join_quoted`, `cli::main`;
+      ports `join_quoted`, `output.cc:1191`) — **`args` in `<nmaprun>` had
+      neither the program's name nor 7.94's quoting** (quotes round an
+      argument with white space, a backslash before a quote or a backslash),
+      so it did not say where one argument ends. It has both now, and the
+      same line opens the XML as a comment (`nmap.cc:1979-1981`) and ends the
+      first line of `-oG` (`nmap.cc:2009`), as in 7.94. The targets come after every
+      option, wherever they were typed, as `getopt_long_only` leaves them in
+      `argv` (`RunConfig::args_as_recorded`; found in review). Not ported:
+      with `POSIXLY_CORRECT` set, 7.94 takes everything from the first target
+      on as a target, and records it where it was typed. So a secret given in
+      `--script-args` is in the grepable file too, as 7.94 writes it. An empty
+      argument is nothing between two spaces, as in the C. *Measured.* Tests:
+      `a_command_line_is_quoted_as_the_c_quotes_it`,
+      `targets_are_recorded_after_the_options`,
+      `the_command_line_opens_the_xml_and_the_grepable_report`,
+      `the_command_line_is_recorded_with_the_program_and_quotes`.
+- [ ] `argument-not-utf8-panics` (`cli::main`) — **an argument that is not
+      UTF-8 ends the run with a panic** (`std::env::args`), before any option
+      is read. 7.94 takes each argument as bytes: it opens such a file name,
+      and such a target fails to resolve while the others are scanned.
+      *Measured* with a target `x\xff`. Open.
 - [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
       `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's
       is.** Against a test OS database with two perfect matches for the
@@ -3756,8 +3783,8 @@ removed: that one was theatre, this one is unobservable.
       them would have this port reject a command the reference accepts and
       ignores. A fourth, `--no-stylesheet`, joined them: C nmap emits an
       `<?xml-stylesheet?>` processing instruction by default and this option
-      suppresses it, while `output::render_xml` goes straight from the XML
-      declaration to `<nmaprun>` and emits none — so there is nothing to
+      suppresses it, while `output::render_xml` has only a comment
+      between the XML declaration and `<nmaprun>` and emits none — so there is nothing to
       suppress. `output::tests::xml_emits_no_stylesheet_reference` pins that,
       so the day the XML gains a stylesheet the carve-out fails loudly instead
       of quietly becoming false. The opposite-is-still-refused rule extends with

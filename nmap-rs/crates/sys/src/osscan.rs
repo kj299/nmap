@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use nmap_core::headers::tcp::{TH_ACK, TH_RST, TH_SYN};
 use nmap_core::ipid::get_ipid_sequence_16;
-use nmap_core::osdb::model::{FingerPrintDb, TestId};
+use nmap_core::osdb::model::{FingerPrint, FingerPrintDb, TestId};
 use nmap_core::osdb::score::{match_fingerprint, MatchResults, GUESS_THRESHOLD};
 use nmap_core::osprobe::assemble::{
     assemble, IeReplies, Observation, Responses, TcpProbeReply, NUM_T_PROBES,
@@ -453,7 +453,8 @@ pub const MAX_OS_TRIES: usize = 5;
 /// One host's finished OS detection.
 #[derive(Debug, Clone)]
 pub struct OsScanResult {
-    /// The round whose fingerprint is reported.
+    /// The round whose matches are reported. The fingerprint is that of all rounds
+    /// ([`nmap_core::osdb::model::merge_tests`]).
     pub best: usize,
     /// Every round's observation, in order.
     pub rounds: Vec<Observation>,
@@ -473,12 +474,13 @@ pub struct OsScanResult {
 }
 
 impl OsScanResult {
-    /// The reported round's observation.
+    /// The fingerprint of every round, which are reported as one
+    /// ([`nmap_core::osdb::model::merge_tests`]).
     #[must_use]
-    pub fn observation(&self) -> Option<&Observation> {
-        self.rounds.get(self.best)
+    pub fn fingerprints(&self) -> Vec<&FingerPrint> {
+        self.rounds.iter().map(|o| &o.fingerprint).collect()
     }
-    /// The sequence-prediction facts to report: the last round's, whichever fingerprint is
+    /// The sequence-prediction facts to report: the last round's, whichever one matched best
     /// (`osscan2.cc:822`, `:864`).
     #[must_use]
     pub fn last_seq(&self) -> Option<&SeqReport> {
@@ -606,7 +608,7 @@ where
 /// Run OS detection against one already-scanned host, end to end.
 ///
 /// Resolves the route, picks the probe ports from the scan's own results, opens a fresh
-/// capture per round, and returns the reported observation with everything
+/// capture per round, and returns the observations with everything
 /// [`nmap_core::osscan::render`] needs. `rules.submission` need not say which ports were
 /// found: that is filled in here.
 ///
@@ -871,12 +873,14 @@ mod tests {
             Ok(Ended)
         };
         let db = FingerPrintDb::default();
-        scan_host_rounds(&mut sender, open, params(), numbers, &db, &rules, None).await;
+        let result =
+            scan_host_rounds(&mut sender, open, params(), numbers, &db, &rules, None).await;
 
         assert_eq!(sender.sent.len(), 46);
         let first = |round: usize| &sender.sent[round * 23];
         assert_eq!(first(0)[20..22], 40000u16.to_be_bytes());
         assert_eq!(first(1)[20..22], 40256u16.to_be_bytes());
+        assert_eq!(result.fingerprints().len(), 2, "every round is reported");
         assert_eq!(first(0)[24..28], 0x1000_0000u32.to_be_bytes());
         assert_eq!(first(1)[24..28], 0x2000_0000u32.to_be_bytes());
         assert_eq!((first(0)[4..6].to_vec(), first(0)[8]), (vec![0x11; 2], 64));

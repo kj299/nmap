@@ -184,7 +184,7 @@ fuzz_target!(|data: &[u8]| {
 
     let report = Report {
         matches: &results,
-        fingerprint: &fingerprint,
+        fingerprints: vec![&fingerprint],
         submission_reason: reason.as_deref(),
         distance,
         seq: &seq,

@@ -1102,7 +1102,7 @@ async fn flag_or_fallback(
 /// unable to tell an unidentifiable host from a build that cannot look.
 #[cfg(feature = "pcap")]
 async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanResults) -> String {
-    use nmap_core::osdb::model::FingerPrintDb;
+    use nmap_core::osdb::model::{merge_tests, FingerPrintDb};
     use nmap_core::osscan::{
         attribute_distance, render, submission_reason, HostFacts, Report, SubmissionInputs,
     };
@@ -1185,8 +1185,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             }
         };
 
-        let (Some(observation), Some(matches)) = (result.observation(), result.best_matches())
-        else {
+        let Some(matches) = result.best_matches() else {
             eprintln!("nmap-rs: -O produced no result for {}", host.address);
             continue;
         };
@@ -1226,7 +1225,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
 
         let report = Report {
             matches,
-            fingerprint: &observation.fingerprint,
+            fingerprints: result.fingerprints(),
             submission_reason: reason.as_deref(),
             distance,
             seq: &seq,
@@ -1276,7 +1275,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
             // this renderer does not emit and which would have made this silently
             // always-false — keeps the two in step however the text branches change.
             fingerprint: {
-                let fp = observation.fingerprint.render_tests();
+                let fp = merge_tests(report.fingerprints.iter().copied());
                 (!fp.is_empty() && text.contains(&fp)).then_some(fp)
             },
             uptime: report

@@ -94,19 +94,14 @@ def extract(text):
 def project(text):
     """Canonical `TEST(ATTR=VAL%...)` lines, sorted, with volatile fields removed.
 
-    Under `-d` both tools print a fingerprint *per retry round*, so the same test name
-    appears several times. Only the last occurrence is the reported fingerprint — the
-    earlier ones are incomplete rounds. Keeping them all would merge several rounds into
-    one soup and diff two things that are not comparable.
+    Both tools print the tests of every round, a result that came back once only
+    (`mergeFPs`), so a test has as many lines as it had results. All count: lines that
+    differ in volatile fields alone become one here.
     """
-    latest = {}
+    out = set()
     for name, body in TEST_RE.findall(extract(text)):
         if name in SKIP_TESTS:
             continue
-        latest[name] = body
-
-    out = []
-    for name, body in latest.items():
         drop = VOLATILE.get(name, set()) | VOLATILE_ANY
         attrs = []
         for pair in body.split("%"):
@@ -118,7 +113,7 @@ def project(text):
             if name == "SEQ" and key == "TS" and value not in STABLE_TS:
                 continue
             attrs.append(pair)
-        out.append(f"{name}({'%'.join(attrs)})")
+        out.add(f"{name}({'%'.join(attrs)})")
     return "\n".join(sorted(out))
 
 
@@ -135,11 +130,15 @@ def self_test():
     assert project(bad) != a, "self-test failed: a real divergence was masked"
     # And a volatile-only difference must not be.
     assert "SP=" not in a and "SCAN" not in a and "T=40" not in a
-    # Multi-round `-d` output: only the final round counts, and no test appears twice.
-    multi = "OPS(O1=%O2=%O3=%O4=%O5=%O6=)\nOPS(O1=MFF%O2=MFF%O3=MFF%O4=MFF%O5=MFF%O6=MFF)\n"
-    proj = project(multi)
-    assert proj.count("OPS(") == 1, f"rounds were merged: {proj}"
-    assert "O1=MFF" in proj, f"kept the wrong round: {proj}"
+    # Every result of every round counts, and one seen twice counts once.
+    multi = "T4(R=N)\nT4(R=Y%DF=Y)\n"
+    assert project(multi + multi).count("T4(") == 2
+    assert compare(multi, multi) == []
+    assert compare("T4(R=Y%DF=Y)", multi) != [], "a round's own result was masked"
+    assert compare(multi, "T4(R=Y%DF=Y)") != [], "a result of 7.94's was masked"
+    # U1 unanswered in one round only, and by one tool only, is that race still.
+    assert compare("U1(R=Y%DF=N)", "U1(R=N)\nU1(R=Y%DF=N)") == []
+    assert compare("U1(R=Y%DF=N)", "U1(R=N)\nU1(R=Y%DF=Y)") != []
     # A numeric TS is a measurement and is dropped; U/0 are classifications and are kept.
     assert "TS=" not in project("SEQ(TI=Z%TS=21)")
     assert "TS=U" in project("SEQ(TI=Z%TS=U)")
@@ -179,7 +178,7 @@ def self_test():
 
 
 def parse(text):
-    """`{test: {attr: value}}` after stripping the volatile fields."""
+    """`{test: [{attr: value}, ...]}` after stripping the volatile fields."""
     out = {}
     for line in project(text).splitlines():
         name, _, rest = line.partition("(")
@@ -188,7 +187,7 @@ def parse(text):
             if pair:
                 k, _, v = pair.partition("=")
                 attrs[k] = v
-        out[name] = attrs
+        out.setdefault(name, []).append(attrs)
     return out
 
 
@@ -206,27 +205,41 @@ def compare(c_text, rs_text, per_cpu_ipid=None):
         if name not in rs:
             problems.append(f"{name}: only C nmap emitted this test")
             continue
-        # A U1 response seen by only one side is a loopback race, not a divergence.
-        if name in RESPONSE_OPTIONAL_TESTS and c[name].get("R") != rs[name].get("R"):
-            continue
-        for attr in sorted(set(c[name]) | set(rs[name])):
-            in_c, in_rs = attr in c[name], attr in rs[name]
-            if in_c and in_rs:
-                if (
-                    per_cpu_ipid
-                    and (name, attr) == ("SEQ", "II")
-                    and {c[name][attr], rs[name][attr]} <= COUNTER_CLASSES
-                ):
-                    continue  # which CPUs answered, not fidelity: see PER_CPU_IPID
-                if c[name][attr] != rs[name][attr]:
-                    problems.append(
-                        f"{name}.{attr}: C nmap={c[name][attr]!r} nmap-rs={rs[name][attr]!r}"
-                    )
-            elif (name, attr) in PRESENCE_OPTIONAL:
-                continue  # sampling luck, not fidelity — see PRESENCE_OPTIONAL
-            else:
-                who = "C nmap" if in_c else "nmap-rs"
-                problems.append(f"{name}.{attr}: only {who} emitted this attribute")
+        ours, theirs = rs[name], c[name]
+        # A U1 response seen by only one side is a loopback race, not a divergence: an
+        # unanswered U1 is set aside where there is an answered one to compare.
+        if name in RESPONSE_OPTIONAL_TESTS:
+            answered = [[t for t in side if t.get("R") != "N"] for side in (theirs, ours)]
+            if not all(answered):
+                continue
+            theirs, ours = answered
+        # Each result of either side must be one of the other's.
+        for t in theirs:
+            problems += min((differences(name, t, o, per_cpu_ipid) for o in ours), key=len)
+        for o in ours:
+            problems += min((differences(name, t, o, per_cpu_ipid) for t in theirs), key=len)
+    return list(dict.fromkeys(problems))
+
+
+def differences(name, c, rs, per_cpu_ipid):
+    """How one result of a test differs between the tools."""
+    problems = []
+    for attr in sorted(set(c) | set(rs)):
+        in_c, in_rs = attr in c, attr in rs
+        if in_c and in_rs:
+            if (
+                per_cpu_ipid
+                and (name, attr) == ("SEQ", "II")
+                and {c[attr], rs[attr]} <= COUNTER_CLASSES
+            ):
+                continue  # which CPUs answered, not fidelity: see PER_CPU_IPID
+            if c[attr] != rs[attr]:
+                problems.append(f"{name}.{attr}: C nmap={c[attr]!r} nmap-rs={rs[attr]!r}")
+        elif (name, attr) in PRESENCE_OPTIONAL:
+            continue  # sampling luck, not fidelity — see PRESENCE_OPTIONAL
+        else:
+            who = "C nmap" if in_c else "nmap-rs"
+            problems.append(f"{name}.{attr}: only {who} emitted this attribute")
     return problems
 
 

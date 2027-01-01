@@ -132,7 +132,7 @@ if python3 "$HERE/os_project.py" "$WORK/c.out" "$WORK/rs.out" >"$WORK/diff"; the
   if [[ "$c_dist" != "$rs_dist" ]]; then
     echo "DIVERGENCE: C nmap says '$c_dist', nmap-rs says '$rs_dist'"; exit 1
   fi
-  echo "MATCH: $(wc -l <"$WORK/c.proj") fingerprint tests agree with C nmap ($c_dist)"
+  echo "MATCH: $(cut -d"(" -f1 "$WORK/c.proj" | sort -u | wc -l | tr -d " ") fingerprint tests agree with C nmap ($c_dist)"
   exit 0
 fi
 

@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 
 use crate::model::{Host, PortState, Protocol, Reason, ScanResults};
-use crate::nse::results::ScriptOutput;
+use crate::nse::results::{self, ScriptOutput};
 use crate::osprobe::seq::TsSequence;
 use crate::ports::ServiceTable;
 
@@ -1135,19 +1135,13 @@ fn os_grepable(os: &crate::osscan::HostOsReport) -> String {
     out
 }
 
+/// The C's `escape` ([`results::xml_escape`]), whose result is always ASCII: a line break
+/// written as it is would be a space to an XML reader.
 fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
+    results::xml_escape(s.as_bytes())
+        .into_iter()
+        .map(char::from)
+        .collect()
 }
 
 /// Render the `<service …/>` element for a port. Without `-sV` (or with no probe
@@ -2102,6 +2096,29 @@ mod tests {
         assert!(
             out.lines().any(|l| l.contains("OS: Linux 5.X")),
             "the OS fields must not vanish with the ports record\n{out}"
+        );
+    }
+
+    /// As `escape` (`xml.cc:216`) writes them, everywhere: an XML reader makes a space of a
+    /// line break or a tab in an attribute.
+    #[test]
+    fn control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute() {
+        let mut os = os_report();
+        os.fingerprint = Some("T1(R=N)\nT2(R=N)\n".to_owned());
+        os.matches[0].name = "a\tb".to_owned();
+        let meta = ScanMeta {
+            args: "-sL --open caf\u{e9}",
+            ..meta()
+        };
+        let out = render_xml(&host_with_os(os), &meta, None);
+        assert!(
+            out.contains("<osfingerprint fingerprint=\"T1(R=N)&#xa;T2(R=N)&#xa;\"/>"),
+            "{out}"
+        );
+        assert!(out.contains("<osmatch name=\"a&#x9;b\""), "{out}");
+        assert!(
+            out.contains("args=\"-sL -&#45;open caf&#xc3;&#xa9;\""),
+            "{out}"
         );
     }
 

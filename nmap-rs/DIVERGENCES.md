@@ -368,13 +368,23 @@ narrower *rendering* of the same result.
       not wrapped, for a host with no perfect match (`printFP`,
       `osscan2.cc:890-910`; read, not measured). *Measured in the review of
       `os-too-many-matches-listed`,* with test OS databases on loopback. Open.
-- [ ] `xml-control-characters-unescaped` (`core::output::xml_escape`; ports
-      `escape`, `xml.cc`) — **a line break in an attribute is written as it
-      is, where 7.94 writes `&#xa;`.** An XML reader turns it into a space, so
-      `<osfingerprint>` loses its lines. 7.94 escapes every control
-      character so, every byte past ASCII, and the second of two dashes
-      (`&#45;`). Found in review of `osscan-rounds-not-merged`; read, not
-      measured. Open.
+- [x] `xml-control-characters-unescaped` (`core::output::xml_escape`; ports
+      `escape`, `xml.cc:216`) — **a line break in an XML attribute was written
+      as it is, where 7.94 writes `&#xa;`.** An XML reader turns it into a
+      space, so `<osfingerprint>` lost its lines. 7.94 escapes every control
+      character so, every byte past ASCII (`&#xc3;&#xa9;` for an e acute), and
+      the second of two dashes, so that `args` has `-&#45;open`. The port did
+      all this for script output alone, and does now for every attribute and
+      `<cpe>`. *Measured* with `args` holding each of them, and with
+      `ipid_target.py` for the fingerprint. Found in review of
+      `osscan-rounds-not-merged`. Test:
+      `control_characters_dashes_and_non_ascii_are_escaped_in_every_attribute`.
+- [ ] `xml-args-not-as-typed` (`cli::main`; ports `join_quoted`,
+      `output.cc:1191`, called at `nmap.cc:1986`) — **`args` in `<nmaprun>`
+      has neither the program's name nor 7.94's quoting** (quotes round an
+      argument with white space, a backslash before a quote or a backslash),
+      so it does not say where one argument ends. 7.94 also writes the same line
+      as a comment over `<nmaprun>`. *Measured.* Open.
 - [ ] `os-fingerprint-unsteady-on-loopback` (`sys::osscan`) — **the port's
       `-O` fingerprint of 127.0.0.1 is not the same from run to run; 7.94's
       is.** Against a test OS database with two perfect matches for the

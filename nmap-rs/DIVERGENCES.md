@@ -4264,13 +4264,16 @@ removed: that one was theatre, this one is unobservable.
       `an_exclusion_that_cannot_be_applied_refuses_to_scan` and
       `an_excluded_names_netmask_covers_its_block`.
 
-- [ ] `target-name-of-the-other-family` (`cli::targets::named`; ports
+- [x] `target-name-of-the-other-family` (`cli::targets::named`; ports
       `NetBlockHostname::resolve`) — **a name with no address of the family in
-      use is scanned at the address it has.** `-6 -sL localhost`, where it is
-      127.0.0.1 alone, lists 127.0.0.1. 7.94 says the name "resolves, but not to
-      any IPv6 address" and lists nothing (*measured* 2027-01-01). The port takes
-      the resolver's first address, whatever its family, unless the name has a
-      netmask.
+      use was scanned at the address it had.** `-6 -sL localhost`, where it is
+      127.0.0.1 alone, listed 127.0.0.1; 7.94 says the name "resolves, but not
+      to any IPv6 address" and lists nothing (*measured*). The port took the
+      resolver's first address, whatever its family, so a name with both could
+      also be scanned at the wrong one. Fixed 2027-01-01: the first address of
+      the family in use, or the C's message and no target. Pinned by
+      `a_name_is_scanned_as_its_netmask_says` and
+      `a_name_is_never_scanned_at_the_other_family`.
 
 - [x] `target-name-netmask-dropped` (`cli::targets`; ports
       `NetBlockHostname::resolve`) — **`localhost/30` as a target was one

@@ -41,28 +41,30 @@ fn block(ip: Ipv4Addr, bits: u32) -> Option<Ipv4Ranges> {
 }
 
 /// What to scan for a name that resolved to `ips`, and how many addresses it
-/// is. `None` when no address is of the family its netmask is for.
+/// is. `None` when no address is of the family being scanned: `-6` never falls
+/// back to an IPv4 address, nor a scan without it to an IPv6 one.
 ///
-/// Without a netmask it is the first address. With one it is the block around
-/// the first of the family being scanned, the only ones the C looks up
-/// (`NetBlockHostname::resolve`). A mask over 32 is one host, as the C has it.
+/// It is the first address of that family, as in `NetBlockHostname::resolve`,
+/// or with a netmask the block around it. A mask over 32 is one host, as the C
+/// has it.
 fn named(
     name: String,
     netmask_bits: Option<u32>,
     ips: &[IpAddr],
     ipv6: bool,
 ) -> Result<Option<(Expr, u64)>, TargetParseError> {
-    let Some(bits) = netmask_bits else {
-        return Ok(ips.first().map(|&ip| (Expr::One(ip, Some(name)), 1)));
+    let Some(&ip) = ips.iter().find(|ip| ip.is_ipv6() == ipv6) else {
+        return Ok(None);
     };
-    Ok(match ips.iter().find(|ip| ip.is_ipv6() == ipv6) {
-        None => None,
+    Ok(match (ip, netmask_bits) {
         // As for an address: a block the port cannot scan is not one host.
-        Some(IpAddr::V6(_)) if bits != 128 => return Err(TargetParseError::Ipv6RangeUnsupported),
-        Some(&IpAddr::V4(ip)) if bits < 32 => {
+        (IpAddr::V6(_), Some(bits)) if bits != 128 => {
+            return Err(TargetParseError::Ipv6RangeUnsupported)
+        }
+        (IpAddr::V4(ip), Some(bits)) if bits < 32 => {
             block(ip, bits).map(|r| (Expr::Around(ip, bits, name), r.count()))
         }
-        Some(&ip) => Some((Expr::One(ip, Some(name)), 1)),
+        _ => Some((Expr::One(ip, Some(name)), 1)),
     })
 }
 
@@ -129,8 +131,10 @@ pub async fn prepare<E>(
                         eprintln!("nmap-rs: failed to resolve \"{name}\": no addresses");
                     }
                     Ok(None) => eprintln!(
-                        "nmap-rs: bad target \"{expr}\": \"{name}\" has no {} address",
-                        if ipv6 { "IPv6" } else { "IPv4" }
+                        "nmap-rs: Hostname {name} resolves, but not to any {} address. \
+                         Try scanning {} -6",
+                        if ipv6 { "IPv6" } else { "IPv4" },
+                        if ipv6 { "without" } else { "with" }
                     ),
                     Err(e) => eprintln!("nmap-rs: bad target \"{expr}\": {e:?}"),
                 },
@@ -350,7 +354,13 @@ mod tests {
         assert_eq!(show(Some(128), &[a, v6], true), is("2001:db8::1", 1));
         let refused = Err(TargetParseError::Ipv6RangeUnsupported);
         assert_eq!(show(Some(64), &[v6], true), refused);
-        assert_eq!(show(Some(24), &[v6], false), Ok(None));
+        // Never the other family, with a netmask or without.
+        assert_eq!(show(None, &[a, v6], true), is("2001:db8::1", 1));
+        assert_eq!(show(None, &[v6, a], false), is("10.0.0.5", 1));
+        for bits in [None, Some(24)] {
+            assert_eq!(show(bits, &[v6], false), Ok(None));
+            assert_eq!(show(bits, &[a], true), Ok(None));
+        }
         assert_eq!(show(None, &[], false), Ok(None));
     }
 

@@ -156,6 +156,22 @@ fn a_target_names_netmask_lists_its_block() {
     assert_eq!(hosts_in(&stdout), ["127.0.0.0", "127.0.0.3"]);
 }
 
+/// `-6` does not fall back to a name's IPv4 address, nor the reverse. localhost
+/// is 127.0.0.1 alone on some hosts and both families on others, so this holds
+/// the family, not the count.
+#[test]
+fn a_name_is_never_scanned_at_the_other_family() {
+    let (stdout, stderr, _) = run(&["-6", "-sL", "-n", "localhost"]);
+    assert!(!stdout.contains("127.0.0.1"), "{stdout}");
+    assert!(
+        stdout.contains("(::1)") || stderr.contains("resolves, but not to any IPv6 address"),
+        "{stdout}{stderr}"
+    );
+    let (stdout, _, ok) = run(&["-sL", "-n", "localhost"]);
+    assert!(ok);
+    assert_eq!(hosts_in(&stdout), ["localhost (127.0.0.1)"]);
+}
+
 #[test]
 fn an_input_file_feeds_the_preview() {
     let mut p = std::env::temp_dir();

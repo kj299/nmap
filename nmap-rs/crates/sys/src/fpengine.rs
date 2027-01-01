@@ -273,10 +273,12 @@ where
 /// Linux and the BSDs (`ipv6-send-is-layer-2-only`); 7.94 hands the packet to a raw
 /// socket and lets the kernel route it. Everything below the seams here —
 /// `build6`, `fp6_match`, `fp6`, `fpmodel`, `core::ndp`, `route::choose_route6`,
-/// `run_round` — is differential-tested or mock-tested; this function is the wiring that
-/// cannot be, and is validated on a privileged host with real IPv6.
+/// `run_round` — is differential-tested or mock-tested; the wiring here is tested as root
+/// over a scripted link (`scan6_tap_e2e`), all but the route.
 ///
-/// `ttl` is `--ttl`, the hop limit of every probe but `NS`.
+/// `ttl` is `--ttl`, the hop limit of every probe but `NS`. `spoofed` is `-S`: the source of
+/// every probe and solicitation, and where the answers are looked for, in place of the
+/// address the target is routed from.
 ///
 /// # Errors
 /// Returns `PermissionDenied` without raw-socket/capture privilege, `AddrNotAvailable`
@@ -289,15 +291,33 @@ pub async fn os_scan_host6(
     ports: &[nmap_core::model::Port],
     model: &FpModel,
     ttl: Option<u8>,
+    spoofed: Option<std::net::Ipv6Addr>,
+) -> std::io::Result<(Fp6Observation, Fp6Results, Build6Params)> {
+    use std::io::{Error, ErrorKind};
+    let route = crate::route::route_for6(target)?
+        .ok_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "no IPv6 route to target"))?;
+    os_scan_host6_routed(&route, target, ports, model, ttl, spoofed).await
+}
+
+/// [`os_scan_host6`] by the route given, for a test to run it over a scripted link.
+///
+/// # Errors
+/// As [`os_scan_host6`], but for the route.
+#[cfg(feature = "pcap")]
+pub async fn os_scan_host6_routed(
+    route: &crate::route::Route6,
+    target: std::net::Ipv6Addr,
+    ports: &[nmap_core::model::Port],
+    model: &FpModel,
+    ttl: Option<u8>,
+    spoofed: Option<std::net::Ipv6Addr>,
 ) -> std::io::Result<(Fp6Observation, Fp6Results, Build6Params)> {
     use crate::capture::pcap_source::PcapSource;
     use crate::rawio::pcap_sender::PcapSender;
     use crate::rawio::{FramingSender, LinkFraming};
-    use crate::route::route_for6;
     use std::io::{Error, ErrorKind};
 
-    let route = route_for6(target)?
-        .ok_or_else(|| Error::new(ErrorKind::AddrNotAvailable, "no IPv6 route to target"))?;
+    let src = spoofed.unwrap_or(route.src).octets();
 
     // The link decides the framing (`send_ip_packet_eth` frames by the handle's
     // datalink): FreeBSD's lo0 is DLT_NULL, with no MACs at all.
@@ -321,9 +341,9 @@ pub async fn os_scan_host6(
             let nd_iface = route.iface.clone();
             let next_hop_mac = crate::ndp::next_hop_mac(
                 &mut nd_sender,
-                PcapSource::open(&nd_iface, 65535, 25, Some(&nd_filter))?,
+                PcapSource::open_with(&nd_iface, 65535, 25, Some(&nd_filter), spoofed.is_some())?,
                 src_mac,
-                route.src.octets(),
+                src,
                 route.next_hop.octets(),
                 route.next_hop_mac,
             )
@@ -347,7 +367,7 @@ pub async fn os_scan_host6(
     let selected = nmap_core::osscan::select_probe_ports(ports, crate::route::random_scan_keys().0);
     let rand = || crate::route::random_scan_keys().0;
     let params = Build6Params {
-        src: route.src.octets(),
+        src,
         dst: target.octets(),
         open_tcp_port: selected.open_tcp,
         closed_tcp_port: selected.closed_tcp,
@@ -369,6 +389,8 @@ pub async fn os_scan_host6(
     let mut sender = FramingSender::new(link, framing);
     let filter = bpf_filter(&params);
     let iface = route.iface.clone();
+    // Not promiscuous even under `-S`, as in the C (`setup_sniffer`, `FPEngine.cc`), which
+    // is where its IPv6 OS scan differs from its others.
     let source = PcapSource::open(&iface, 65535, 100, Some(&filter))?;
 
     // `islocalhost`: ::1, or one of this host's own addresses (C: distance 0).

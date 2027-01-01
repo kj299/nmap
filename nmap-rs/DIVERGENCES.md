@@ -1948,8 +1948,8 @@ lands, `[x]` = confirmed by that module's gates.
       `nmap.cc:1734`). The port routes by the target and sends from the address
       whatever it is. *(Found in review at IPv6 scans
       step e and fixed there; the IPv4 half dated from M7.5, and step d's
-      `spoof_src6` had carried it to IPv6.)* This is the port scans' sending;
-      OS detection's is `osscan-ignores-spoof-source`.
+      `spoof_src6` had carried it to IPv6.)* This is the port scans' half;
+      OS detection's was `osscan-ignores-spoof-source`.
 - [x] ~~`flagscan-ack-probe-attempt-in-sequence`~~ — **resolved** at IPv6 scans step c:
       nmap puts the encoded attempt in the **acknowledgment** of a probe carrying the
       ACK flag (`-sA`, `-sW`, `-sM`), with sequence 0, because a reply reflects our ack
@@ -4260,16 +4260,25 @@ removed: that one was theatre, this one is unobservable.
       `sendto` fails, and the script is told. By choice: a target would see an
       address that was not asked for. An IPv6 link-local `-S`, which cannot be
       bound without its interface, is refused at the start.
-- [ ] `osscan-ignores-spoof-source` (`sys::osscan::os_scan_host`,
-      `sys::fpengine`) — **`-O`'s probes are not sent from `-S`; 7.94's
-      are** (the target's source, `nmap.cc:2144-2147`). The port sends them
-      from the address it routes the target by, in both families, while the
-      port scan before them goes out from `-S`. *Measured*, with 127.0.0.1 and
-      10.9.9.9 both on the loopback, `-sS -O -S 127.0.0.1 127.0.0.1`: 7.94
-      sends all its TCP, UDP and ICMP probes from 127.0.0.1, the port its OS
-      probes from 10.9.9.9. Found by the review of
-      `connect-scan-ignores-spoof-source`. Open.
-
+- [x] `osscan-ignores-spoof-source` (`sys::osscan::os_scan_host`,
+      `sys::fpengine::os_scan_host6`; ports `nmap.cc:2144-2147`) — **`-O`'s
+      probes did not come from `-S`.** 7.94 makes it the target's source, for
+      OS detection as for the port scan. The port sent the battery from the
+      address it routes the target by, in both families. It now sends it from
+      `-S`, looks for the answers there, and opens the IPv4 capture
+      promiscuous, as 7.94 does (`osscan2.cc:411`); over IPv6 the
+      next hop is solicited from it too. *Measured* over IPv4; the IPv6 half
+      is tested over a scripted link, not against 7.94.
+- [x] `osscan-localhost-by-source` (`sys::osscan::seq_inputs`) — **whether
+      the target is this machine was told by its address being the probes'
+      source.** 7.94 asks it of the target (`islocalhost`,
+      `osscan2.cc:2423`), and reads the IP IDs by it. Under `-S`, and for
+      127.0.0.2, the port had it wrong. Now as 7.94 does.
+- [ ] `loopback-route-takes-other-address` (`sys::route::choose_route`,
+      `netif::Interface::primary_ipv4`) — **where the loopback interface holds
+      an address outside 127/8, the port's raw probes to 127.0.0.1 come from
+      it; 7.94's come from 127.0.0.1.** *Measured*, with 10.9.9.9 on `lo`:
+      `-sS -O 127.0.0.1`. `-S 127.0.0.1` avoids it. Open.
 - [ ] `special-address-routes` (`sys::route::choose_route`, grouping since M7
       cutover step b) — **for 0.0.0.0, multicast and the limited broadcast,
       the port's route is not 7.94's, so a routed run groups them apart from

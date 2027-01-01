@@ -1271,7 +1271,11 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
                 // IPv6 OS detection is a different engine end to end: a different probe
                 // battery, a different feature vector, and a trained classifier rather
                 // than a fingerprint database.
-                out.push_str(&run_os_detection6(cfg, &*host, v6).await);
+                let source = match once.source {
+                    Some(IpAddr::V6(s)) => Some(s),
+                    _ => None,
+                };
+                out.push_str(&run_os_detection6(cfg, &*host, v6, source).await);
                 continue;
             }
         };
@@ -1301,6 +1305,10 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
                 submission: known,
                 host: facts,
                 ttl: cfg.ttl,
+                source: match once.source {
+                    Some(IpAddr::V4(s)) => Some(s),
+                    _ => None,
+                },
             },
         )
         .await;
@@ -1448,6 +1456,7 @@ async fn run_os_detection6(
     cfg: &RunConfig,
     host: &nmap_core::model::Host,
     v6: std::net::Ipv6Addr,
+    source: Option<std::net::Ipv6Addr>,
 ) -> String {
     use nmap_core::fpmodel::FpModel;
 
@@ -1460,7 +1469,7 @@ async fn run_os_detection6(
         }
     };
 
-    let outcome = nmap_sys::fpengine::os_scan_host6(v6, &host.ports, &model, cfg.ttl).await;
+    let outcome = nmap_sys::fpengine::os_scan_host6(v6, &host.ports, &model, cfg.ttl, source).await;
     let (observation, results, _params) = match outcome {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

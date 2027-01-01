@@ -1144,8 +1144,7 @@ narrower *rendering* of the same result.
       fails (`nmap.cc:1885-1888`). *Measured* on 117 command lines. What
       still differs is which options are refused, not the order: one the port
       does not have (`-f -V`) or reads more strictly (`-T4abc`, `--ttl 5x`),
-      `short-options-run-together-refused`, `long-option-abbreviations-refused`
-      and `attached-input-list-name`.
+      `long-option-abbreviations-refused` and `attached-input-list-name`.
 - [x] `dash-not-hyphen-read-as-target` (`core::options::starts_with_another_dash`;
       ports `nmap.cc:632-649`) — **An option whose dash an editor had changed was
       read as a target.** 7.94 looks for such a dash at the start of every argument
@@ -1153,22 +1152,38 @@ narrower *rendering* of the same result.
       failed to resolve it, and scanned the rest, so `–exclude 127.0.0.2
       127.0.0.1-3` scanned the host it was to leave out. It is now refused, with
       7.94's words. *Measured*.
-- [ ] `short-options-run-together-refused` (`core::options`) — **Short options
-      behind one dash are not taken apart.** 7.94 reads `-nV` as `-n -V`, `-sTU`
-      as both scan types, and `--` as the end of the options; the port
-      refuses each as unknown, and scans nothing. *Measured*. Open.
-- [x] `attached-output-name-accepted` (`core::options::misspelled`; ports
+- [x] `short-options-run-together-refused` (`core::options::read_shorts`; ports
+      getopt's reading of `nmap.cc:525-653`) — **Short options behind one dash
+      were not taken apart.** 7.94 reads `-nV` as `-n -V`, `-nT4` as `-n -T4`,
+      `-sVC` as `-sV -sC`, `--vv` as `-vv`, and `--` as the end of the options;
+      the port refused each as unknown. It now reads them as getopt does, which
+      looks for a long option first: `-ns` is the start of `--nsock-engine`, and `-p=80` of
+      several, so neither is read as letters (the port had taken `-p=80` as
+      the ports `=80`). `-O2` is `-O`. What is behind the first letter is never
+      a long option: `-nscript=x` is refused, and runs no script. `-sTU` is
+      read, and refused for `one-scan-type-per-run`. *Measured*, 155 command
+      lines.
+- [ ] `deprecated-short-options-refused` (`core::options`) — **The old `-o FILE`,
+      `-m FILE` and `-i FILE` are not known.** 7.94 takes them for `-oN`, `-oG`
+      and `-iL`, with a warning at `-v`, so `-nopen` is `-n -o pen` there and
+      writes the file `pen`; the port refuses them, and scans nothing.
+      *Measured*. Open.
+- [ ] `ipv4-target-with-6-accepted` (`cli::main`) — **With `-6`, an IPv4 address is
+      still a target.** 7.94 says it has no IPv6 address and scans nothing for
+      it; the port lists it, and would scan it over IPv4. *Measured*:
+      `-6 -n -sL 127.0.0.1`. Open.
+- [x] `attached-output-name-accepted` (`core::options::read_shorts`; ports
       `nmap.cc:501-509`) — **`-oNout` was taken as `-oN out`.** `-oN` is a long
       option to getopt, whose value is never run on to its name, so 7.94 reads
       its old `-o` with the value `Nout` and quits; the port wrote the file. So
       for `-oX`, `-oG`, `-oA`, and `-oX-`. Each is now refused with 7.94's
       words, and `--oNout` as unknown. `-oN=out` is right in both. *Measured*.
-- [x] `attached-input-list-name` (`core::options::misspelled`; `nmap.cc:1091-1104`)
+- [x] `attached-input-list-name` (`core::options::read_shorts`; `nmap.cc:1091-1104`)
       — **`-iLhosts` is refused.** 7.94 reads its old `-i`, and so the file
       `Lhosts`; the port read `hosts`. It has no `-i`, so it now says
       what was likely meant, even where a file `Lhosts` exists, which 7.94
       would scan. *Measured*.
-- [x] `value-of-a-plain-option-dropped` (`core::options::misspelled`) — **A
+- [x] `value-of-a-plain-option-dropped` (`core::options::unwanted_value`) — **A
       value given to an option that takes none was dropped.** 7.94 refuses
       `--reason=x`, `--open=x` and `--allports=x`; the port took the option and
       not the value. It now refuses them in getopt's words. *Measured*.
@@ -1188,8 +1203,9 @@ narrower *rendering* of the same result.
 - [ ] `long-option-abbreviations-refused` (`core::options`) — **A long option
       cut short is not known.** getopt takes any prefix that only one option
       has, so 7.94 reads `--version-int 3` and `--max-os 3`; the port refuses
-      them, mostly as unknown options (`-port 0.5`, 7.94's `--port-ratio`, as
-      a bad `-p`), and scans nothing. *Measured*. Open.
+      them as unknown options, and scans nothing. Nor does it know these whole with
+      one dash: `-verbose`, `-debug`, `-osscan-guess`, `-fuzzy`, `-osscan-limit`,
+      `-version-light`, `-version-all`, `-version-trace`. *Measured*. Open.
 - [x] `osscan-tries-not-capped` (`core::osscan::rounds_allowed`,
       `sys::osscan`, `cli`; ports `osscan2.cc:926-928`,
       `FingerPrintResults.cc:151-201`) — **The OS scan took more rounds than

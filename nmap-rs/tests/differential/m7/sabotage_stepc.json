@@ -949,8 +949,8 @@
   {
     "name": "-sL with -O is let through",
     "file": "crates/core/src/options.rs",
-    "old": "    } else if cfg.scan == ScanKind::List && explicit_os {",
-    "new": "    } else if false {",
+    "old": "cfg.scan == ScanKind::List && given.explicit_os {",
+    "new": "false {",
     "cmd": [
       "cargo",
       "test",
@@ -4453,8 +4453,8 @@
   {
     "name": "missing-value: it is taken as empty",
     "file": "crates/core/src/options.rs",
-    "old": "(String::new(), 1) // missing",
-    "new": "(String::new(), 0) // missing",
+    "old": "(next.unwrap_or_default(), 1)",
+    "new": "(next.clone().unwrap_or_default(), usize::from(next.is_some()))",
     "cmd": [
       "cargo",
       "test",
@@ -4682,8 +4682,8 @@
   {
     "name": "missing-value: a letter is named as a long option",
     "file": "crates/core/src/options.rs",
-    "old": "Some(letter) if letter.len() == 1 => {",
-    "new": "Some(letter) if letter.is_empty() => {",
+    "old": ".filter(|_| is_short(arg))",
+    "new": ".filter(|_| false)",
     "cmd": [
       "cargo",
       "test",
@@ -6212,8 +6212,8 @@
   {
     "name": "version and help: -ho is help",
     "file": "crates/core/src/options.rs",
-    "old": "        !\"host-timeout\".starts_with(name)",
-    "new": "        true",
+    "old": "matches!(arg, \"--help\" | \"-help\" | \"-hel\" | \"-he\")",
+    "new": "matches!(arg, \"--help\" | \"-help\" | \"-hel\" | \"-he\" | \"-ho\")",
     "cmd": [
       "cargo",
       "test",
@@ -6303,8 +6303,8 @@
   {
     "name": "misspelled: -oNout is not said to be -o",
     "file": "crates/core/src/options.rs",
-    "old": "crate::logfile::validate(old, \"o\")",
-    "new": "crate::logfile::validate(old, \"\")",
+    "old": "crate::logfile::validate(value, \"o\")",
+    "new": "crate::logfile::validate(value, \"\")",
     "cmd": [
       "cargo",
       "test",
@@ -6318,20 +6318,20 @@
     ]
   },
   {
-    "name": "misspelled: -oS is taken for the old -o",
+    "name": "short options: the start of a long option is read as letters",
     "file": "crates/core/src/options.rs",
-    "old": "!matches!(v.split('=').next(), Some(\"S\"))",
-    "new": "!matches!(v.split('=').next(), Some(\"SS\"))",
+    "old": "(word.len() == 1 || !LONG_OPTIONS.iter().any(|long| long.starts_with(name)))",
+    "new": "!name.is_empty()",
     "cmd": [
       "cargo",
       "test",
       "-p",
       "nmap-core",
       "--lib",
-      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
     ],
     "expect": [
-      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
     ]
   },
   {
@@ -6355,8 +6355,8 @@
   {
     "name": "misspelled: -iLhosts is not caught",
     "file": "crates/core/src/options.rs",
-    "old": "arg.strip_prefix(\"-iL\")",
-    "new": "arg.strip_prefix(\"--iL\")",
+    "old": "'i' if attached.starts_with('L')",
+    "new": "'i' if false && attached.starts_with('L')",
     "cmd": [
       "cargo",
       "test",
@@ -6407,8 +6407,8 @@
   {
     "name": "counts: -M is not an int",
     "file": "crates/core/src/options.rs",
-    "old": "let n = c_int(atoi(&v));\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to -M",
-    "new": "let n = atoi(&v);\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to -M",
+    "old": "let n = c_int(atoi(v));",
+    "new": "let n = atoi(v);",
     "cmd": [
       "cargo",
       "test",
@@ -6436,6 +6436,159 @@
     ],
     "expect": [
       "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ]
+  },
+  {
+    "name": "short options: a missing value is taken as empty",
+    "file": "crates/core/src/options.rs",
+    "old": "            extra = 1;\n",
+    "new": "            extra = usize::from(next.is_some());\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ],
+    "expect": [
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ]
+  },
+  {
+    "name": "short options: the ones behind a failed one are read",
+    "file": "crates/core/src/options.rs",
+    "old": "        if complaints(cfg) > before {",
+    "new": "        if false && complaints(cfg) > before {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ],
+    "expect": [
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ]
+  },
+  {
+    "name": "short options: -V is answered past a failed option",
+    "file": "crates/core/src/options.rs",
+    "old": "                if Failed::at(cfg).is_none() {\n                    cfg.show_version = letter",
+    "new": "                if true {\n                    cfg.show_version = letter",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ],
+    "expect": [
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ]
+  },
+  {
+    "name": "short options: one without its value is also called unknown",
+    "file": "crates/core/src/options.rs",
+    "old": "            if !matches!(failed, Some(Failed::Unrecognized)) {\n",
+    "new": "            if false {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ],
+    "expect": [
+      "options::tests::a_short_option_that_cannot_be_used_is_named"
+    ]
+  },
+  {
+    "name": "short options: -O is not noted",
+    "file": "crates/core/src/options.rs",
+    "old": "                    given.explicit_os = true;\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::scan_types_that_cannot_run_together"
+    ],
+    "expect": [
+      "options::tests::scan_types_that_cannot_run_together"
+    ]
+  },
+  {
+    "name": "short options: an optional value is not taken from behind its letter",
+    "file": "crates/core/src/options.rs",
+    "old": "Some(Takes::Attached | Takes::Value) => {",
+    "new": "Some(Takes::Value) => {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::short_options_behind_one_dash_are_read_one_by_one"
+    ],
+    "expect": [
+      "options::tests::short_options_behind_one_dash_are_read_one_by_one"
+    ]
+  },
+  {
+    "name": "short options: -sVC stops at the V",
+    "file": "crates/core/src/options.rs",
+    "old": "                cfg.service_version = true;\n                continue;",
+    "new": "                cfg.service_version = true;\n                return;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::short_options_behind_one_dash_are_read_one_by_one"
+    ],
+    "expect": [
+      "options::tests::short_options_behind_one_dash_are_read_one_by_one"
+    ]
+  },
+  {
+    "name": "two dashes do not end the options",
+    "file": "crates/core/src/options.rs",
+    "old": "            \"--\" => {\n",
+    "new": "            \"---\" => {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::two_dashes_end_the_options"
+    ],
+    "expect": [
+      "options::tests::two_dashes_end_the_options"
+    ]
+  },
+  {
+    "name": "the option table lacks a name",
+    "file": "crates/core/src/options.rs",
+    "old": "    \"nsock-engine\",\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::the_option_tables_are_nmaps"
+    ],
+    "expect": [
+      "options::tests::the_option_tables_are_nmaps"
     ]
   }
 ]

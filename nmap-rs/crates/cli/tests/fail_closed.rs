@@ -344,3 +344,28 @@ fn a_misspelled_option_scans_nothing_and_writes_nothing() {
     assert_eq!(left, ["hosts"]);
     std::fs::remove_dir_all(&dir).expect("removed");
 }
+
+/// As 7.94 reads them: short options behind one dash, and `--`. The port refused both.
+#[test]
+fn short_options_run_together_are_taken_apart() {
+    let run = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(args)
+            .output()
+            .expect("nmap-rs runs");
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let (ok, out, err) = run(&["-nsL", "--", "127.0.0.1"]);
+    assert!(ok && out.contains("scan report for 127.0.0.1"), "{err}");
+    let (ok, out, _) = run(&["-nV"]);
+    assert!(ok && out.starts_with("nmap-rs "), "{out}");
+    for (arg, says) in [
+        ("-nsLf", "Scantype f not supported"),
+        ("-nAf", "'-f (in -nAf)'"),
+        ("-nscript=x", "Scantype c not supported"),
+    ] {
+        let (ok, out, err) = run(&[arg, "127.0.0.1"]);
+        assert!(!ok && out.is_empty() && err.contains(says), "{arg}: {err}");
+    }
+}

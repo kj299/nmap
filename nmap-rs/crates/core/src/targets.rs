@@ -299,7 +299,10 @@ pub enum TargetParseError {
 }
 
 /// Parse one target expression into a [`TargetSpec`]. `want_ipv6` mirrors nmap's
-/// `-6` flag: a numeric IPv6 literal is only accepted when it is set.
+/// `-6` flag: a numeric IPv6 literal is only accepted when it is set, and an IPv4
+/// one only when it is not (`parse_expr_without_netmask`, `NetBlock.cc:216-250`).
+/// With `-6` an IPv4 address or range is a name like any other. The address has no
+/// IPv6 one; the range is looked up, and normally not found.
 ///
 /// `expr` is expected to be a single, already-trimmed token (the CLI / `-iL`
 /// reader splits and trims before calling this, exactly as the C tokenizes the
@@ -308,6 +311,15 @@ pub enum TargetParseError {
 ///
 /// Total over all `&str` inputs: returns `Ok` or a typed `Err`, never panics.
 pub fn parse_target(expr: &str, want_ipv6: bool) -> Result<TargetSpec, TargetParseError> {
+    parse_spec(expr, !want_ipv6, want_ipv6)
+}
+
+/// [`parse_target`], with the families whose numeric forms are read.
+fn parse_spec(
+    expr: &str,
+    want_ipv4: bool,
+    want_ipv6: bool,
+) -> Result<TargetSpec, TargetParseError> {
     if expr.is_empty() {
         return Err(TargetParseError::Empty);
     }
@@ -315,7 +327,7 @@ pub fn parse_target(expr: &str, want_ipv6: bool) -> Result<TargetSpec, TargetPar
     let (host, bits) = split_netmask(expr)?;
 
     // 1. Numeric IPv4 with ranges/wildcards?
-    if let Some(octets) = parse_ipv4_ranges(host) {
+    if let Some(octets) = want_ipv4.then(|| parse_ipv4_ranges(host)).flatten() {
         let mut ranges = Ipv4Ranges { octets };
         // For IPv4, bits > 32 is treated as /32 (nmap warns and does the same);
         // no netmask means /32.
@@ -767,8 +779,10 @@ impl ExcludeSet {
     /// only safe direction: an `--exclude` argument that does not parse must
     /// never degrade into "scan it anyway".
     pub fn add(&mut self, spec: &str, want_ipv6: bool) -> Result<Added, TargetParseError> {
-        match parse_target(spec, want_ipv6)? {
-            // `parse_target` clamps such a mask to one host, as the C does for a
+        // An IPv4 exclusion is one with `-6` too (`addrset_add_spec`,
+        // `nbase_addrset.c:648`): see `contains`.
+        match parse_spec(spec, true, want_ipv6)? {
+            // `parse_spec` clamps such a mask to one host, as the C does for a
             // target. For an exclusion the C quits, and so does the caller.
             TargetSpec::Ipv4(_) if matches!(split_netmask(spec)?.1, Some(33..)) => {
                 Err(TargetParseError::IllegalNetmask)
@@ -820,14 +834,19 @@ impl ExcludeSet {
         Ok(())
     }
 
-    /// Is this address excluded?
+    /// Is this address excluded? An IPv6 one that stands for an IPv4 one
+    /// (`::ffff:192.0.2.1`) is a way to scan that, and so is excluded with it, as in
+    /// the C (`sockaddr_to_addr`, `nbase_addrset.c:377`), which misses it for a range.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => {
                 self.v4.contains(u32::from(v4)) || self.scattered.iter().any(|r| r.contains(v4))
             }
-            IpAddr::V6(v6) => self.v6.contains(&v6),
+            IpAddr::V6(v6) => {
+                let mapped = v6.to_ipv4_mapped();
+                self.v6.contains(&v6) || mapped.is_some_and(|v4| self.contains(v4.into()))
+            }
         }
     }
 }
@@ -1377,6 +1396,56 @@ mod tests {
             Err(TargetParseError::Ipv6NotEnabled)
         );
         assert!(matches!(parse_target("::1", true), Ok(TargetSpec::Ipv6(_))));
+    }
+
+    /// *Measured* against 7.94, but for the ranges, which it lets through.
+    #[test]
+    fn an_ipv4_exclusion_covers_the_ipv6_address_that_stands_for_it() {
+        for spec in [
+            "127.0.0.1",
+            "127.0.0.0/24",
+            "0.0.0.0/0",
+            "127.0.0.1-5",
+            "127.*.0.1",
+        ] {
+            let mut set = ExcludeSet::new();
+            set.add(spec, true).expect("parses");
+            assert!(set.contains("::ffff:127.0.0.1".parse().unwrap()), "{spec}");
+            for other in ["::127.0.0.1", "::1"] {
+                assert!(!set.contains(other.parse().unwrap()), "{spec} {other}");
+            }
+        }
+        let mut set = ExcludeSet::new();
+        set.add("127.0.0.2", true).expect("parses");
+        assert!(!set.contains("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    /// *Measured*: with `-6`, 7.94 looks up each of these, and scans nothing for it.
+    /// The port had scanned it over IPv4.
+    #[test]
+    fn an_ipv4_target_is_a_name_with_6() {
+        for (spec, name, netmask_bits) in [
+            ("127.0.0.1", "127.0.0.1", None),
+            ("127.0.0.1-3", "127.0.0.1-3", None),
+            ("127.0.0.*", "127.0.0.*", None),
+            ("127.0.0.0/30", "127.0.0.0", Some(30)),
+            ("127.0.0.1/33", "127.0.0.1", Some(33)),
+        ] {
+            let name = name.to_string();
+            let want = TargetSpec::Hostname { name, netmask_bits };
+            assert_eq!(parse_target(spec, true), Ok(want), "{spec}");
+            assert!(matches!(parse_target(spec, false), Ok(TargetSpec::Ipv4(_))));
+        }
+        // An exclusion is read in both families.
+        let mut set = ExcludeSet::new();
+        for spec in ["10.0.0.0/30", "10.1.0.1-3", "::1"] {
+            assert_eq!(set.add(spec, true), Ok(Added::Numeric), "{spec}");
+        }
+        assert!(set.contains("10.1.0.3".parse().unwrap()));
+        assert_eq!(
+            set.add("10.0.0.0/33", true),
+            Err(TargetParseError::IllegalNetmask)
+        );
     }
 
     #[test]

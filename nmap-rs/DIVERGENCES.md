@@ -1167,10 +1167,21 @@ narrower *rendering* of the same result.
       and `-iL`, with a warning at `-v`, so `-nopen` is `-n -o pen` there and
       writes the file `pen`; the port refuses them, and scans nothing.
       *Measured*. Open.
-- [ ] `ipv4-target-with-6-accepted` (`cli::main`) — **With `-6`, an IPv4 address is
-      still a target.** 7.94 says it has no IPv6 address and scans nothing for
-      it; the port lists it, and would scan it over IPv4. *Measured*:
-      `-6 -n -sL 127.0.0.1`. Open.
+- [x] `ipv4-target-with-6-accepted` (`core::targets::parse_target`; ports
+      `parse_expr_without_netmask`, `NetBlock.cc:216-250`) — **With `-6`, an IPv4
+      address was still a target.** 7.94 reads it as a name, which has no IPv6
+      address, and scans nothing for it; the port scanned it over IPv4, and
+      every address of a block or range. It now does as 7.94, which looks a
+      range (`10.0.0.1-5`) up as a name, in the DNS too. An IPv4 `--exclude`
+      is still read with `-6`, in both. *Measured*, 46 command lines.
+- [x] `exclusion-missed-mapped-address` (`core::targets::ExcludeSet::contains`) —
+      **`--exclude 127.0.0.1` did not keep `::ffff:127.0.0.1` out of a scan.**
+      That is the same host, and 7.94 excludes both forms; the port connected
+      to it. An IPv4 exclusion now covers both. 7.94 misses it where the
+      exclusion is a range (`127.0.0.1-5`), and the port does not. *Measured*.
+- [ ] `ipv4-compatible-address-form` (the standard library's `Ipv6Addr`) —
+      **`::127.0.0.1` is shown as `::7f00:1`.** The same address; 7.94 shows it
+      as typed. *Measured*. Open.
 - [x] `attached-output-name-accepted` (`core::options::read_shorts`; ports
       `nmap.cc:501-509`) — **`-oNout` was taken as `-oN out`.** `-oN` is a long
       option to getopt, whose value is never run on to its name, so 7.94 reads

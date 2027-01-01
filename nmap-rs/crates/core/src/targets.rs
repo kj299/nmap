@@ -288,6 +288,9 @@ pub enum TargetParseError {
     Empty,
     /// A `/mask` that is not a non-negative integer.
     BadNetmask,
+    /// A `/mask` longer than the address, on an exclusion. On a target it is
+    /// one host instead, as in the C.
+    IllegalNetmask,
     /// Looks like IPv6 but IPv6 was not requested (nmap: "use the -6 option").
     Ipv6NotEnabled,
     /// An IPv6 address with a non-`/128` netmask. Milestone 1 does not expand
@@ -682,7 +685,12 @@ pub enum Added {
     /// exclusion that quietly fails to apply scans the host it was meant to
     /// protect — the M7.0 failure exactly — so the caller is forced to either
     /// resolve it or refuse to scan.
-    NeedsResolution(String),
+    NeedsResolution {
+        /// The name, without its netmask.
+        name: String,
+        /// The `/bits` after it, to pass on to [`ExcludeSet::add_addr`].
+        netmask_bits: Option<u32>,
+    },
 }
 
 /// Addresses to leave out of a scan: `--exclude` and `--excludefile` combined.
@@ -760,6 +768,11 @@ impl ExcludeSet {
     /// never degrade into "scan it anyway".
     pub fn add(&mut self, spec: &str, want_ipv6: bool) -> Result<Added, TargetParseError> {
         match parse_target(spec, want_ipv6)? {
+            // `parse_target` clamps such a mask to one host, as the C does for a
+            // target. For an exclusion the C quits, and so does the caller.
+            TargetSpec::Ipv4(_) if matches!(split_netmask(spec)?.1, Some(33..)) => {
+                Err(TargetParseError::IllegalNetmask)
+            }
             TargetSpec::Ipv4(ranges) => {
                 match ranges.intervals(MAX_SPEC_INTERVALS) {
                     Some(all) => all.into_iter().for_each(|(f, l)| self.v4.insert(f, l)),
@@ -771,18 +784,40 @@ impl ExcludeSet {
                 self.v6.insert(ip);
                 Ok(Added::Numeric)
             }
-            TargetSpec::Hostname { name, .. } => Ok(Added::NeedsResolution(name)),
+            TargetSpec::Hostname { name, netmask_bits } => {
+                Ok(Added::NeedsResolution { name, netmask_bits })
+            }
         }
     }
 
-    /// Add a single already-resolved address.
-    pub fn add_addr(&mut self, ip: IpAddr) {
+    /// Add an address a name resolved to, or the block of `netmask_bits` around
+    /// it when the name had a netmask. A mask longer than the address is an
+    /// `Err`, and so is an IPv6 block, which the set cannot hold: excluding one
+    /// address of it would leave the rest in the scan.
+    pub fn add_addr(
+        &mut self,
+        ip: IpAddr,
+        netmask_bits: Option<u32>,
+    ) -> Result<(), TargetParseError> {
         match ip {
-            IpAddr::V4(v4) => self.v4.insert(u32::from(v4), u32::from(v4)),
-            IpAddr::V6(v6) => {
-                self.v6.insert(v6);
+            IpAddr::V4(v4) => {
+                let host_bits = 32u32
+                    .checked_sub(netmask_bits.unwrap_or(32))
+                    .ok_or(TargetParseError::IllegalNetmask)?;
+                // A shift by 32 is `None`: every bit is the host's.
+                let host = !u32::MAX.checked_shl(host_bits).unwrap_or(0);
+                let addr = u32::from(v4);
+                self.v4.insert(addr & !host, addr | host);
             }
+            IpAddr::V6(v6) => match netmask_bits {
+                None | Some(128) => {
+                    self.v6.insert(v6);
+                }
+                Some(129..) => return Err(TargetParseError::IllegalNetmask),
+                Some(_) => return Err(TargetParseError::Ipv6RangeUnsupported),
+            },
         }
+        Ok(())
     }
 
     /// Is this address excluded?
@@ -924,36 +959,90 @@ mod tests {
         assert!(set.is_empty());
     }
 
-    /// An out-of-range netmask is NOT an error — it is one host, as C has it for
-    /// a *target*. For an exclusion 7.94 quits (`nbase_addrset.c:625`); see
-    /// DIVERGENCES `illegal-netmask-accepted-without-a-warning`.
-    ///
-    /// `NetBlock::parse_expr` (`libnetutil/NetBlock.cc:266`) checks
-    /// `bits > 32`, emits "Illegal netmask in ... Assuming /32 (one host)" and
-    /// carries on. Worth pinning explicitly because the instinct is to reject:
-    /// rejecting would make the target `10.0.0.0/33` refuse the scan where C
-    /// runs it.
-    ///
-    /// The port does not yet print C's warning here; the spec is accepted
-    /// silently. That is a missing diagnostic, not a behavioural divergence.
+    /// An out-of-range netmask on a *target* is one host, as C has it:
+    /// `NetBlock::parse_expr` (`libnetutil/NetBlock.cc:266`) checks `bits > 32`,
+    /// says "Assuming /32 (one host)" and carries on. The port does not yet
+    /// print that warning. An exclusion is refused instead; see below.
     #[test]
     fn an_out_of_range_netmask_is_one_host_as_in_c() {
         for spec in ["10.0.0.0/33", "10.0.0.0/999"] {
-            let mut set = ExcludeSet::new();
-            assert_eq!(set.add(spec, false), Ok(Added::Numeric), "{spec}");
-            assert!(set.contains("10.0.0.0".parse().unwrap()), "{spec}");
-            assert!(
-                !set.contains("10.0.0.1".parse().unwrap()),
-                "{spec} must be ONE host"
-            );
+            match parse_target(spec, false) {
+                Ok(TargetSpec::Ipv4(r)) => assert_eq!(r.count(), 1, "{spec}"),
+                other => panic!("{spec}: {other:?}"),
+            }
         }
+    }
+
+    /// 7.94 quits on an exclusion with an illegal netmask
+    /// (`nbase_addrset.c:625,649,690`). Clamped to one host, as a target's is,
+    /// it would leave the rest of the block in the scan.
+    #[test]
+    fn an_exclusion_with_an_illegal_netmask_is_refused() {
+        for spec in [
+            "10.0.0.0/33",
+            "10.0.0.1-2/33",
+            "10.0.0.0/4294967320",
+            "10.0.0.0/99999999999999999999",
+        ] {
+            let mut set = ExcludeSet::new();
+            let got = set.add(spec, false);
+            assert_eq!(got, Err(TargetParseError::IllegalNetmask), "{spec}");
+            assert!(set.is_empty(), "{spec}");
+        }
+        for (spec, v6) in [
+            ("10.0.0.0/32", false),
+            ("10.0.0.0/0", false),
+            ("::1/128", true),
+        ] {
+            let got = ExcludeSet::new().add(spec, v6);
+            assert_eq!(got, Ok(Added::Numeric), "{spec}");
+        }
+    }
+
+    /// The mask written after a name holds for each address of the name.
+    #[test]
+    fn a_resolved_names_netmask_is_applied_or_refused() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut set = ExcludeSet::new();
+        set.add_addr(ip("10.1.2.3"), Some(24)).expect("/24");
+        for inside in ["10.1.2.0", "10.1.2.3", "10.1.2.255"] {
+            assert!(set.contains(ip(inside)), "{inside}");
+        }
+        for outside in ["10.1.1.255", "10.1.3.0"] {
+            assert!(!set.contains(ip(outside)), "{outside}");
+        }
+        set.add_addr(ip("10.9.9.9"), Some(32)).expect("/32");
+        assert!(set.contains(ip("10.9.9.9")) && !set.contains(ip("10.9.9.8")));
+        set.add_addr(ip("10.9.9.9"), Some(0)).expect("/0");
+        assert!(set.contains(ip("255.255.255.255")) && set.contains(ip("0.0.0.0")));
+
+        let mut set = ExcludeSet::new();
+        let v4 = set.add_addr(ip("10.1.2.3"), Some(33));
+        assert_eq!(v4, Err(TargetParseError::IllegalNetmask));
+        let v6 = set.add_addr(ip("::1"), Some(129));
+        assert_eq!(v6, Err(TargetParseError::IllegalNetmask));
+        // A real IPv6 block, which this set cannot hold: refused, not narrowed.
+        let block = set.add_addr(ip("::1"), Some(64));
+        assert_eq!(block, Err(TargetParseError::Ipv6RangeUnsupported));
+        assert!(set.is_empty());
+        set.add_addr(ip("::1"), Some(128)).expect("/128");
+        assert!(set.contains(ip("::1")));
     }
 
     #[test]
     fn a_hostname_exclusion_is_handed_back_not_dropped() {
         let mut set = ExcludeSet::new();
         match set.add("scanme.nmap.org", false) {
-            Ok(Added::NeedsResolution(n)) => assert_eq!(n, "scanme.nmap.org"),
+            Ok(Added::NeedsResolution { name, netmask_bits }) => {
+                assert_eq!((name.as_str(), netmask_bits), ("scanme.nmap.org", None));
+            }
+            other => panic!("expected NeedsResolution, got {other:?}"),
+        }
+        // Nor is the netmask after it.
+        match set.add("scanme.nmap.org/24", false) {
+            Ok(Added::NeedsResolution { name, netmask_bits }) => {
+                assert_eq!((name.as_str(), netmask_bits), ("scanme.nmap.org", Some(24)));
+            }
             other => panic!("expected NeedsResolution, got {other:?}"),
         }
         // It is NOT in the set yet — the caller must resolve it or refuse.
@@ -1115,7 +1204,7 @@ mod tests {
     #[test]
     fn a_resolved_address_can_be_added_directly() {
         let mut set = ExcludeSet::new();
-        set.add_addr("10.1.2.3".parse().unwrap());
+        set.add_addr("10.1.2.3".parse().unwrap(), None).unwrap();
         assert!(set.contains("10.1.2.3".parse().unwrap()));
         assert!(!set.contains("10.1.2.4".parse().unwrap()));
     }

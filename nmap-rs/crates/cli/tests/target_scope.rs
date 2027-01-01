@@ -202,12 +202,24 @@ fn input_file_and_exclusions_compose() {
 /// the work — not that the scan failed for some unrelated reason.
 #[test]
 fn an_exclusion_that_cannot_be_applied_refuses_to_scan() {
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 6] = [
         (
             &["--excludefile", "/nonexistent/nmap-rs/exclude.txt"],
             "failed to read exclude file",
         ),
         (&["--exclude", "10.0.0.0/x"], "bad exclusion"),
+        (
+            &["--exclude", "10.0.0.0/33"],
+            "Illegal netmask in \"10.0.0.0/33\"",
+        ),
+        (
+            &["--exclude", "10.0.0.9,10.0.0.1-2/40"],
+            "Illegal netmask in \"10.0.0.1-2/40\"",
+        ),
+        (
+            &["--exclude", "localhost/33"],
+            "Illegal netmask in \"localhost/33\"",
+        ),
         (
             &["--exclude", "no-such-host.invalid"],
             "could not resolve excluded name",
@@ -231,6 +243,26 @@ fn an_exclusion_that_cannot_be_applied_refuses_to_scan() {
             "{flag:?} should name the refusal: {stderr}"
         );
     }
+}
+
+/// The same from a file, where one bad line in many is easy to miss.
+#[test]
+fn an_exclude_file_with_an_illegal_netmask_refuses_to_scan() {
+    let f = TempFile::new("mask", "10.0.0.1\n10.0.0.0/33\n");
+    let (stdout, stderr, ok) = run(&["-sL", "-n", "--excludefile", f.path(), "127.0.0.1"]);
+    assert!(!ok && hosts_in(&stdout).is_empty(), "{stdout}");
+    assert!(stderr.contains("Illegal netmask"), "{stderr}");
+}
+
+/// A name's netmask excludes the block, as in 7.94, and not the one address the
+/// name has: the port had dropped the mask and scanned the rest.
+#[test]
+fn an_excluded_names_netmask_covers_its_block() {
+    let args = ["-sL", "-n", "--exclude", "localhost/30", "127.0.0.0/29"];
+    let (stdout, stderr, ok) = run(&args);
+    assert!(ok, "{stderr}");
+    let left = ["127.0.0.4", "127.0.0.5", "127.0.0.6", "127.0.0.7"];
+    assert_eq!(hosts_in(&stdout), left);
 }
 
 /// An unreadable `-iL` list is not an empty list. C `pfatal`s; so do we.

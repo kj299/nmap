@@ -89,6 +89,9 @@ Beyond these:
   Where a corpus has a `regen_*.sh`, its `--check` re-derives the corpus from
   the oracle.
   Live runs against nmap itself are in CI's differential job.
+- **The smoke test**, `tests/smoke/smoke.py`, runs the built program on Linux and
+  on Windows: port states, host discovery, every output format, `-sV` and two scripts,
+  against servers it starts on 127.0.0.1. It asks whether the port works there at all.
 - **Vendored code.** `crates/vendor/piccolo/check_vendor.sh` proves the
   vendored tree is upstream plus its patch series.
 - **Tracker drift.** `progress.py drift` and `audit` keep `progress.json` in

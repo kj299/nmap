@@ -163,6 +163,11 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           REQUIRE_IPV6: "1"
           REQUIRE_TAP: "1"
+      # `-O`'s probes under `-S`, on the loopback, by the command line.
+      - run: cargo test -p nmap-cli --all-features --test packet_shaping os_detection
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          REQUIRE_ROOT: "1"
       # A raw scan's loopback target is up whatever its ports say, as 7.94 marks it
       # (`loopback-target-localhost-response`). The CLI as root; REQUIRE_RAW makes a
       # fallback to a connect scan fail, not skip.

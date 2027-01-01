@@ -6951,5 +6951,121 @@
     "expect": [
       "connections_come_from_the_source_address"
     ]
+  },
+  {
+    "name": "-O source: the IPv4 battery comes from the routed address",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "rules.source.unwrap_or(route.src).octets()",
+    "new": "route.src.octets()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "os_detection_probes_come_from_the_source_address"
+    ],
+    "expect": [
+      "os_detection_probes_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "-O source: the command line does not give it",
+    "file": "crates/cli/src/main.rs",
+    "old": "                    Some(IpAddr::V4(s)) => Some(s),\n",
+    "new": "                    Some(IpAddr::V4(_)) => None,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "packet_shaping",
+      "os_detection_probes_come_from_the_source_address"
+    ],
+    "expect": [
+      "os_detection_probes_come_from_the_source_address"
+    ]
+  },
+  {
+    "name": "-O source: the IPv6 battery and solicitation come from the routed address",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "spoofed.unwrap_or(route.src).octets()",
+    "new": "route.src.octets()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--test",
+      "scan6_tap_e2e",
+      "os_detection_under",
+      "--",
+      "--ignored"
+    ],
+    "expect": [
+      "os_detection_under_a_spoofed_source_takes_the_replies_to_it"
+    ]
+  },
+  {
+    "name": "-O source: the IPv6 solicitation comes from the routed address",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "                src_mac,\n                src,\n",
+    "new": "                src_mac,\n                route.src.octets(),\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--test",
+      "scan6_tap_e2e",
+      "os_detection_under",
+      "--",
+      "--ignored"
+    ],
+    "expect": [
+      "os_detection_under_a_spoofed_source_takes_the_replies_to_it"
+    ]
+  },
+  {
+    "name": "-O source: that the target is this machine is not used",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        is_localhost: capture.is_localhost,\n",
+    "new": "        is_localhost: false,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::replies_are_attributed_and_reach_the_fingerprint"
+    ],
+    "expect": [
+      "osscan::tests::replies_are_attributed_and_reach_the_fingerprint"
+    ]
+  },
+  {
+    "name": "-O source: that the target is this machine is not passed on",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "            rules.host.is_localhost,\n",
+    "new": "            false,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_ip_ids_of_our_own_machine_are_read_as_such"
+    ],
+    "expect": [
+      "osscan::tests::the_ip_ids_of_our_own_machine_are_read_as_such"
+    ]
   }
 ]

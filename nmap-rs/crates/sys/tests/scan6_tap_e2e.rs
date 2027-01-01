@@ -30,9 +30,10 @@ use nmap_sys::group::{group_scan_targets_routed, FlagKind, RawScanKind, SynKind,
 use nmap_sys::rawio::RawIpv4Sender;
 use nmap_sys::route::{Route, Route6};
 
-/// One TAP interface per test, so the two can run at once.
+/// One TAP interface per test, so they can run at once.
 const IFACE: &str = "nrs6tap0";
 const IFACE_SPOOF: &str = "nrs6tap1";
+const IFACE_OS: &str = "nrs6tap2";
 const OPEN_TCP: u16 = 18122;
 const CLOSED_TCP: u16 = 18199;
 const UDP_OPEN: u16 = 18153;
@@ -382,6 +383,49 @@ async fn under_a_spoofed_source_the_replies_to_it_are_taken() {
     assert_eq!((misframed, stray), (0, 0));
     assert!(
         solicited > 0 && replies > 0,
+        "{solicited} solicited, {replies} replies"
+    );
+}
+
+/// IPv6 OS detection under `-S` too: the solicitation of the next hop and the battery
+/// come from the spoofed address, and the answers to it are taken. The link answers
+/// only what comes from it, at hop limit 255, hence `--ttl 255`.
+#[tokio::test]
+#[ignore = "needs root, /dev/net/tun and python3"]
+async fn os_detection_under_a_spoofed_source_takes_the_replies_to_it() {
+    use nmap_core::fpmodel::FpModel;
+    use nmap_core::model::Port;
+    if !ready() {
+        return;
+    }
+    let spoof = v6("fd00:6e7::9");
+    let link = Link::start_from(IFACE_OS, false, Some(spoof));
+    let ports = [
+        Port::new(OPEN_TCP, Protocol::Tcp, PortState::Open, Reason::ConnAccept),
+        Port::new(CLOSED_TCP, Protocol::Tcp, PortState::Closed, Reason::Reset),
+    ];
+    let model = FpModel::load().expect("the model");
+    let target = v6("2001:db8:1::5");
+    let route = route6(IFACE_OS, target).unwrap().unwrap();
+    let (seen, _, params) = nmap_sys::fpengine::os_scan_host6_routed(
+        &route,
+        target,
+        &ports,
+        &model,
+        Some(255),
+        Some(spoof),
+    )
+    .await
+    .expect("the next hop answered the solicitation from the spoofed address");
+    assert_eq!(params.src, spoof.octets());
+    for probe in ["S1", "S6", "T5"] {
+        let id = nmap_core::fp6::Fp6Probe::from_id(probe).expect("a probe");
+        assert!(seen.get(id).is_some(), "the reply to {probe}");
+    }
+    let (solicited, replies, misframed, stray) = link.stop();
+    assert_eq!((misframed, stray), (0, 0));
+    assert!(
+        solicited > 0 && replies >= 6,
         "{solicited} solicited, {replies} replies"
     );
 }

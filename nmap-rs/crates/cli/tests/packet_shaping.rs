@@ -241,6 +241,90 @@ fn a_source_that_is_not_ours_connects_to_nothing() {
     }
 }
 
+/// `-O`'s probes come from `-S` as the port scan's do, every one, and the answers to it
+/// are taken. Root only. Linux has all of 127/8 on the loopback, so nothing leaves it.
+#[cfg(all(feature = "pcap", target_os = "linux"))]
+#[test]
+fn os_detection_probes_come_from_the_source_address() {
+    use nmap_core::packet_parser::{parse_packet, Header};
+    use nmap_sys::capture::{pcap_source::PcapSource, PacketSource};
+
+    let open = std::net::TcpListener::bind("127.0.0.1:0").expect("open");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("closed");
+    let [open_port, closed_port] = [&open, &closed].map(|l| l.local_addr().expect("addr").port());
+    drop(closed);
+    // The probes: no kernel's RST, and `U1` by its 300 bytes of `C`.
+    let filter = format!(
+        "dst host 127.0.0.1 and (icmp[icmptype] = icmp-echo or (udp[4:2] = 308 and udp[8] = 67) \
+         or (tcp[tcpflags] & tcp-rst = 0 and (dst port {open_port} or dst port {closed_port})))"
+    );
+    // Short frames, so that the capture's buffer holds all of the scan's: at 65535 bytes
+    // each it has room for sixteen.
+    let Ok(mut source) = PcapSource::open("lo", 256, 50, Some(&filter)) else {
+        assert!(std::env::var_os("REQUIRE_ROOT").is_none(), "no capture");
+        eprintln!("skipped: no privilege to capture");
+        return;
+    };
+    let ports = format!("{open_port},{closed_port}");
+    // The fingerprint database is the repository's, whatever is installed.
+    let out = Command::new(bin())
+        .env(
+            "NMAP_RS_DATADIR",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."),
+        )
+        .args([
+            "-sS",
+            "-O",
+            "--max-os-tries",
+            "1",
+            "-Pn",
+            "-n",
+            "-vv",
+            "-S",
+            "127.0.0.5",
+            "-p",
+            &ports,
+            "127.0.0.1",
+        ])
+        .output()
+        .expect("nmap-rs runs");
+    let [stdout, stderr] = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b));
+    assert!(out.status.success(), "{stderr}");
+    // The answers went to 127.0.0.5 and were taken: the open port's (`T1`), the closed
+    // one's (`T5`), the echoes (`IE`) and the unreachable port's (`U1`).
+    for answered in ["T1(R=Y", "T5(R=Y", "IE(R=Y", "U1(R=Y"] {
+        let text = stdout.replace("\nOS:", "");
+        assert!(text.contains(answered), "{answered}: {stdout}{stderr}");
+    }
+    let (mut tcp, mut udp, mut echoes) = (0, 0, 0);
+    let mut idle = 0;
+    while idle < 20 {
+        let Some(frame) = source.next_frame().expect("capture") else {
+            idle += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        };
+        let headers = parse_packet(&frame, source.eth_included());
+        let from = headers.iter().find_map(|h| match h {
+            Header::Ipv4(ip) => Some(ip.src),
+            _ => None,
+        });
+        assert_eq!(from, Some([127, 0, 0, 5]), "{headers:?}");
+        if headers.iter().any(|h| matches!(h, Header::Tcp(_))) {
+            tcp += 1;
+        } else if headers.iter().any(|h| matches!(h, Header::Udp(_))) {
+            udp += 1;
+        } else {
+            echoes += 1;
+        }
+    }
+    // Two of the port scan's, and the battery's twenty, one and two.
+    assert!(
+        tcp >= 22 && udp == 1 && echoes == 2,
+        "{tcp} TCP, {udp} UDP, {echoes} echoes"
+    );
+}
+
 /// Nor does a raw scan that cannot be done here, and would be a connect scan: it is
 /// refused before the output file is opened. Without privilege: as root, by `setpriv`.
 #[cfg(target_os = "linux")]

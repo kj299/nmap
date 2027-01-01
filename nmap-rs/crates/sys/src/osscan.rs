@@ -86,6 +86,9 @@ pub struct RoundCapture {
     /// The scan delay the probes kept, in milliseconds. Past a second the `SEQ` analysis
     /// says nothing of the ISNs (`osscan2.cc:2333`).
     pub scan_delay_ms: u64,
+    /// Whether the target is this machine, which is not to be told from the probes'
+    /// source: under `-S` that can be any address, and `127.0.0.2` is ours too.
+    pub is_localhost: bool,
 }
 
 /// How fast the probes to one host may go: the C's `sendDelayMs` and `lastProbeSent`.
@@ -155,7 +158,7 @@ impl RoundCapture {
 /// Shared by [`to_responses`] (which feeds the fingerprint) and [`seq_report`] (which
 /// feeds the `-O` report), so the two can never disagree about what was observed.
 #[must_use]
-pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
+pub fn seq_inputs(capture: &RoundCapture) -> SeqInputs {
     // The SEQ samples, in probe order. A missing reply leaves a hole rather than shifting
     // the others, because the analysis reads the gaps between consecutive samples.
     let replies = (0..NUM_SEQ_SAMPLES)
@@ -181,7 +184,8 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
         closed_tcp_ipids: capture.ip_ids_of((5..=7).map(OsProbe::T)),
         icmp_ipids: capture.ip_ids_of((0..2).map(OsProbe::Ie)),
         ts_class: capture.ts_class,
-        is_localhost: params.src == params.dst,
+        // The target alone decides, as in the C (`osscan2.cc:2423`).
+        is_localhost: capture.is_localhost,
         scan_delay_ms: capture.scan_delay_ms,
     }
 }
@@ -200,12 +204,8 @@ pub fn seq_inputs(capture: &RoundCapture, params: &ProbeParams) -> SeqInputs {
 /// when the first `SEQ` probe to get an answer left, as in the C (`osscan2.cc:2309-2315`,
 /// `:2511`): with a scan delay that can be hours after the scan started.
 #[must_use]
-pub fn seq_report(
-    capture: &RoundCapture,
-    params: &ProbeParams,
-    scan_epoch: Option<i64>,
-) -> (SeqReport, Option<Uptime>) {
-    let inputs = seq_inputs(capture, params);
+pub fn seq_report(capture: &RoundCapture, scan_epoch: Option<i64>) -> (SeqReport, Option<Uptime>) {
+    let inputs = seq_inputs(capture);
     let analysis = analyze_seq(&inputs);
     let samples: Vec<&SeqReply> = inputs.replies.iter().flatten().collect();
 
@@ -265,7 +265,7 @@ pub fn to_responses(capture: &RoundCapture, params: &ProbeParams, ctx: ProbeCont
     };
 
     Responses {
-        seq: seq_inputs(capture, params),
+        seq: seq_inputs(capture),
         ops: (0..NUM_SEQ_SAMPLES)
             .map(|i| tcp_of(OsProbe::Ops(i)).map(|t| t.segment))
             .collect(),
@@ -426,19 +426,24 @@ fn record(out: &mut RoundCapture, frame: &[u8], eth_included: bool, params: &Pro
     }
 }
 
-/// Run one round and assemble the observed fingerprint.
+/// Run one round and assemble the observed fingerprint. `is_localhost` says that the
+/// target is this machine.
 pub async fn scan_host<S, P>(
     sender: &mut S,
     source: P,
     params: &ProbeParams,
     eth_included: bool,
+    is_localhost: bool,
     pace: &mut Pace,
 ) -> (Observation, RoundCapture)
 where
     S: RawSender,
     P: PacketSource,
 {
-    let capture = run_round(sender, source, params, eth_included, pace).await;
+    let capture = RoundCapture {
+        is_localhost,
+        ..run_round(sender, source, params, eth_included, pace).await
+    };
     let ctx = ProbeContext {
         sent_seq: params.tcp_seq_base,
         sent_ack: params.tcp_ack,
@@ -507,11 +512,15 @@ pub struct OsScanRules {
     /// submit: the timing options and the ports found. The rounds fill in the rest. Its
     /// scan delay is also the one the probes keep.
     pub submission: SubmissionInputs,
-    /// What we know of the host's distance ourselves.
+    /// What we know of the host ourselves: its distance, and whether it is this machine,
+    /// by which its IP IDs are read too.
     pub host: HostFacts,
     /// `--ttl`, for the TCP and ICMP probes; `U1` keeps its own. [`os_scan_host`] gives it to
     /// the probes, and [`scan_host_rounds`] takes them as they are.
     pub ttl: Option<u8>,
+    /// `-S`: the source of every probe, and where the answers are looked for, in place of
+    /// the address the target is routed from. For [`os_scan_host`] too.
+    pub source: Option<Ipv4Addr>,
 }
 
 /// Run OS detection against one host, retrying until it matches or the tries run out.
@@ -558,8 +567,15 @@ where
             break;
         };
         let eth_included = source.eth_included();
-        let (observation, capture) =
-            scan_host(sender, source, &params, eth_included, &mut pace).await;
+        let (observation, capture) = scan_host(
+            sender,
+            source,
+            &params,
+            eth_included,
+            rules.host.is_localhost,
+            &mut pace,
+        )
+        .await;
 
         let u1 = observation.fingerprint.test(TestId::U1);
         submission.learn(
@@ -577,7 +593,7 @@ where
         };
         let conclusive = round.is_conclusive();
 
-        let (round_seq, round_uptime) = seq_report(&capture, &params, scan_epoch);
+        let (round_seq, round_uptime) = seq_report(&capture, scan_epoch);
         seq.push(round_seq);
         uptime.push(round_uptime);
 
@@ -650,7 +666,7 @@ pub async fn os_scan_host(
     };
     let first = fresh();
     let params = ProbeParams {
-        src: route.src.octets(),
+        src: rules.source.unwrap_or(route.src).octets(),
         dst: target.octets(),
         headers: first.headers,
         udp_ttl: first.udp_ttl,
@@ -674,7 +690,12 @@ pub async fn os_scan_host(
         .and_then(|d| i64::try_from(d.as_secs()).ok());
     let result = scan_host_rounds(
         &mut sender,
-        |params: &ProbeParams| PcapSource::open(&iface, 65535, 100, Some(&bpf_filter(params))),
+        // Promiscuous under `-S`, as in the C (`osscan2.cc:411`): the answers go to whoever
+        // owns that address.
+        |params: &ProbeParams| {
+            let filter = bpf_filter(params);
+            PcapSource::open_with(&iface, 65535, 100, Some(&filter), rules.source.is_some())
+        },
         params,
         fresh,
         db,
@@ -827,11 +848,51 @@ mod tests {
             submission,
             host: HostFacts::default(),
             ttl: None,
+            source: None,
         };
         let db = FingerPrintDb::default();
         let r = scan_host_rounds(&mut sender, silent, params(), numbers, &db, &rules, None).await;
         assert_eq!(sender.sent.len(), r.rounds.len().saturating_mul(23));
         r
+    }
+
+    /// What the caller knows of the target's being this machine is what its IP IDs are read
+    /// by: there, one of each two is that of the kernel's own RST (`identify_sequence`).
+    #[tokio::test]
+    async fn the_ip_ids_of_our_own_machine_are_read_as_such() {
+        use nmap_core::ipid::IpidSequence;
+        let db = FingerPrintDb::default();
+        for (is_localhost, class) in [(true, IpidSequence::Incr), (false, IpidSequence::IncrBy2)] {
+            let rules = OsScanRules {
+                max_tries: 1,
+                submission: SubmissionInputs::default(),
+                host: HostFacts {
+                    is_localhost,
+                    has_mac_address: false,
+                },
+                ttl: None,
+                source: None,
+            };
+            let answers = |p: &ProbeParams| {
+                let answer = |i: u8| {
+                    let to = nmap_core::osprobe::build::source_port(OsProbe::Seq(i), p);
+                    let ack = p.tcp_seq_base.wrapping_add(u32::from(i)).wrapping_add(1);
+                    let syn_ack = tcp(to.expect("port"), 1000, ack, TH_SYN | TH_ACK, 9);
+                    // `Scripted`'s frames count as Ethernet's.
+                    let mut frame = vec![0; 12];
+                    frame.extend([8, 0]);
+                    frame.extend(ipv4(p, 6, 64, 100 + 2 * u16::from(i), true, &syn_ack));
+                    frame
+                };
+                Ok(Scripted {
+                    frames: Arc::new(Mutex::new((0..NUM_SEQ_SAMPLES).map(answer).collect())),
+                })
+            };
+            let mut sender = MockSender::default();
+            let r =
+                scan_host_rounds(&mut sender, answers, params(), numbers, &db, &rules, None).await;
+            assert_eq!(r.last_seq().map(|s| s.ipid_class), Some(class));
+        }
     }
 
     /// `-T5` makes a fingerprint unfit to submit, so two rounds are all it gets
@@ -867,6 +928,7 @@ mod tests {
             submission: SubmissionInputs::default(),
             host: HostFacts::default(),
             ttl: None,
+            source: None,
         };
         let open = |p: &ProbeParams| {
             captures.push(bpf_filter(p));
@@ -1014,6 +1076,7 @@ mod tests {
             },
             host: HostFacts::default(),
             ttl: None,
+            source: None,
         };
         let mut sender = Timed::default();
         let db = FingerPrintDb::default();
@@ -1076,9 +1139,9 @@ mod tests {
             );
         }
         capture.scan_delay_ms = 1000;
-        assert!(analyze_seq(&seq_inputs(&capture, &params())).sp.is_some());
+        assert!(analyze_seq(&seq_inputs(&capture)).sp.is_some());
         capture.scan_delay_ms = 1001;
-        assert!(analyze_seq(&seq_inputs(&capture, &params())).sp.is_none());
+        assert!(analyze_seq(&seq_inputs(&capture)).sp.is_none());
     }
 
     #[tokio::test]
@@ -1126,7 +1189,7 @@ mod tests {
             frames: Arc::new(Mutex::new(frames)),
         };
         let (observation, capture) =
-            scan_host(&mut sender, source, &p, false, &mut Pace::new(0)).await;
+            scan_host(&mut sender, source, &p, false, true, &mut Pace::new(0)).await;
 
         assert!(
             capture.replies.contains_key(&OsProbe::T(5)),
@@ -1134,9 +1197,11 @@ mod tests {
             capture.replies.keys().collect::<Vec<_>>()
         );
         // T5 answers on the closed port, so its IP ID belongs to the closed-port counter.
-        let inputs = seq_inputs(&capture, &p);
+        let inputs = seq_inputs(&capture);
         assert_eq!(inputs.closed_tcp_ipids, vec![0x2a]);
         assert_eq!(inputs.icmp_ipids, vec![0x2b]);
+        // The target is ours, though the probes came from another address (`-S`).
+        assert!(inputs.is_localhost && p.src != p.dst);
 
         // T5 answered, so the fingerprint records a response for it...
         let t5 = observation.fingerprint.test(TestId::T5).expect("T5 test");
@@ -1190,12 +1255,12 @@ mod tests {
                 .insert(probe, ProbeReply::Tcp(seq_reply(1000 + u32::from(n), 0)));
             capture.ip_ids.insert(probe, 500 + n);
         }
-        let inputs = seq_inputs(&capture, &params());
+        let inputs = seq_inputs(&capture);
         assert_eq!(inputs.tcp_ipids, [500, 501, 502, 503, 504, 505]);
         assert_eq!(inputs.icmp_ipids, [506, 507]);
         assert_eq!(inputs.closed_tcp_ipids, [520, 521, 522]);
         assert_eq!(analyze_seq(&inputs).ss.as_deref(), Some("S"));
-        assert_eq!(seq_report(&capture, &params(), None).0.ipids.len(), 6);
+        assert_eq!(seq_report(&capture, None).0.ipids.len(), 6);
     }
 
     /// A reset in answer to a `SEQ` probe is no sample of anything, and does not keep out
@@ -1215,7 +1280,7 @@ mod tests {
         answer(0, TH_SYN | TH_ACK, 52);
         answer(1, TH_RST | TH_ACK, 53);
         capture.seq_send_times = vec![0, 100_000];
-        let inputs = seq_inputs(&capture, &p);
+        let inputs = seq_inputs(&capture);
         assert_eq!(inputs.tcp_ipids, [51]);
         assert_eq!(analyze_seq(&inputs).responses, 1);
     }
@@ -1246,14 +1311,13 @@ mod tests {
         let long = [8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(answer(3, &long), (TsClass::Unsupported, 3), "malformed");
         assert_eq!(answer(3, &seven), (TsClass::Unsupported, 4));
-        assert_eq!(seq_inputs(&capture, &p).ts_class, TsClass::Unsupported);
+        assert_eq!(seq_inputs(&capture).ts_class, TsClass::Unsupported);
     }
 
     // The uptime path, end to end through the driver, with a FIXED epoch — so it proves
     // determinism as well as correctness. Reading a clock here is what broke Miri.
     #[test]
     fn seq_report_is_a_deterministic_function_of_its_inputs() {
-        let params = params();
         let mut capture = RoundCapture::default();
         // Six SEQ replies whose timestamp advances 10 ticks per 100 ms = 100 Hz, with a
         // first value of 360_000 ticks — one hour of uptime.
@@ -1267,7 +1331,7 @@ mod tests {
         }
 
         let epoch = 1_700_000_000i64;
-        let (report, uptime) = seq_report(&capture, &params, Some(epoch));
+        let (report, uptime) = seq_report(&capture, Some(epoch));
 
         assert_eq!(report.seqs.len(), usize::from(NUM_SEQ_SAMPLES));
         assert_eq!(report.timestamps.first().copied(), Some(360_000));
@@ -1280,7 +1344,7 @@ mod tests {
         for t in &mut later.seq_send_times {
             *t += 360_000_000;
         }
-        let u = seq_report(&later, &params, Some(epoch)).1.expect("uptime");
+        let u = seq_report(&later, Some(epoch)).1.expect("uptime");
         assert_eq!((u.seconds, u.lastboot), (3600, epoch + 360 - 3600));
 
         // Counted from the first probe answered, not from the first sent.
@@ -1289,11 +1353,11 @@ mod tests {
         for t in unanswered.seq_send_times.iter_mut().skip(1) {
             *t += 10_000_000;
         }
-        let u = seq_report(&unanswered, &params, Some(epoch)).1;
+        let u = seq_report(&unanswered, Some(epoch)).1;
         assert_eq!(u.expect("uptime").lastboot, epoch + 370 - 3600);
 
         // Same inputs, same answer — no hidden clock.
-        assert_eq!(seq_report(&capture, &params, Some(epoch)).1, uptime);
+        assert_eq!(seq_report(&capture, Some(epoch)).1, uptime);
         // A reply without the option: no frequency, and no uptime to go by.
         let mut without = seq_reply(1002, 0);
         without.segment.truncate(20);
@@ -1302,17 +1366,14 @@ mod tests {
         some.replies
             .insert(OsProbe::Seq(2), ProbeReply::Tcp(without));
         some.ts_class = TsClass::Unsupported;
-        assert_eq!(
-            analyze_seq(&seq_inputs(&some, &params)).ts.as_deref(),
-            Some("U")
-        );
-        let (report3, none) = seq_report(&some, &params, Some(epoch));
+        assert_eq!(analyze_seq(&seq_inputs(&some)).ts.as_deref(), Some("U"));
+        let (report3, none) = seq_report(&some, Some(epoch));
         assert_eq!(none, None);
         assert_eq!(report3.ts_class.as_str(), "none returned (unsupported)");
         assert_eq!(report.ts_class.as_str(), "100HZ");
 
         // No anchor, no boot time: the report still stands, the uptime does not.
-        let (report2, none) = seq_report(&capture, &params, None);
+        let (report2, none) = seq_report(&capture, None);
         assert_eq!(none, None);
         assert_eq!(report2.timestamps, report.timestamps);
     }
@@ -1331,7 +1392,7 @@ mod tests {
             frames: Arc::new(Mutex::new(frames)),
         };
         let capture = run_round(&mut sender, source, &p, false, &mut Pace::new(0)).await;
-        assert_eq!(seq_inputs(&capture, &p).closed_tcp_ipids, vec![1]);
+        assert_eq!(seq_inputs(&capture).closed_tcp_ipids, vec![1]);
         match capture.replies.get(&OsProbe::T(5)) {
             Some(ProbeReply::Tcp(t)) => {
                 assert_eq!(t.window, 111, "a duplicate overwrote the first")

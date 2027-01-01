@@ -5962,7 +5962,7 @@
   {
     "name": "xml: control characters as they are",
     "file": "crates/core/src/output.rs",
-    "old": "    results::xml_escape(s.as_bytes())\n        .into_iter()\n        .map(char::from)\n        .collect()\n",
+    "old": "    xml_escape_bytes(s.as_bytes())\n",
     "new": "    s.replace('&', \"&amp;\")\n        .replace('<', \"&lt;\")\n        .replace('>', \"&gt;\")\n        .replace('\"', \"&quot;\")\n",
     "cmd": [
       "cargo",
@@ -5980,8 +5980,8 @@
   {
     "name": "command line: a vertical tab is not white space",
     "file": "crates/core/src/output.rs",
-    "old": "[' ', '\\t', '\\n', '\\x0b', '\\x0c', '\\r']",
-    "new": "[' ', '\\t', '\\n', '\\x0c', '\\r']",
+    "old": "b' ' | b'\\t'..=b'\\r'",
+    "new": "b' ' | b'\\t' | b'\\n' | b'\\r'",
     "cmd": [
       "cargo",
       "test",
@@ -5998,8 +5998,8 @@
   {
     "name": "command line: backslashes as they are",
     "file": "crates/core/src/output.rs",
-    "old": ".replace('\\\\', \"\\\\\\\\\")",
-    "new": "",
+    "old": "if matches!(b, b'\"' | b'\\\\') {",
+    "new": "if b == b'\"' {",
     "cmd": [
       "cargo",
       "test",
@@ -6016,8 +6016,8 @@
   {
     "name": "command line: the XML comment is not escaped",
     "file": "crates/core/src/output.rs",
-    "old": "\"<!--{}-->\", xml_escape(&initiated)",
-    "new": "\"<!--{}-->\", initiated",
+    "old": "xml_escape_bytes(&comment)",
+    "new": "String::from_utf8_lossy(&comment)",
     "cmd": [
       "cargo",
       "test",
@@ -6034,8 +6034,8 @@
   {
     "name": "command line: without the program",
     "file": "crates/cli/src/main.rs",
-    "old": "    recorded.extend(cfg.args_as_recorded(args));\n",
-    "new": "    recorded.extend(cfg.args_as_recorded(args));\n    recorded.remove(0);\n",
+    "old": "let mut recorded: Vec<&Vec<u8>> = command.first().into_iter().collect();",
+    "new": "let mut recorded: Vec<&Vec<u8>> = Vec::new();",
     "cmd": [
       "cargo",
       "test",
@@ -6065,6 +6065,114 @@
     ],
     "expect": [
       "options::tests::targets_are_recorded_after_the_options"
+    ]
+  },
+  {
+    "name": "argument bytes: a stand-in typed as text is not carried byte by byte",
+    "file": "crates/core/src/argtext.rs",
+    "old": "            if byte_of(c).is_some() {\n                let mut buf",
+    "new": "            if false {\n                let mut buf",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "argtext::tests"
+    ],
+    "expect": [
+      "argtext::tests::a_stand_in_typed_as_text_comes_back"
+    ]
+  },
+  {
+    "name": "argument bytes: arguments read as lossy text",
+    "file": "crates/cli/src/main.rs",
+    "old": ".map(|a| argtext::from_bytes(a))",
+    "new": ".map(|a| String::from_utf8_lossy(a).into_owned())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "output_all",
+      "--no-fail-fast"
+    ],
+    "expect": [
+      "an_argument_need_not_be_utf8"
+    ]
+  },
+  {
+    "name": "argument bytes: messages have the stand-ins",
+    "file": "crates/cli/src/main.rs",
+    "old": "let mut line = argtext::to_bytes(text);",
+    "new": "let mut line = text.as_bytes().to_vec();",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "output_all",
+      "--no-fail-fast"
+    ],
+    "expect": [
+      "an_argument_need_not_be_utf8"
+    ]
+  },
+  {
+    "name": "argument bytes: script arguments have the stand-ins",
+    "file": "crates/cli/src/main.rs",
+    "old": "argtext::to_bytes(cfg.script_args.as_deref().unwrap_or_default())",
+    "new": "cfg.script_args.clone().unwrap_or_default().into_bytes()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "nse_cli_differential",
+      "script_names_and_arguments_are_bytes"
+    ],
+    "expect": [
+      "script_names_and_arguments_are_bytes"
+    ]
+  },
+  {
+    "name": "argument bytes: a script's name is lossy in the normal output",
+    "file": "crates/core/src/output.rs",
+    "old": "Some(lines) => format!(\"{}\\n\", argtext::from_bytes(&lines))",
+    "new": "Some(lines) => format!(\"{}\\n\", String::from_utf8_lossy(&lines))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "nse_cli_differential",
+      "script_names_and_arguments_are_bytes"
+    ],
+    "expect": [
+      "script_names_and_arguments_are_bytes"
+    ]
+  },
+  {
+    "name": "argument bytes: a script's name is lossy in a load error",
+    "file": "crates/core/src/nse/engine.rs",
+    "old": "crate::argtext::from_bytes(s.as_bytes())",
+    "new": "String::from_utf8_lossy(s.as_bytes()).into_owned()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "nse_cli_differential",
+      "script_names_and_arguments_are_bytes"
+    ],
+    "expect": [
+      "script_names_and_arguments_are_bytes"
     ]
   }
 ]

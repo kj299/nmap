@@ -15,10 +15,7 @@ use nmap_core::nse::nmaplib::{Interface, Link};
 use nmap_core::nse::package::LibrarySource;
 
 use crate::datadir::DataDirs;
-
-fn path_bytes(p: &Path) -> Vec<u8> {
-    p.to_string_lossy().into_owned().into_bytes()
-}
+use crate::osbytes;
 
 /// `nselib/` (and anything else the engine reads by name) from the data
 /// directories.
@@ -26,15 +23,13 @@ pub struct DataSource(pub DataDirs);
 
 impl LibrarySource for DataSource {
     fn find(&self, file: &[u8]) -> Option<Vec<u8>> {
-        let f = std::str::from_utf8(file).ok()?;
         self.0
-            .fetch(f)
+            .fetch(osbytes::path(file))
             .filter(|p| p.is_file())
-            .map(|p| path_bytes(&p))
+            .map(osbytes::bytes)
     }
     fn read(&self, path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
-        let p = std::str::from_utf8(path).map_err(|_| b"invalid path".to_vec())?;
-        std::fs::read(p).map_err(|e| e.to_string().into_bytes())
+        std::fs::read(osbytes::path(path)).map_err(|e| e.to_string().into_bytes())
     }
 }
 
@@ -44,14 +39,14 @@ impl LibrarySource for DataSource {
 /// (`--script ./mine.nse`), never a search, so it is kept.
 pub struct DataLocator(pub DataDirs);
 
-fn found(p: &Path, shown: Vec<u8>, name: &str) -> Option<Found> {
+fn found(p: &Path, shown: Vec<u8>, name: &[u8]) -> Option<Found> {
     let m = std::fs::metadata(p).ok()?;
     if m.is_file() {
         std::fs::File::open(p).ok()?;
         Some(Found::File(shown))
     } else if m.is_dir() {
         std::fs::read_dir(p).ok()?;
-        Some(if name.ends_with('/') {
+        Some(if name.ends_with(b"/") {
             Found::Directory(shown)
         } else {
             Found::BareDirectory(shown)
@@ -63,28 +58,25 @@ fn found(p: &Path, shown: Vec<u8>, name: &str) -> Option<Found> {
 
 impl ScriptLocator for DataLocator {
     fn fetch_script(&self, name: &[u8]) -> Option<Found> {
-        let s = std::str::from_utf8(name).ok()?;
-        if s.is_empty() {
+        if name.is_empty() {
             return None;
         }
-        let p = Path::new(s);
+        let p = osbytes::path(name);
         if p.is_absolute() {
-            return found(p, name.to_vec(), s);
+            return found(&p, name.to_vec(), name);
         }
-        if let Some(hit) = self.0.fetch(&format!("scripts/{s}")) {
-            return found(&hit, path_bytes(&hit), s);
+        let script = osbytes::path(&[b"scripts/", name].concat());
+        if let Some(hit) = self.0.fetch(script) {
+            return found(&hit, osbytes::bytes(&hit), name);
         }
-        found(p, name.to_vec(), s)
+        found(&p, name.to_vec(), name)
     }
 
     fn list_dir(&self, path: &[u8]) -> Vec<Vec<u8>> {
-        let Ok(p) = std::str::from_utf8(path) else {
-            return Vec::new();
-        };
-        std::fs::read_dir(p)
+        std::fs::read_dir(osbytes::path(path))
             .map(|rd| {
                 rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned().into_bytes())
+                    .map(|e| osbytes::bytes(e.file_name()))
                     .collect()
             })
             .unwrap_or_default()

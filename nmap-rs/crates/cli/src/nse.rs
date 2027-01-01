@@ -34,6 +34,7 @@ use nmap_sys::datadir::{self, DataDirs};
 use nmap_sys::nsefs::{paths, PolicyFs};
 use nmap_sys::nsehost::{self, DataLocator, DataSource, ProgressNet};
 use nmap_sys::nsenet::TokioNet;
+use nmap_sys::osbytes::{self, arg_path};
 
 /// The stall limit when `--script-timeout` is not given.
 pub const DEFAULT_STALL: Duration = Duration::from_secs(600);
@@ -42,8 +43,8 @@ pub const DEFAULT_STALL: Duration = Duration::from_secs(600);
 pub struct Setup {
     pub data: DataDirs,
     /// `--script` rules; with none, `default` runs (`check_rules`).
-    pub rules: Vec<String>,
-    pub script_args: String,
+    pub rules: Vec<Vec<u8>>,
+    pub script_args: Vec<u8>,
     pub script_args_file: Option<String>,
     pub script_timeout: f64,
     pub stall: Duration,
@@ -133,10 +134,6 @@ impl Running {
     }
 }
 
-fn bytes(p: &std::path::Path) -> Vec<u8> {
-    p.to_string_lossy().into_owned().into_bytes()
-}
-
 fn open(setup: Setup) -> Result<Running, String> {
     let data = setup.data;
     // `nmap.registry.args`: the file first, then `--script-args`
@@ -144,17 +141,17 @@ fn open(setup: Setup) -> Result<Running, String> {
     // it, and the C's assertion message is kept.
     let file_args = match &setup.script_args_file {
         None => None,
-        Some(name) => match data.fetch_absolute(name) {
+        Some(name) => match data.fetch_absolute(arg_path(name)) {
             Some(p) if p.is_file() => {
-                Some(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+                Some(std::fs::read(&p).map_err(|e| format!("{}: {e}", osbytes::shown(&p)))?)
             }
-            Some(p) => return Err(format!("{} is not a file", p.display())),
+            Some(p) => return Err(format!("{} is not a file", osbytes::shown(&p))),
             // `nse_fetch`'s path for a file it did not find.
             None => return Err(format!("no path to file/directory: {name} is not a file")),
         },
     };
-    let args = registry_args(file_args.as_deref(), setup.script_args.as_bytes())
-        .map_err(|e| e.to_string())?;
+    let args =
+        registry_args(file_args.as_deref(), &setup.script_args).map_err(|e| e.to_string())?;
 
     // The script database. nmap writes a new one when it is missing; this
     // port does not write into a data directory unasked
@@ -164,16 +161,16 @@ fn open(setup: Setup) -> Result<Running, String> {
          Give --datadir, or set NMAPDIR, to a directory holding nmap's scripts/ and nselib/."
             .to_string()
     })?;
-    let db_text = std::fs::read(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
+    let db_text =
+        std::fs::read(&db_path).map_err(|e| format!("{}: {e}", osbytes::shown(&db_path)))?;
     let db = parse_script_db(&db_text).map_err(|e| {
         format!(
             "NSE script database appears to be corrupt or out of date ({e:?}); \
              this port does not rebuild it"
         )
     })?;
-    let rules: Vec<Vec<u8>> = setup.rules.iter().map(|r| r.as_bytes().to_vec()).collect();
     let chosen = choose(
-        &rules,
+        &setup.rules,
         RuleOptions {
             default: true,
             version: false,
@@ -198,7 +195,7 @@ fn open(setup: Setup) -> Result<Running, String> {
     let scripts: Vec<PathBuf> = chosen
         .scripts
         .iter()
-        .map(|c| PathBuf::from(String::from_utf8_lossy(&c.path).into_owned()))
+        .map(|c| osbytes::path(&c.path))
         .collect();
     let read_only: Vec<PathBuf> = scripts
         .iter()
@@ -243,8 +240,9 @@ fn open(setup: Setup) -> Result<Running, String> {
         phase: Phase::PreScan,
         interfaces: nsehost::interfaces(),
         fetchfile: Box::new(move |f| {
-            let name = std::str::from_utf8(f).ok()?;
-            fetch_dirs.fetch_absolute(name).map(|p| bytes(&p))
+            fetch_dirs
+                .fetch_absolute(osbytes::path(f))
+                .map(osbytes::bytes)
         }),
         read_data_file: Box::new(setup.read_data_file),
         clock: Box::new(|| {
@@ -282,7 +280,7 @@ fn open(setup: Setup) -> Result<Running, String> {
                 .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         }),
         cpu_seconds: Box::new(move || started.elapsed().as_secs_f64()),
-        home: home.as_deref().map(bytes),
+        home: home.as_deref().map(osbytes::bytes),
     };
     let net = ProgressNet::new(
         TokioNet::new().ok_or_else(|| "could not start the scripts' network".to_string())?,

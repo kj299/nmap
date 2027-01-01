@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 
+use crate::argtext;
 use crate::model::{Host, PortState, Protocol, Reason, ScanResults};
 use crate::nse::results::{self, ScriptOutput};
 use crate::osprobe::seq::TsSequence;
@@ -26,7 +27,7 @@ pub struct ScanMeta<'a> {
     pub version: &'a str,
     /// The full command line, as [`join_quoted`] gives it, for the XML `args` attribute
     /// and the opening comments.
-    pub args: &'a str,
+    pub args: &'a [u8],
     /// Human-readable start time for the banner (normalized in diffs).
     pub started: &'a str,
     /// Elapsed wall-clock seconds for the footer (normalized in diffs).
@@ -365,13 +366,10 @@ fn port_ranges(ports: &[u16]) -> String {
 /// the normal output in its place (`Bug in ...`, `nse_main.cc:534`).
 fn script_normal(s: &ScriptOutput) -> String {
     if s.output.as_deref().unwrap_or(&[]).is_empty() {
-        return format!(
-            "Bug in {}: no string output.\n",
-            String::from_utf8_lossy(&s.id)
-        );
+        return format!("Bug in {}: no string output.\n", argtext::from_bytes(&s.id));
     }
     match s.normal() {
-        Some(lines) => format!("{}\n", String::from_utf8_lossy(&lines)),
+        Some(lines) => format!("{}\n", argtext::from_bytes(&lines)),
         None => String::new(),
     }
 }
@@ -841,7 +839,7 @@ fn render_port_table(
         let _ = writeln!(out, "{}", emit(&cells));
         for s in port_scripts(p) {
             if let Some(lines) = s.normal() {
-                let _ = writeln!(out, "{}", String::from_utf8_lossy(&lines));
+                let _ = writeln!(out, "{}", argtext::from_bytes(&lines));
             }
         }
     }
@@ -853,22 +851,28 @@ pub fn render_grepable(
     meta: &ScanMeta,
     services: Option<&ServiceTable>,
 ) -> String {
-    let mut out = grepable_header(meta);
+    let mut out = String::from_utf8_lossy(&grepable_header(meta)).into_owned();
     out.push_str(&grepable_group(results, meta, services));
     out.push_str(&grepable_footer(&RunTotals::of(results), meta));
     out
 }
 
-/// The grepable report's opening comment.
+/// The grepable report's opening comment. The command line in it is as it was given, which
+/// may not be UTF-8.
 #[must_use]
-pub fn grepable_header(meta: &ScanMeta) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "# {} {} scan initiated {} as: {}",
-        meta.scanner, meta.version, meta.started, meta.args
-    );
+pub fn grepable_header(meta: &ScanMeta) -> Vec<u8> {
+    let mut out = format!("# {}", initiated(meta)).into_bytes();
+    out.extend_from_slice(meta.args);
+    out.push(b'\n');
     out
+}
+
+/// What is before the command line in each opening comment.
+fn initiated(meta: &ScanMeta) -> String {
+    format!(
+        "{} {} scan initiated {} as: ",
+        meta.scanner, meta.version, meta.started
+    )
 }
 
 /// The grepable report's closing comment.
@@ -1139,10 +1143,11 @@ fn os_grepable(os: &crate::osscan::HostOsReport) -> String {
 /// The C's `escape` ([`results::xml_escape`]), whose result is always ASCII: a line break
 /// written as it is would be a space to an XML reader.
 fn xml_escape(s: &str) -> String {
-    results::xml_escape(s.as_bytes())
-        .into_iter()
-        .map(char::from)
-        .collect()
+    xml_escape_bytes(s.as_bytes())
+}
+
+fn xml_escape_bytes(s: &[u8]) -> String {
+    results::xml_escape(s).into_iter().map(char::from).collect()
 }
 
 /// Render the `<service …/>` element for a port. Without `-sV` (or with no probe
@@ -1209,21 +1214,29 @@ pub fn render_xml(
 /// before each quote and backslash, and quotes round an argument with white space. An
 /// empty argument is nothing between two spaces, as in the C.
 #[must_use]
-pub fn join_quoted<S: AsRef<str>>(args: &[S]) -> String {
-    let quoted: Vec<String> = args
-        .iter()
-        .map(|arg| {
-            let arg = arg.as_ref();
-            let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
-            // `isspace`: a vertical tab too, which `is_ascii_whitespace` leaves out.
-            if arg.contains([' ', '\t', '\n', '\x0b', '\x0c', '\r']) {
-                format!("\"{escaped}\"")
-            } else {
-                escaped
+pub fn join_quoted<S: AsRef<[u8]>>(args: &[S]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
+        if i > 0 {
+            out.push(b' ');
+        }
+        // `isspace`: a vertical tab too, which `is_ascii_whitespace` leaves out.
+        let space = arg.iter().any(|b| matches!(b, b' ' | b'\t'..=b'\r'));
+        if space {
+            out.push(b'"');
+        }
+        for &b in arg {
+            if matches!(b, b'"' | b'\\') {
+                out.push(b'\\');
             }
-        })
-        .collect();
-    quoted.join(" ")
+            out.push(b);
+        }
+        if space {
+            out.push(b'"');
+        }
+    }
+    out
 }
 
 /// The XML report's opening: the prolog, the comment with the command line, `<nmaprun>`
@@ -1233,16 +1246,15 @@ pub fn xml_header(meta: &ScanMeta, pre: &[ScriptOutput]) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     // Escaped, it has no "--", which would end the comment.
-    let initiated = format!(
-        " {} {} scan initiated {} as: {} ",
-        meta.scanner, meta.version, meta.started, meta.args
-    );
-    let _ = writeln!(out, "<!--{}-->", xml_escape(&initiated));
+    let mut comment = format!(" {}", initiated(meta)).into_bytes();
+    comment.extend_from_slice(meta.args);
+    comment.push(b' ');
+    let _ = writeln!(out, "<!--{}-->", xml_escape_bytes(&comment));
     let _ = writeln!(
         out,
         "<nmaprun scanner=\"{}\" args=\"{}\" start=\"{}\" version=\"{}\">",
         xml_escape(meta.scanner),
-        xml_escape(meta.args),
+        xml_escape_bytes(meta.args),
         xml_escape(meta.started),
         xml_escape(meta.version)
     );
@@ -1532,7 +1544,7 @@ mod tests {
         ScanMeta {
             scanner: "nmap-rs",
             version: "0.1.0",
-            args: "nmap-rs -sT 127.0.0.1",
+            args: b"nmap-rs -sT 127.0.0.1",
             started: "TIME",
             elapsed_secs: 1.0,
             service_version: false,
@@ -2144,9 +2156,13 @@ mod tests {
             ),
             (&["a", "", "b", ""], "a  b "),
         ] {
-            assert_eq!(join_quoted(args), want);
+            assert_eq!(String::from_utf8(join_quoted(args)).unwrap(), want);
         }
-        assert_eq!(join_quoted::<&str>(&[]), "");
+        assert_eq!(
+            join_quoted(&[b"a \xff".as_slice(), b"\xa0"]),
+            b"\"a \xff\" \xa0"
+        );
+        assert!(join_quoted::<&str>(&[]).is_empty());
     }
 
     /// The command line opens the XML as a comment, which nothing in it can end, and the
@@ -2154,7 +2170,7 @@ mod tests {
     #[test]
     fn the_command_line_opens_the_xml_and_the_grepable_report() {
         let meta = ScanMeta {
-            args: "x --> <b> -",
+            args: b"x --> <b> -",
             ..meta()
         };
         let xml = xml_header(&meta, &[]);
@@ -2166,7 +2182,7 @@ mod tests {
         );
         assert_eq!(
             grepable_header(&meta),
-            "# nmap-rs 0.1.0 scan initiated TIME as: x --> <b> -\n"
+            b"# nmap-rs 0.1.0 scan initiated TIME as: x --> <b> -\n"
         );
     }
 
@@ -2178,7 +2194,7 @@ mod tests {
         os.fingerprint = Some("T1(R=N)\nT2(R=N)\n".to_owned());
         os.matches[0].name = "a\tb".to_owned();
         let meta = ScanMeta {
-            args: "-sL --open caf\u{e9}",
+            args: b"-sL --open caf\xc3\xa9 \xff",
             ..meta()
         };
         let out = render_xml(&host_with_os(os), &meta, None);
@@ -2188,7 +2204,7 @@ mod tests {
         );
         assert!(out.contains("<osmatch name=\"a&#x9;b\""), "{out}");
         assert!(
-            out.contains("args=\"-sL -&#45;open caf&#xc3;&#xa9;\""),
+            out.contains("args=\"-sL -&#45;open caf&#xc3;&#xa9; &#xff;\""),
             "{out}"
         );
     }
@@ -2415,7 +2431,7 @@ mod tests {
             normal_footer(&totals, &[], &m, true),
         );
         let grepable = by(
-            grepable_header(&m),
+            String::from_utf8(grepable_header(&m)).unwrap(),
             &|g| grepable_group(g, &m, None),
             grepable_footer(&totals, &m),
         );

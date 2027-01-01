@@ -55,6 +55,82 @@ fn datadir(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     d
 }
 
+/// A script, its arguments, its arguments' file and the data directory need not be named
+/// in UTF-8: the script gets the bytes that were typed and is listed by its own name, as
+/// under 7.94 (*measured*). Not on macOS, whose files have UTF-8 names.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn script_names_and_arguments_are_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let plain = datadir("bytes", &[]);
+    let mut name = plain.clone().into_os_string();
+    name.push(OsStr::from_bytes(b"\xff"));
+    let d = PathBuf::from(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::rename(&plain, &d).expect("the data directory");
+    std::fs::write(
+        d.join(OsStr::from_bytes(b"scripts/s\xff.nse")),
+        "categories = {'safe'}\nprerule = function() return true end\n\
+         action = function()\n\
+           local a = nmap.registry.args\n\
+           return ((a.k .. (a.f or '')):gsub('.', function(c)\n\
+             return ('%02x '):format(c:byte()) end))\n\
+         end\n",
+    )
+    .expect("script");
+    std::fs::write(d.join(OsStr::from_bytes(b"args\xfe")), b"f=\xfd\n").expect("arguments");
+    let run = |args: &[&[u8]]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nmap-rs"))
+            .env_remove("NMAPDIR")
+            .arg("--datadir")
+            .arg(&d)
+            .args(["-sL", "-n"])
+            .args(args.iter().map(|a| OsStr::from_bytes(a)))
+            .arg("127.0.0.1")
+            .output()
+            .expect("nmap-rs runs");
+        (out.stdout, out.stderr)
+    };
+    let has = |text: &[u8], part: &[u8]| text.windows(part.len()).any(|w| w == part);
+    // By name from the data directory, then the directory the script is in.
+    let (out, err) = run(&[
+        b"--script",
+        b"s\xff",
+        b"--script-args",
+        b"k=v\xff\xc3\xa9",
+        b"--script-args-file",
+        b"args\xfe",
+    ]);
+    assert!(
+        has(&out, b"\n|_s\xff: 76 ff c3 a9 fd \n"),
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    let scripts = [d.as_os_str().as_bytes(), b"/scripts/"].concat();
+    let (out, _) = run(&[b"--script", &scripts, b"--script-args", b"k=\xff"]);
+    assert!(
+        has(&out, b"\n|_s\xff: ff \n"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    let (_, err) = run(&[b"--script", b"none\xff"]);
+    assert!(has(&err, b"'none\xff' did not match a category"));
+    // A script that cannot be loaded, and a directory given as the arguments' file.
+    std::fs::write(d.join(OsStr::from_bytes(b"scripts/n\xff.nse")), "x = 1\n").expect("script");
+    let (_, err) = run(&[b"--script", b"n\xff"]);
+    assert!(
+        has(&err, b"/scripts/n\xff.nse is missing required field"),
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let dir = d.as_os_str().as_bytes();
+    let (_, err) = run(&[b"--script", b"s\xff", b"--script-args-file", dir]);
+    assert!(has(&err, &[dir, b" is not a file"].concat()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The stall limit (`nse-stall-limit`): a script that never yields ends its
 /// phase once the scheduler has made no pass for `--script-timeout`, with
 /// nmap's abort message, and the scan still reports. nmap would hang.

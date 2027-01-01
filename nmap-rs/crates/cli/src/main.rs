@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use nmap_core::argtext;
 use nmap_core::build::PacketOverrides;
 use nmap_core::matcher::CompiledDb;
 use nmap_core::model::{HostState, PortState, ServiceInfo};
@@ -23,11 +24,20 @@ use nmap_core::{
     exclude_specs, host_specs, parse_args, parse_port_spec, Added, ExcludeSet, ScanMeta,
     ScanResults, ServiceTable, TargetParseError, TimingParams, TimingTemplate,
 };
+/// `eprintln!` for this crate, which writes what it is given as [`argtext`] would: an
+/// argument quoted in a message is the bytes that were typed, as in 7.94's. It hides the
+/// standard one so that none of this crate's messages is left out.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::to_stderr(&format!($($arg)*))
+    };
+}
+
 mod nse;
 mod targets;
 
 use nmap_sys::datadir::{read_data_file as read_regular_file, DataDirs, DataRead, DATA_FILE_MAX};
-use nmap_sys::net::resolve_host;
+use nmap_sys::osbytes::{self, arg_path};
 use nmap_sys::{connect_scan, service_scan, ConnectScanConfig, ServiceScanConfig};
 
 /// Default number of top TCP ports scanned when no `-p` is given (nmap's -F is
@@ -36,9 +46,14 @@ const DEFAULT_TOP_PORTS: usize = 1000;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
-    let command: Vec<String> = std::env::args().collect();
-    let args = command.get(1..).unwrap_or_default();
-    let mut cfg = parse_args(args);
+    // Not `std::env::args`, which panics on an argument that is not UTF-8.
+    let command: Vec<Vec<u8>> = std::env::args_os().map(osbytes::bytes).collect();
+    let args: Vec<String> = command
+        .iter()
+        .skip(1)
+        .map(|a| argtext::from_bytes(a))
+        .collect();
+    let mut cfg = parse_args(&args);
     nmap_core::log::init(cfg.verbose, cfg.debugging);
     nmap_core::debug!(1, "parsed config: {cfg:?}");
 
@@ -264,7 +279,7 @@ async fn main() -> ExitCode {
     }
 
     let _ = DATA.set(DataDirs::from_env(
-        cfg.datadir.as_deref().map(std::path::Path::new),
+        cfg.datadir.as_deref().map(arg_path).as_deref(),
     ));
     let services = load_services();
     if services.is_none() {
@@ -276,7 +291,9 @@ async fn main() -> ExitCode {
     let ports = match select_ports(&cfg, services.as_ref()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("nmap-rs: bad -p specification: {e:?}");
+            // `Debug` spells out the characters that stand for bytes (`argtext`).
+            let e = format!("{e:?}").replace("\\u{10ff", "\\x{");
+            eprintln!("nmap-rs: bad -p specification: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -355,8 +372,8 @@ async fn main() -> ExitCode {
     let template = cfg.timing_template.unwrap_or(TimingTemplate::Normal);
     let max_par = timing.max_parallelism as usize;
 
-    let mut recorded: Vec<&str> = command.first().map(String::as_str).into_iter().collect();
-    recorded.extend(cfg.args_as_recorded(args));
+    let mut recorded: Vec<&Vec<u8>> = command.first().into_iter().collect();
+    recorded.extend(cfg.args_as_recorded(command.get(1..).unwrap_or_default()));
     let args_line = nmap_core::output::join_quoted(&recorded);
     let mut meta = ScanMeta {
         scanner: "nmap-rs",
@@ -540,6 +557,26 @@ fn group_sizing(
     }
 }
 
+/// Write a message to stderr. One that cannot be written is dropped, as the C drops it.
+fn to_stderr(text: &str) {
+    use std::io::Write;
+    let mut line = argtext::to_bytes(text);
+    line.push(b'\n');
+    let _ = std::io::stderr().lock().write_all(&line);
+}
+
+/// The addresses of `name`. One that is not UTF-8 has none, and is not looked up: the
+/// system's resolver fails it at once, as 7.94 shows (*measured*).
+async fn resolve_host(name: &str) -> std::io::Result<Vec<IpAddr>> {
+    if !argtext::is_plain(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Name or service not known",
+        ));
+    }
+    nmap_sys::net::resolve_host(name).await
+}
+
 /// One output destination: stdout, or a file written as the run goes.
 enum Dest {
     Stdout,
@@ -552,22 +589,22 @@ impl Dest {
             return Ok(Dest::Stdout);
         }
         Ok(Dest::File(std::io::BufWriter::new(std::fs::File::create(
-            dest,
+            arg_path(dest),
         )?)))
     }
 
     /// Write and flush: what a group's hosts are written as, is on disk before
     /// the next group is scanned.
-    fn write(&mut self, text: &str) -> std::io::Result<()> {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         match self {
             Dest::Stdout => {
                 let mut out = std::io::stdout().lock();
-                out.write_all(text.as_bytes())?;
+                out.write_all(text)?;
                 out.flush()
             }
             Dest::File(f) => {
-                f.write_all(text.as_bytes())?;
+                f.write_all(text)?;
                 f.flush()
             }
         }
@@ -610,11 +647,19 @@ impl Sinks {
         })
     }
 
-    fn each(&mut self, terminal: &str, normal: &str, xml: &str, grep: &str) -> std::io::Result<()> {
+    /// The normal output may have a script's name in it, which is a file's and so is bytes
+    /// ([`argtext`]).
+    fn each(
+        &mut self,
+        terminal: &str,
+        normal: &str,
+        xml: &str,
+        grep: &[u8],
+    ) -> std::io::Result<()> {
         for (dest, text) in [
-            (&mut self.terminal, terminal),
-            (&mut self.normal, normal),
-            (&mut self.xml, xml),
+            (&mut self.terminal, argtext::to_bytes(terminal).as_slice()),
+            (&mut self.normal, argtext::to_bytes(normal).as_slice()),
+            (&mut self.xml, xml.as_bytes()),
             (&mut self.grep, grep),
         ] {
             if let Some(d) = dest {
@@ -659,7 +704,7 @@ impl Sinks {
             &normal,
             &normal,
             &xml_group(group, meta, services),
-            &grepable_group(group, meta, services),
+            grepable_group(group, meta, services).as_bytes(),
         )
     }
 
@@ -679,7 +724,7 @@ impl Sinks {
             &terminal,
             &file,
             &xml_footer(totals, post, meta),
-            &grepable_footer(totals, meta),
+            grepable_footer(totals, meta).as_bytes(),
         )
     }
 }
@@ -1775,7 +1820,7 @@ fn packet_overrides(cfg: &RunConfig) -> Result<PacketOverrides, String> {
 /// same one — an exclusion list we could not read must never become "exclude
 /// nothing".
 fn read_host_list(path: &str) -> Result<Vec<String>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(arg_path(path)).map_err(|e| e.to_string())?;
     match host_specs(&bytes) {
         Ok(specs) => Ok(specs.into_iter().map(str::to_string).collect()),
         Err(e) => Err(e.to_string()),
@@ -1793,7 +1838,7 @@ fn open_host_list(
         Box::new(std::io::BufReader::new(std::io::stdin()))
     } else {
         Box::new(std::io::BufReader::new(
-            std::fs::File::open(path).map_err(|e| e.to_string())?,
+            std::fs::File::open(arg_path(path)).map_err(|e| e.to_string())?,
         ))
     };
     Ok(nmap_core::HostSpecReader::new(reader))
@@ -1893,8 +1938,12 @@ fn nse_setup(cfg: &RunConfig, services: Option<&ServiceTable>) -> nse::Setup {
         .map(|db| db.exclude);
     nse::Setup {
         data: data().clone(),
-        rules: cfg.script_rules.clone(),
-        script_args: cfg.script_args.clone().unwrap_or_default(),
+        rules: cfg
+            .script_rules
+            .iter()
+            .map(|r| argtext::to_bytes(r))
+            .collect(),
+        script_args: argtext::to_bytes(cfg.script_args.as_deref().unwrap_or_default()),
         script_args_file: cfg.script_args_file.clone(),
         script_timeout: timeout,
         stall,

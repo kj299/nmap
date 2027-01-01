@@ -211,17 +211,17 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
-    /// `args`, which this was parsed from, in the order 7.94 records them: the targets
+    /// `args`, which this was parsed from (or their bytes), in the order 7.94 records them: the targets
     /// after every option. `getopt_long_only` (`nmap.cc:653`) moves them there in `argv`
     /// itself, before `join_quoted` reads it.
     #[must_use]
-    pub fn args_as_recorded<'a>(&self, args: &'a [String]) -> Vec<&'a str> {
+    pub fn args_as_recorded<'a, T>(&self, args: &'a [T]) -> Vec<&'a T> {
         let is_target = |i: &usize| self.target_positions.binary_search(i).is_ok();
         let (targets, options): (Vec<usize>, Vec<usize>) = (0..args.len()).partition(is_target);
         options
             .into_iter()
             .chain(targets)
-            .filter_map(|i| args.get(i).map(String::as_str))
+            .filter_map(|i| args.get(i))
             .collect()
     }
 
@@ -2479,7 +2479,12 @@ mod tests {
             let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
             let cfg = parse_args(&args);
             assert!(cfg.unrecognized.is_empty(), "{args:?}");
-            assert_eq!(cfg.args_as_recorded(&args).join(" "), want);
+            let recorded: Vec<&str> = cfg
+                .args_as_recorded(&args)
+                .into_iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(recorded.join(" "), want);
         }
     }
 

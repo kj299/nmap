@@ -1150,7 +1150,9 @@ mod tests {
             (rng >> 33) % n
         };
         let (mut inside, mut outside, mut scattered) = (0u32, 0u32, 0usize);
-        for _ in 0..400 {
+        // Miri interprets this; at full size it runs past 25 minutes there.
+        let (sets, lookups) = if cfg!(miri) { (5, 10) } else { (400, 300) };
+        for _ in 0..sets {
             let mut set = ExcludeSet::new();
             let mut specs = Vec::new();
             for _ in 0..next(12) {
@@ -1174,7 +1176,7 @@ mod tests {
                 }
             }
             scattered += set.scattered.len();
-            for _ in 0..300 {
+            for _ in 0..lookups {
                 let mut b = || {
                     let i = usize::try_from(next(12)).expect("under 12");
                     [0, 1, 2, 3, 4, 5, 6, 127, 128, 253, 254, 255][i]
@@ -1187,7 +1189,7 @@ mod tests {
             }
         }
         // Each side of the answer, and the list beside the intervals, was met.
-        assert!(inside > 10_000 && outside > 10_000 && scattered > 100);
+        assert!(cfg!(miri) || (inside > 10_000 && outside > 10_000 && scattered > 100));
     }
 
     #[test]

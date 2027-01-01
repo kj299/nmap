@@ -6299,5 +6299,143 @@
     "expect": [
       "a_dash_that_is_not_one_is_refused"
     ]
+  },
+  {
+    "name": "misspelled: -oNout is not said to be -o",
+    "file": "crates/core/src/options.rs",
+    "old": "crate::logfile::validate(old, \"o\")",
+    "new": "crate::logfile::validate(old, \"\")",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+    ],
+    "expect": [
+      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+    ]
+  },
+  {
+    "name": "misspelled: -oS is taken for the old -o",
+    "file": "crates/core/src/options.rs",
+    "old": "!matches!(v.split('=').next(), Some(\"S\"))",
+    "new": "!matches!(v.split('=').next(), Some(\"SS\"))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+    ],
+    "expect": [
+      "options::tests::a_known_option_spelled_as_getopt_does_not_take_it_is_refused"
+    ]
+  },
+  {
+    "name": "misspelled: a plain option's value is dropped",
+    "file": "crates/core/src/options.rs",
+    "old": "\"--open\" | \"-open\" => cfg.open_only = true,",
+    "new": "_ if long_flag(s, \"open\", &mut keybuf).is_some() => cfg.open_only = true,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "fail_closed",
+      "a_misspelled_option_scans_nothing_and_writes_nothing"
+    ],
+    "expect": [
+      "a_misspelled_option_scans_nothing_and_writes_nothing"
+    ]
+  },
+  {
+    "name": "misspelled: -iLhosts is not caught",
+    "file": "crates/core/src/options.rs",
+    "old": "arg.strip_prefix(\"-iL\")",
+    "new": "arg.strip_prefix(\"--iL\")",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--test",
+      "fail_closed",
+      "a_misspelled_option_scans_nothing_and_writes_nothing"
+    ],
+    "expect": [
+      "a_misspelled_option_scans_nothing_and_writes_nothing"
+    ]
+  },
+  {
+    "name": "counts: --max-retries is not an int",
+    "file": "crates/core/src/options.rs",
+    "old": "let n = c_int(atoi(&v));\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
+    "new": "let n = atoi(&v);\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ],
+    "expect": [
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ]
+  },
+  {
+    "name": "counts: --min-parallelism is not an int",
+    "file": "crates/core/src/options.rs",
+    "old": "let n = c_int(atoi(&v));\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
+    "new": "let n = atoi(&v);\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ],
+    "expect": [
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ]
+  },
+  {
+    "name": "counts: -M is not an int",
+    "file": "crates/core/src/options.rs",
+    "old": "let n = c_int(atoi(&v));\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to -M",
+    "new": "let n = atoi(&v);\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to -M",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ],
+    "expect": [
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ]
+  },
+  {
+    "name": "levels: -v and -d are not read as an int",
+    "file": "crates/core/src/options.rs",
+    "old": "c_int(atoi(rest)).clamp(0, i32::from(MAX_LEVEL))",
+    "new": "atoi(rest).clamp(0, i64::from(MAX_LEVEL))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ],
+    "expect": [
+      "options::tests::a_count_past_32_bits_is_read_as_atoi_reads_it"
+    ]
   }
 ]

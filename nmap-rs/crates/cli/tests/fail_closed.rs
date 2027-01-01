@@ -358,12 +358,16 @@ fn short_options_run_together_are_taken_apart() {
     };
     let (ok, out, err) = run(&["-nsL", "--", "127.0.0.1"]);
     assert!(ok && out.contains("scan report for 127.0.0.1"), "{err}");
+    let (ok, out, err) = run(&["-nsL", "-osscan-guess", "--max-re", "2", "127.0.0.1"]);
+    assert!(ok && out.contains("1 IP address"), "{out}{err}");
     let (ok, out, _) = run(&["-nV"]);
     assert!(ok && out.starts_with("nmap-rs "), "{out}");
     for (arg, says) in [
         ("-nsLf", "Scantype f not supported"),
         ("-nAf", "'-f (in -nAf)'"),
         ("-nscript=x", "Scantype c not supported"),
+        ("--osscan", "option '--osscan' is ambiguous"),
+        ("--script-h=x", "'--script-h=x (--script-help)'"),
     ] {
         let (ok, out, err) = run(&[arg, "127.0.0.1"]);
         assert!(!ok && out.is_empty() && err.contains(says), "{arg}: {err}");

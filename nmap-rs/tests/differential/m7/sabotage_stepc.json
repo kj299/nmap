@@ -4453,8 +4453,8 @@
   {
     "name": "missing-value: it is taken as empty",
     "file": "crates/core/src/options.rs",
-    "old": "(next.unwrap_or_default(), 1)",
-    "new": "(next.clone().unwrap_or_default(), usize::from(next.is_some()))",
+    "old": "            consumed_extra = 1;\n            args.get(",
+    "new": "            consumed_extra = usize::from(i + 1 < args.len());\n            args.get(",
     "cmd": [
       "cargo",
       "test",
@@ -4587,7 +4587,7 @@
   {
     "name": "missing-value: it is not refused",
     "file": "crates/core/src/options.rs",
-    "old": "                cfg.invalid.push(missing_value(s));\n",
+    "old": "                cfg.invalid.push(missing_value(arg, s));\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -4777,7 +4777,7 @@
   {
     "name": "empty-value: an empty ttl is refused",
     "file": "crates/core/src/options.rs",
-    "old": "empty_is_0(&v).parse::<u8>()",
+    "old": "empty_is_0(v).parse::<u8>()",
     "new": "v.trim().parse::<u8>()",
     "cmd": [
       "cargo",
@@ -4928,8 +4928,8 @@
   {
     "name": "number-option: --max-os-tries is not cut to an int",
     "file": "crates/core/src/options.rs",
-    "old": "usize::try_from(c_int(atoi(&v)))",
-    "new": "usize::try_from(atoi(&v))",
+    "old": "usize::try_from(c_int(atoi(v)))",
+    "new": "usize::try_from(atoi(v))",
     "cmd": [
       "cargo",
       "test",
@@ -4947,8 +4947,8 @@
   {
     "name": "number-option: a TTL is read with atoi",
     "file": "crates/core/src/options.rs",
-    "old": "match empty_is_0(&v).parse::<u8>() {",
-    "new": "match u8::try_from(c_int(atoi(&v))) {",
+    "old": "match empty_is_0(v).parse::<u8>() {",
+    "new": "match u8::try_from(c_int(atoi(v))) {",
     "cmd": [
       "cargo",
       "test",
@@ -5004,8 +5004,8 @@
   {
     "name": "number-option: --version-intensity is not cut to an int",
     "file": "crates/core/src/options.rs",
-    "old": "u8::try_from(c_int(atoi(&v)))",
-    "new": "u8::try_from(atoi(&v))",
+    "old": "u8::try_from(c_int(atoi(v)))",
+    "new": "u8::try_from(atoi(v))",
     "cmd": [
       "cargo",
       "test",
@@ -6210,10 +6210,10 @@
     ]
   },
   {
-    "name": "version and help: -ho is help",
+    "name": "long options: --h is the first that starts so",
     "file": "crates/core/src/options.rs",
-    "old": "matches!(arg, \"--help\" | \"-help\" | \"-hel\" | \"-he\")",
-    "new": "matches!(arg, \"--help\" | \"-help\" | \"-hel\" | \"-he\" | \"-ho\")",
+    "old": "let exact = could_be.iter().find(|(name, _)| name[2..] == *start);",
+    "new": "let exact = could_be.iter().find(|(name, _)| name[2..] == *start || start == \"h\");",
     "cmd": [
       "cargo",
       "test",
@@ -6318,27 +6318,27 @@
     ]
   },
   {
-    "name": "short options: the start of a long option is read as letters",
+    "name": "short options: a long option with one dash is read as letters",
     "file": "crates/core/src/options.rs",
-    "old": "(word.len() == 1 || !LONG_OPTIONS.iter().any(|long| long.starts_with(name)))",
-    "new": "!name.is_empty()",
+    "old": "if dashes == \"-\" && letters.next().is_none() && short_option(first).is_some() {",
+    "new": "if dashes == \"-\" && short_option(first).is_some() {",
     "cmd": [
       "cargo",
       "test",
       "-p",
       "nmap-core",
       "--lib",
-      "options::tests::a_short_option_that_cannot_be_used_is_named"
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
     ],
     "expect": [
-      "options::tests::a_short_option_that_cannot_be_used_is_named"
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
     ]
   },
   {
     "name": "misspelled: a plain option's value is dropped",
     "file": "crates/core/src/options.rs",
-    "old": "\"--open\" | \"-open\" => cfg.open_only = true,",
-    "new": "_ if long_flag(s, \"open\", &mut keybuf).is_some() => cfg.open_only = true,",
+    "old": "_ if takes == Some(Takes::Nothing) && attached.is_some() =>",
+    "new": "_ if false && attached.is_some() =>",
     "cmd": [
       "cargo",
       "test",
@@ -6373,8 +6373,8 @@
   {
     "name": "counts: --max-retries is not an int",
     "file": "crates/core/src/options.rs",
-    "old": "let n = c_int(atoi(&v));\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
-    "new": "let n = atoi(&v);\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
+    "old": "let n = c_int(atoi(v));\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
+    "new": "let n = atoi(v);\n                if n < 0 {\n                    cfg.invalid.push(\"max-retries",
     "cmd": [
       "cargo",
       "test",
@@ -6390,8 +6390,8 @@
   {
     "name": "counts: --min-parallelism is not an int",
     "file": "crates/core/src/options.rs",
-    "old": "let n = c_int(atoi(&v));\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
-    "new": "let n = atoi(&v);\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
+    "old": "let n = c_int(atoi(v));\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
+    "new": "let n = atoi(v);\n                if n < 1 {\n                    cfg.invalid\n                        .push(\"Argument to --min",
     "cmd": [
       "cargo",
       "test",
@@ -6407,8 +6407,8 @@
   {
     "name": "counts: -M is not an int",
     "file": "crates/core/src/options.rs",
-    "old": "let n = c_int(atoi(v));",
-    "new": "let n = atoi(v);",
+    "old": "    let n = c_int(atoi(v));\n    if n < 1 {",
+    "new": "    let n = atoi(v);\n    if n < 1 {",
     "cmd": [
       "cargo",
       "test",
@@ -6577,7 +6577,7 @@
   {
     "name": "the option table lacks a name",
     "file": "crates/core/src/options.rs",
-    "old": "    \"nsock-engine\",\n",
+    "old": "    (\"--nsock-engine\", Takes::Value),\n",
     "new": "",
     "cmd": [
       "cargo",
@@ -6589,6 +6589,91 @@
     ],
     "expect": [
       "options::tests::the_option_tables_are_nmaps"
+    ]
+  },
+  {
+    "name": "long options: a start that several have is the first's",
+    "file": "crates/core/src/options.rs",
+    "old": "(Some((name, takes)), _) | (None, [(name, takes)]) =>",
+    "new": "(Some((name, takes)), _) | (None, [(name, takes), ..]) =>",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_long_option_that_cannot_be_used_is_named_in_full"
+    ],
+    "expect": [
+      "options::tests::a_long_option_that_cannot_be_used_is_named_in_full"
+    ]
+  },
+  {
+    "name": "long options: only a whole name is known",
+    "file": "crates/core/src/options.rs",
+    "old": ".filter(|(name, _)| name[2..].starts_with(start))",
+    "new": ".filter(|(name, _)| name[2..] == *start)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ],
+    "expect": [
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ]
+  },
+  {
+    "name": "long options: --exclude is not known for --excludefile",
+    "file": "crates/core/src/options.rs",
+    "old": "let exact = could_be.iter().find(|(name, _)| name[2..] == *start);",
+    "new": "let exact = could_be.iter().find(|(name, _)| name[2..] == *start && could_be.len() == 1);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ],
+    "expect": [
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ]
+  },
+  {
+    "name": "long options: --debug=3 drops the level",
+    "file": "crates/core/src/options.rs",
+    "old": "\"--debug\" => apply_d(&mut cfg, v),",
+    "new": "\"--debug\" => apply_d(&mut cfg, \"\"),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ],
+    "expect": [
+      "options::tests::a_long_option_is_known_by_one_dash_and_by_its_start"
+    ]
+  },
+  {
+    "name": "long options: one dash is named as two",
+    "file": "crates/core/src/options.rs",
+    "old": "let extra = usize::from(name.starts_with(\"--\") && !arg.starts_with(\"--\"));",
+    "new": "let extra = 0;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_long_option_that_cannot_be_used_is_named_in_full"
+    ],
+    "expect": [
+      "options::tests::a_long_option_that_cannot_be_used_is_named_in_full"
     ]
   }
 ]

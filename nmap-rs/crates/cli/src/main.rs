@@ -115,7 +115,8 @@ async fn main() -> ExitCode {
         }
         eprintln!(
             "nmap-rs: refusing to scan — an unimplemented option may widen the scan \
-             beyond what you asked for, and its argument would be read as a target."
+             beyond what you asked for, and the argument of an unknown one would be read \
+             as a target."
         );
         eprintln!("See the output of nmap-rs -h for a summary of supported options.");
         return ExitCode::FAILURE;

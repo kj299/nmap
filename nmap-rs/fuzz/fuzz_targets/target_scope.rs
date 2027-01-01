@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
             // A name is handed back for the caller to resolve, never stored.
             // The CLI refuses the scan if it cannot resolve it; here we only
             // check the contract that it did not silently enter the set.
-            Ok(Added::NeedsResolution(_)) => {}
+            Ok(Added::NeedsResolution { .. }) => {}
             Err(_) => {}
         }
     }

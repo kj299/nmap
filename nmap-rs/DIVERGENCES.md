@@ -4274,11 +4274,23 @@ removed: that one was theatre, this one is unobservable.
       source.** 7.94 asks it of the target (`islocalhost`,
       `osscan2.cc:2423`), and reads the IP IDs by it. Under `-S`, and for
       127.0.0.2, the port had it wrong. Now as 7.94 does.
-- [ ] `loopback-route-takes-other-address` (`sys::route::choose_route`,
-      `netif::Interface::primary_ipv4`) — **where the loopback interface holds
-      an address outside 127/8, the port's raw probes to 127.0.0.1 come from
-      it; 7.94's come from 127.0.0.1.** *Measured*, with 10.9.9.9 on `lo`:
-      `-sS -O 127.0.0.1`. `-S 127.0.0.1` avoids it. Open.
+- [x] `loopback-route-takes-other-address` (`sys::route::local_source`;
+      `RTA_PREFSRC`, `libnetutil/netutil.cc:2279`) — **raw probes to this
+      machine's own addresses did not always come from the address 7.94's
+      do.** 7.94 asks the kernel: on Linux, the first address given to the
+      narrowest subnet that holds the target. The port took the loopback's
+      first address outside 127/8 for 127.0.0.1, where it has one, and a
+      second address of a subnet for itself. Now as 7.94 does.
+      *Measured*, on Linux: 28 combinations of target and addresses, on `lo`
+      and on another interface.
+- [x] `loopback-subnet-routed-away` (`sys::route::choose_route`) — **with a
+      whole subnet on the loopback (10.8.0.1/24), the rest of it
+      (10.8.0.9) was routed as another machine.** Linux delivers it to
+      itself, so 7.94 scans it there. The port sent the probes by the default
+      gateway, or none without one. Now over the loopback, on Linux, unless another interface
+      holds the target in a narrower subnet; elsewhere it is as before,
+      unmeasured. *Measured* against 7.94, overlapping subnets and a /0 on
+      `lo` included.
 - [ ] `special-address-routes` (`sys::route::choose_route`, grouping since M7
       cutover step b) — **for 0.0.0.0, multicast and the limited broadcast,
       the port's route is not 7.94's, so a routed run groups them apart from

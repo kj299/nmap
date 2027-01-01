@@ -26,8 +26,8 @@ pub struct Route {
     /// Source IPv4 address to stamp on outgoing probes.
     pub src: Ipv4Addr,
     /// Whether the route goes over a loopback interface: the target is this host
-    /// (`127.0.0.0/8`, or an address of its own), which C marks up without a ping
-    /// (`targets.cc:588`, `devt_loopback`).
+    /// (`127.0.0.0/8`, an address of its own, or on Linux one in a loopback address's
+    /// subnet), which C marks up without a ping (`targets.cc:588`, `devt_loopback`).
     pub loopback: bool,
     /// Whether the target is reached without a gateway: this host, or on the
     /// link of the egress interface (`route_dst`'s `direct_connect`,
@@ -59,16 +59,44 @@ pub fn route_for(target: Ipv4Addr) -> io::Result<Option<Route>> {
     Ok(choose_route(&netif::interfaces()?, target))
 }
 
+/// The address the kernel sends from to `target`, which an address of `i` makes this
+/// host's own; `None` if no subnet there holds it. 7.94 asks the kernel: on Linux
+/// for the route (`RTA_PREFSRC`, `libnetutil/netutil.cc:2279`), elsewhere by connecting a
+/// socket (`get_srcaddr`, `:2314`).
+///
+/// That is the address of the narrowest subnet holding the target. On Linux, it is the
+/// first address given to that subnet, for the later ones too (`fib_add_ifaddr`);
+/// elsewhere, one of our own addresses is its own source.
+fn local_source(i: &netif::Interface, target: Ipv4Addr) -> Option<Ipv4Addr> {
+    let own = i.ipv4.iter().find(|n| n.addr == target);
+    if own.is_some() && !cfg!(target_os = "linux") {
+        return Some(target);
+    }
+    let len = own.map(|n| n.prefix_len).or_else(|| narrowest(i, target))?;
+    let mut nets = i.ipv4.iter();
+    nets.find(|n| n.prefix_len == len && in_subnet(n.addr, len, target))
+        .map(|n| n.addr)
+}
+
+/// The prefix length of the narrowest subnet of `i` holding `target`.
+fn narrowest(i: &netif::Interface, target: Ipv4Addr) -> Option<u8> {
+    let holding = i.ipv4.iter();
+    let holding = holding.filter(|n| in_subnet(n.addr, n.prefix_len, target));
+    holding.map(|n| n.prefix_len).max()
+}
+
 /// Choose the route for `target` from an explicit interface list.
 ///
 /// Split out from [`route_for`] so the decision is a pure function of the
 /// interface table, tested against synthetic topologies.
 ///
 /// Order: a loopback target → the loopback interface; one of the host's own
-/// addresses → the loopback interface too, with the target as the source, as
+/// addresses → the loopback interface too, with the target as the source (on Linux,
+/// the first address of its subnet), as
 /// `route_dst` does (`netutil.cc`: "we need to use a localhost device for
 /// these"), since the kernel delivers such a packet over the loopback and a
-/// capture on the address's own interface would never see the reply; else an
+/// capture on the address's own interface would never see the reply; on Linux, the
+/// rest of a loopback address's subnet likewise; else an
 /// interface whose subnet contains the target (on-link); else the first up,
 /// non-loopback interface that has a default gateway. `None` if nothing
 /// suitable is up.
@@ -78,7 +106,9 @@ pub fn choose_route(ifaces: &[netif::Interface], target: Ipv4Addr) -> Option<Rou
 
     if target.is_loopback() {
         if let Some(i) = loopback {
-            let src = i.primary_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+            let src = local_source(i, target)
+                .or_else(|| i.primary_ipv4())
+                .unwrap_or(Ipv4Addr::LOCALHOST);
             return Some(Route {
                 iface: i.name.clone(),
                 src,
@@ -98,10 +128,30 @@ pub fn choose_route(ifaces: &[netif::Interface], target: Ipv4Addr) -> Option<Rou
         if let Some(lo) = lo.filter(|l| l.is_up) {
             return Some(Route {
                 iface: lo.name.clone(),
-                src: target,
+                src: local_source(i, target).unwrap_or(target),
                 loopback: true,
                 direct: true,
             });
+        }
+    }
+
+    // Linux delivers the whole subnet of a loopback's address to itself, unless
+    // another interface holds the target in a narrower one.
+    if cfg!(target_os = "linux") {
+        let others = ifaces.iter().filter(|i| i.is_up && !i.is_loopback);
+        let other = others.filter_map(|i| narrowest(i, target)).max();
+        for i in ifaces.iter().filter(|i| i.is_loopback && i.is_up) {
+            if narrowest(i, target) < other.max(Some(1)) {
+                continue;
+            }
+            if let Some(src) = local_source(i, target) {
+                return Some(Route {
+                    iface: i.name.clone(),
+                    src,
+                    loopback: true,
+                    direct: true,
+                });
+            }
         }
     }
 
@@ -583,6 +633,63 @@ mod tests {
         });
         let r = choose_route(&ifaces, Ipv4Addr::new(10, 9, 9, 9));
         assert_eq!(r, route("lo0", [10, 9, 9, 9]));
+    }
+
+    /// The source is the kernel's, whatever else the loopback holds: each of these
+    /// *measured* against 7.94, on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_loopback_source_is_the_first_address_of_the_targets_subnet() {
+        let mut ifaces = topology4();
+        for (addr, prefix_len) in [
+            ([10, 9, 9, 9], 32),
+            ([127, 0, 0, 7], 8),
+            ([10, 8, 0, 1], 24),
+            ([10, 8, 0, 2], 24),
+            ([10, 8, 0, 77], 26),
+            ([10, 8, 0, 71], 24),
+            // Wider than em0's own, and as wide as em1's.
+            ([10, 0, 0, 1], 15),
+            ([192, 168, 56, 9], 24),
+            // Makes nothing else this machine's.
+            ([10, 7, 0, 1], 0),
+        ] {
+            ifaces[2].ipv4.push(netif::Ipv4Net {
+                addr: Ipv4Addr::from(addr),
+                prefix_len,
+            });
+        }
+        // 127.0.0.1 need not be the first the loopback lists.
+        ifaces[2].ipv4.swap(0, 1);
+        for (target, source) in [
+            ([127, 0, 0, 1], [127, 0, 0, 1]),
+            ([127, 9, 9, 9], [127, 0, 0, 1]),
+            ([127, 0, 0, 7], [127, 0, 0, 1]),
+            ([10, 9, 9, 9], [10, 9, 9, 9]),
+            ([10, 8, 0, 1], [10, 8, 0, 1]),
+            ([10, 8, 0, 2], [10, 8, 0, 1]),
+            ([10, 8, 0, 9], [10, 8, 0, 1]),
+            ([10, 8, 0, 77], [10, 8, 0, 77]),
+            ([10, 8, 0, 70], [10, 8, 0, 77]),
+            ([10, 8, 0, 71], [10, 8, 0, 1]),
+            ([10, 1, 9, 9], [10, 0, 0, 1]),
+            ([192, 168, 56, 1], [192, 168, 56, 9]),
+            ([10, 7, 0, 1], [10, 7, 0, 1]),
+        ] {
+            let r = choose_route(&ifaces, Ipv4Addr::from(target));
+            assert_eq!(r, route("lo0", source), "{target:?}");
+        }
+        let r = choose_route(&ifaces, Ipv4Addr::new(10, 0, 2, 16));
+        assert_eq!(r, route("em0", [10, 0, 2, 15]));
+        let r = choose_route(&ifaces, Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(r.map(|r| r.iface), Some("em0".to_string()));
+        // Another interface's second address, too, comes from its first.
+        ifaces[0].ipv4.push(netif::Ipv4Net {
+            addr: Ipv4Addr::new(10, 0, 2, 20),
+            prefix_len: 24,
+        });
+        let r = choose_route(&ifaces, Ipv4Addr::new(10, 0, 2, 20));
+        assert_eq!(r, route("lo0", [10, 0, 2, 15]));
     }
 
     // With no loopback up, the C moves on to the routing table.

@@ -7067,5 +7067,131 @@
     "expect": [
       "osscan::tests::the_ip_ids_of_our_own_machine_are_read_as_such"
     ]
+  },
+  {
+    "name": "local source: the loopback's first address outside 127/8 is taken",
+    "file": "crates/sys/src/route.rs",
+    "old": "            let src = local_source(i, target)\n                .or_else(|| i.primary_ipv4())\n",
+    "new": "            let src = i.primary_ipv4()\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: an own address is its own source",
+    "file": "crates/sys/src/route.rs",
+    "old": "                src: local_source(i, target).unwrap_or(target),\n",
+    "new": "                src: target,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: the widest subnet is taken",
+    "file": "crates/sys/src/route.rs",
+    "old": "    holding.map(|n| n.prefix_len).max()",
+    "new": "    holding.map(|n| n.prefix_len).min()",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: the rest of a loopback's subnet is not this machine's",
+    "file": "crates/sys/src/route.rs",
+    "old": "ifaces.iter().filter(|i| i.is_loopback && i.is_up)",
+    "new": "ifaces.iter().filter(|i| i.is_loopback && !i.is_up)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: a narrower subnet on another interface is ignored",
+    "file": "crates/sys/src/route.rs",
+    "old": "< other.max(Some(1))",
+    "new": "< Some(1)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: a /0 on the loopback makes every target this machine's",
+    "file": "crates/sys/src/route.rs",
+    "old": "< other.max(Some(1))",
+    "new": "< other",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
+  },
+  {
+    "name": "local source: an own address takes the narrowest subnet's source",
+    "file": "crates/sys/src/route.rs",
+    "old": "    let len = own.map(|n| n.prefix_len).or_else(|| narrowest(i, target))?;",
+    "new": "    let len = narrowest(i, target)?;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ],
+    "expect": [
+      "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
+    ]
   }
 ]

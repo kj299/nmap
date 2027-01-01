@@ -26,7 +26,7 @@
 //! [`RawSender`] and the timeout math — with its own schedule.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,9 @@ pub const IDEAL_SEQ_SPAN: Duration = Duration::from_millis(500);
 
 /// How long to keep listening after the last probe before giving up on stragglers.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long an unanswered `SEQ` probe holds the rest of the battery back: what 7.94 waits
+/// for a host whose round-trip time it has not measured (`osscan2.cc:1655-1666`).
+const SEQ_REPLY_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Capture backlog.
 const CAPTURE_CAPACITY: usize = 2048;
 
@@ -137,6 +140,11 @@ impl RoundCapture {
             .into_iter()
             .filter_map(|p| self.ip_ids.get(&p).copied())
             .collect()
+    }
+
+    /// Whether every `SEQ` probe has had a reply that `OPS` and `WIN` can be read from.
+    fn seq_served_for_ops(&self) -> bool {
+        (0..NUM_SEQ_SAMPLES).all(|i| self.replies.contains_key(&OsProbe::Ops(i)))
     }
 
     /// The C's `timingRatio()`: how much longer the `SEQ` probes actually took than they
@@ -318,8 +326,9 @@ fn udp_checksum_of_probe(params: &ProbeParams) -> u16 {
 
 /// Run one round of the probe battery against a host and collect what comes back.
 ///
-/// The `SEQ` probes go first, then the rest, each no sooner after the one before than
-/// `pace` allows. Then the capture is drained until `DRAIN_TIMEOUT` passes with nothing
+/// The `SEQ` probes go first, and their replies are waited for; then the rest, without the
+/// `OPS` and `T1` those replies have served for (`buildTUIProbeList`). Each goes no sooner
+/// after the one before than `pace` allows. Then the capture is drained until `DRAIN_TIMEOUT` passes with nothing
 /// arriving.
 pub async fn run_round<S, P>(
     sender: &mut S,
@@ -339,8 +348,33 @@ where
     };
 
     let mut first_seq = None;
-    let mut last_seq = None;
+    let mut last_seq = None::<Instant>;
+    // What the `SEQ` replies left nothing to ask for.
+    let mut served = HashSet::new();
+    let mut waited = false;
     for probe in OsProbe::all() {
+        if !matches!(probe, OsProbe::Seq(_)) && !waited {
+            waited = true;
+            if let Some(sent) = last_seq {
+                while !out.seq_served_for_ops() {
+                    let remaining = SEQ_REPLY_TIMEOUT.saturating_sub(sent.elapsed());
+                    // A target that sends without end is not read without end.
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, capture.recv()).await {
+                        Ok(Some(frame)) => record(&mut out, &frame.data, eth_included, params),
+                        // The capture has ended, or the time has.
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+            served = out.replies.keys().copied().collect();
+        }
+        if served.contains(&probe) {
+            continue;
+        }
+
         // One with no port to go to is not sent, so nothing waits for it.
         let Ok(pkt) = build_probe(probe, params) else {
             out.unsent.push(probe);
@@ -406,6 +440,15 @@ fn record(out: &mut RoundCapture, frame: &[u8], eth_included: bool, params: &Pro
     else {
         return;
     };
+
+    // Any reply to a `SEQ` probe, a reset too, serves for the `OPS` and `WIN` of its number,
+    // and one to the first for `T1` (`osscan2.cc:1929-1935`).
+    if let OsProbe::Seq(i) = probe {
+        let first = (i == 0).then_some(OsProbe::T(1));
+        for test in [Some(OsProbe::Ops(i)), first].into_iter().flatten() {
+            out.replies.entry(test).or_insert_with(|| reply.clone());
+        }
+    }
 
     // Only a SYN/ACK answers a `SEQ` probe. The C passes over a reset (`processTSeqResp`),
     // so that a SYN/ACK behind it still counts.
@@ -833,6 +876,79 @@ mod tests {
         assert_eq!(sender.sent.len(), 23, "expected the full battery");
         assert!(capture.unsent.is_empty(), "unsent: {:?}", capture.unsent);
         assert_eq!(capture.seq_send_times.len(), usize::from(NUM_SEQ_SAMPLES));
+    }
+
+    /// `OPS` and `T1` go out for the `SEQ` probes that had no reply, and for no other; a
+    /// reply is waited for, and a fingerprint made of it.
+    #[tokio::test]
+    async fn only_what_the_seq_replies_left_open_is_asked_again() {
+        let p = params();
+        for (answered, sent) in [
+            (vec![0, 1, 2, 3, 4, 5], 16),
+            (vec![1, 2, 3, 4, 5], 18),
+            (vec![0, 1, 2, 4, 5], 17),
+            (vec![], 23),
+        ] {
+            let answer = |i: &u8| {
+                let port = nmap_core::osprobe::build::source_port(OsProbe::Seq(*i), &p);
+                let ack = p.tcp_seq_base + u32::from(*i) + 1;
+                let segment = tcp(
+                    port.expect("port"),
+                    7,
+                    ack,
+                    TH_SYN | TH_ACK,
+                    0x40 + u16::from(*i),
+                );
+                ipv4(&p, 6, 61, 50 + u16::from(*i), true, &segment)
+            };
+            let mut sender = MockSender::default();
+            // The replies come after the last `SEQ` probe has gone.
+            let source = Late {
+                frames: answered.iter().map(answer).collect(),
+                from: Instant::now() + Duration::from_millis(900),
+            };
+            let (seen, capture) =
+                scan_host(&mut sender, source, &p, false, false, &mut Pace::new(0)).await;
+            assert_eq!(sender.sent.len(), sent, "{answered:?}");
+            assert!(capture.unsent.is_empty());
+            let ports: Vec<u16> = sender
+                .sent
+                .iter()
+                .filter(|f| f[9] == 6)
+                .map(|f| u16::from_be_bytes([f[20], f[21]]) - p.tcp_port_base)
+                .collect();
+            for i in 0..NUM_SEQ_SAMPLES {
+                let again = ports.contains(&(u16::from(i) + 6));
+                assert_eq!(again, !answered.contains(&i), "OPS {i} of {answered:?}");
+            }
+            assert_eq!(
+                ports.contains(&13),
+                !answered.contains(&0),
+                "T1 of {answered:?}"
+            );
+            let test = |id| seen.fingerprint.test(id);
+            let t1 = test(TestId::T1).and_then(|t| t.get("R"));
+            assert_eq!(t1, Some(if answered.contains(&0) { "Y" } else { "N" }));
+            let window = test(TestId::Win).and_then(|t| t.get("W6"));
+            assert_eq!(window, (answered.len() == 6).then_some("45"));
+            assert_eq!(test(TestId::Ops).is_some(), answered.len() == 6);
+        }
+    }
+
+    /// Hands out its frames from a moment on.
+    struct Late {
+        frames: Vec<Vec<u8>>,
+        from: Instant,
+    }
+
+    impl PacketSource for Late {
+        fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.frames.is_empty() || Instant::now() < self.from {
+                std::thread::sleep(Duration::from_millis(5));
+                return Ok(None);
+            }
+            Ok(Some(self.frames.remove(0)))
+        }
     }
 
     /// An OS scan that nothing answers.
@@ -1283,6 +1399,19 @@ mod tests {
         let inputs = seq_inputs(&capture);
         assert_eq!(inputs.tcp_ipids, [51]);
         assert_eq!(analyze_seq(&inputs).responses, 1);
+        // It does serve for `OPS`, `WIN` and `T1`, the first to come before any other.
+        for (test, flags) in [
+            (OsProbe::Ops(0), TH_RST | TH_ACK),
+            (OsProbe::T(1), TH_RST | TH_ACK),
+            (OsProbe::Ops(1), TH_RST | TH_ACK),
+        ] {
+            let Some(ProbeReply::Tcp(t)) = capture.replies.get(&test) else {
+                panic!("{test:?}: {:?}", capture.replies.keys());
+            };
+            assert_eq!(t.flags, flags, "{test:?}");
+        }
+        assert!(!capture.replies.contains_key(&OsProbe::Ops(2)));
+        assert!(!capture.seq_served_for_ops());
     }
 
     /// The class goes by the order the replies came in, and only by those that count. A
@@ -1300,7 +1429,8 @@ mod tests {
             segment[12] = u8::try_from(segment.len() / 4).expect("small") << 4;
             let frame = ipv4(&p, 6, 61, 50 + u16::from(i), true, &segment);
             record(&mut capture, &frame, false, &p);
-            (capture.ts_class, capture.replies.len())
+            let seq = |p: &&OsProbe| matches!(p, OsProbe::Seq(_));
+            (capture.ts_class, capture.replies.keys().filter(seq).count())
         };
         let zero = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
         let seven = [1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0];

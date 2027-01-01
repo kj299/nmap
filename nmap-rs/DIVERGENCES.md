@@ -1385,11 +1385,29 @@ narrower *rendering* of the same result.
       otherwise after the first). Tests:
       `merged_tests_are_each_result_once_in_the_c_order`,
       `the_report_has_the_tests_of_every_round`.
-- [ ] `osscan-battery-always-whole` (`sys::osscan::run_round`; ports
-      `buildTUIProbeList`, `osscan2.cc:1467-1487`) — **the `OPS` six and `T1`
-      go out in every round**, where 7.94 sends them only if the `SEQ`
-      replies, which serve for them too, did not come: seven probes a round
-      more. Seen with `ipid_target.py`. Open.
+- [x] `osscan-battery-always-whole` (`sys::osscan::run_round`,
+      `sys::osscan::record`; ports `buildTUIProbeList`, `osscan2.cc:1467-1487`)
+      — **the `OPS` six and `T1` went out in every round**, where 7.94 sends
+      them only for the `SEQ` probes that had no reply: seven probes a round
+      more. A reply to a `SEQ` probe, a reset too, now serves for the `OPS`
+      and `WIN` of its number, and one to the first for `T1`; what is missing
+      when all six are answered, or a second after the last, is asked again.
+      So against a host that sends a reset before its SYN/ACK, `T1`, `OPS` and
+      `WIN` are those of the reset, as in 7.94. *Measured* the same with
+      `ipid_target.py`, in every mode, `lost`, `lost-1` and `lost-all` among
+      them.
+- [ ] `osscan-seq-wait-fixed` (`sys::osscan::SEQ_REPLY_TIMEOUT`; ports
+      `timeProbeTimeout`, `osscan2.cc:1669`) — **an unanswered `SEQ` probe is
+      waited for for a second**, 7.94's time for a host it has not measured.
+      It has mostly measured it, in the port scan, and waits less or more by
+      that; the port's OS scan is not given the time. Read, not measured.
+      Open.
+- [ ] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
+      `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ` six
+      that gets no answer is sent once; 7.94 sends it up to three times
+      more.** One lost packet is then an `R=N` in the port's fingerprint, or
+      leaves out `OPS` and `WIN`. *Measured* with `ipid_target.py` (`bad-ts`,
+      whose SYN/ACKs are not taken): four times each in 7.94. Open.
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
       `--max-os-tries`.** 7.94 sends a probe again up to that many times; the

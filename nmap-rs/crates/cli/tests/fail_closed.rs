@@ -152,15 +152,58 @@ fn a_supported_invocation_still_scans() {
     );
 }
 
-/// `-h` and `--version` short-circuit before the gate, so they keep working
-/// even though plenty of options remain unimplemented.
+/// `-h` and `--version` are answered as they are read: before an option this port
+/// does not have, but not after one, as in 7.94 (`nmap.cc:1079-1081`, `:1404-1411`).
 #[test]
-fn help_and_version_are_unaffected() {
-    for flag in ["-h", "--help", "--version"] {
-        let (stdout, _, ok) = run(&[flag]);
-        assert!(ok, "{flag} should succeed");
-        assert!(!stdout.is_empty(), "{flag} should print something");
+fn help_and_version_are_answered_in_order() {
+    for (flag, says) in [
+        ("-h", "Usage: nmap-rs"),
+        ("--help", "Usage: nmap-rs"),
+        ("--version", "nmap-rs 0."),
+        ("-V", "nmap-rs 0."),
+    ] {
+        for args in [
+            &[flag][..],
+            &[flag, "--bogus"],
+            &[flag, "-iL", "/nonexistent"],
+        ] {
+            let (stdout, stderr, ok) = run(args);
+            assert!(ok && stdout.starts_with(says), "{args:?}: {stdout}{stderr}");
+            assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        }
+        for (args, error) in [
+            (&["--bogus", flag][..], "'--bogus'"),
+            (&["--max-os-tries", "0", flag], "--max-os-tries"),
+            (&["-iL", "/nonexistent", flag], "/nonexistent"),
+        ] {
+            let (stdout, stderr, ok) = run(args);
+            assert!(!ok && stdout.is_empty(), "{args:?}: {stdout}");
+            assert!(stderr.contains(error), "{args:?}: {stderr}");
+        }
     }
+    // A warning is given on the way there.
+    let (stdout, stderr, ok) = run(&["--max-rtt-timeout", "6ms", "-V"]);
+    assert!(ok && stdout.starts_with("nmap-rs 0."), "{stdout}");
+    assert!(stderr.contains("EXTRAORDINARILY SMALL"), "{stderr}");
+    // `-v0` sends the version away with the rest of the log, and not the help.
+    assert_eq!(run(&["-v0", "-V"]), (String::new(), String::new(), true));
+    assert!(run(&["-v0", "-h"]).0.starts_with("Usage"));
+    // With nothing asked at all, the help is a failure's.
+    let (stdout, _, ok) = run(&[]);
+    assert!(!ok && stdout.starts_with("Usage"), "{stdout}");
+}
+
+/// A dash that an editor turned into another one. Read as a target, it took the
+/// option with it: the host after `\u{2013}exclude` was scanned.
+#[test]
+fn a_dash_that_is_not_one_scans_nothing() {
+    let args = ["-sL", "-n", "\u{2013}exclude", "127.0.0.2", "127.0.0.1-3"];
+    let (stdout, stderr, ok) = run(&args);
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("Unparseable option (dash, not '-') in argument 3"),
+        "{stderr}"
+    );
 }
 
 /// Two scan types the port cannot run together are refused, not one of them

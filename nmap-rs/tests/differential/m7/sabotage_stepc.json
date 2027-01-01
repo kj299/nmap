@@ -6174,5 +6174,130 @@
     "expect": [
       "script_names_and_arguments_are_bytes"
     ]
+  },
+  {
+    "name": "version and help: an earlier error is passed over",
+    "file": "crates/core/src/options.rs",
+    "old": "                if failed.is_none() {\n                    cfg.show_version",
+    "new": "                if failed.is_none() || failed.is_some() {\n                    cfg.show_version",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::version_and_help_are_read_in_order"
+    ],
+    "expect": [
+      "version_and_help_are_read_in_order"
+    ]
+  },
+  {
+    "name": "version and help: the options after are read",
+    "file": "crates/core/src/options.rs",
+    "old": "                    cfg.show_help = !cfg.show_version;\n                    return cfg;",
+    "new": "                    cfg.show_help = !cfg.show_version;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::version_and_help_are_read_in_order"
+    ],
+    "expect": [
+      "version_and_help_are_read_in_order"
+    ]
+  },
+  {
+    "name": "version and help: -ho is help",
+    "file": "crates/core/src/options.rs",
+    "old": "        !\"host-timeout\".starts_with(name)",
+    "new": "        true",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::version_help_and_targets"
+    ],
+    "expect": [
+      "version_help_and_targets"
+    ]
+  },
+  {
+    "name": "version and help: an -iL file that is missing is not an error",
+    "file": "crates/cli/src/main.rs",
+    "old": "if let Some(Err(e)) = cfg.input_file.as_deref().map(open_input_file) {",
+    "new": "if let Some(Err(e)) = cfg.input_file.as_deref().filter(|_| false).map(open_input_file) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "fail_closed",
+      "help_and_version_are_answered_in_order"
+    ],
+    "expect": [
+      "help_and_version_are_answered_in_order"
+    ]
+  },
+  {
+    "name": "version and help: no argument at all succeeds",
+    "file": "crates/cli/src/main.rs",
+    "old": "        // `nmap.cc:1885-1888`.\n        print_usage();\n        return ExitCode::FAILURE;",
+    "new": "        // `nmap.cc:1885-1888`.\n        print_usage();\n        return ExitCode::SUCCESS;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "fail_closed",
+      "help_and_version_are_answered_in_order"
+    ],
+    "expect": [
+      "help_and_version_are_answered_in_order"
+    ]
+  },
+  {
+    "name": "a changed dash: not looked for",
+    "file": "crates/core/src/options.rs",
+    "old": "args.iter().position(|a| starts_with_another_dash(a))",
+    "new": "args.iter().position(|a| starts_with_another_dash(a) && a.is_empty())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-cli",
+      "--all-features",
+      "--test",
+      "fail_closed",
+      "a_dash_that_is_not_one_scans_nothing"
+    ],
+    "expect": [
+      "a_dash_that_is_not_one_scans_nothing"
+    ]
+  },
+  {
+    "name": "a changed dash: Windows' dashes are missed",
+    "file": "crates/core/src/options.rs",
+    "old": " | '\\u{10FF96}' | '\\u{10FF97}'",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "options::tests::a_dash_that_is_not_one_is_refused"
+    ],
+    "expect": [
+      "a_dash_that_is_not_one_is_refused"
+    ]
   }
 ]

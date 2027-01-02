@@ -45,4 +45,15 @@ sig() { openssl dgst "-$1" -sign "$CERTS/$2.key" "${@:3}" "$W/msg" | od -An -v -
   echo "rsa-rsae-as-pss-pss RSA_PSS_PSS_SHA256 $(der rsa2048) $MSG $(sig sha256 rsa2048 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest) bad"
   echo "rsa-pkcs1-sha224 RSA_PKCS1_SHA224 $(der rsa2048) $MSG $(sig sha224 rsa2048) tls12"
   echo "ecdsa-p256-sha224 ECDSA_SHA224 $(der ecp256) $MSG $(sig sha224 ecp256) tls12"
+  # The rest of each curve with each hash, from SHA-224 under P-521 (the
+  # shortest for its order) to SHA-512 under P-256 (the longest).
+  for v in p256:sha384 p256:sha512 p384:sha224 p384:sha512 p521:sha224 p521:sha384; do
+    c=${v%:*} h=${v#*:}
+    case $h in
+      sha224) s=ECDSA_SHA224 ;;
+      sha384) s=ECDSA_NISTP384_SHA384 ;;
+      sha512) s=ECDSA_NISTP521_SHA512 ;;
+    esac
+    echo "ecdsa-$c-$h $s $(der "ec$c") $MSG $(sig $h "ec$c") tls12"
+  done
 } > "$HERE/vectors.txt"

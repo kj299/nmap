@@ -8978,6 +8978,15 @@ Found on the way:
 - **RUSTSEC-2026-0386** (tokio's `AsyncFd` constructors, published after
   step f1) failed `cargo deny`; tokio is updated to 1.53.3. Nothing here
   uses `AsyncFd`.
+- **RUSTSEC-2026-0662** and **RUSTSEC-2026-0620** (published after this step)
+  failed `cargo audit`; `p521` is updated to 0.14.1 (with `ecdsa` 0.17.1) and
+  `curve25519-dalek` to 4.1.4. Neither reached the port: it signs nothing with
+  P-521, and the AVX-512 code is built on nightly only. The `p521` fix did
+  change verification: `tls::sigs` left-padded a short hash to the field's 66
+  bytes, as the older `ecdsa` needed, and 0.17.1 reads 66 bytes as the
+  leftmost 521 bits, so every P-521 signature failed
+  (`signatures_verify_as_openssl_verifies_them` caught it). The hash now goes
+  in at its own length, and the vectors hold every curve with every hash.
 
 ## Milestone 6.5 step g — registration (`core::nse::runtime`, `core::nse::openssl`, `core::nse::nmaplib`, `cli`)
 

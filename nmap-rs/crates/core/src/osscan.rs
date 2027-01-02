@@ -316,6 +316,18 @@ pub fn rounds_allowed(max_tries: usize, unfit: Option<&str>) -> usize {
     }
 }
 
+/// How long the scan of a host rests after `done` rounds, before the next one
+/// (`osscan2.cc:3464-3467`): a second, so that what disturbed the last round may pass, and
+/// longer before the fourth, "just in case it matters".
+#[must_use]
+pub fn rest_after(done: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(match done {
+        0 => 0,
+        3 => 2500,
+        _ => 1000,
+    })
+}
+
 impl SubmissionInputs {
     /// Take in which ports the scan found, as the C records them (`initScanStats`,
     /// `osscan2.cc:1056-1135`) and asks after them: a TCP port 0 counts as none
@@ -964,6 +976,13 @@ mod tests {
         assert_eq!(rounds_allowed(1, Some("unfit")), 1);
         assert_eq!(rounds_allowed(8, None), 8);
         assert_eq!(rounds_allowed(5, None), 5);
+    }
+
+    /// `osscan2.cc:3464-3467`.
+    #[test]
+    fn the_rest_before_the_fourth_round_is_longer() {
+        let rests: Vec<u128> = (0..6).map(|n| rest_after(n).as_millis()).collect();
+        assert_eq!(rests, [0, 1000, 1000, 2500, 1000, 1000]);
     }
 
     /// *Measured*: with 18022 open and port 0 closed, 7.94 sent 2 rounds, "Missing a

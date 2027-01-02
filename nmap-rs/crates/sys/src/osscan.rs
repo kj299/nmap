@@ -44,7 +44,8 @@ use nmap_core::osprobe::icmpreply::U1Sent;
 use nmap_core::osprobe::seq::{analyze_seq, estimate_uptime, SeqInputs, SeqReply, TsClass, Uptime};
 use nmap_core::osprobe::tcpreply::ProbeContext;
 use nmap_core::osscan::{
-    best_round, rounds_allowed, submission_reason, HostFacts, Round, SeqReport, SubmissionInputs,
+    best_round, rest_after, rounds_allowed, submission_reason, HostFacts, Round, SeqReport,
+    SubmissionInputs,
 };
 use nmap_core::timing::{TimeoutInfo, TimingParams, TimingTemplate};
 
@@ -845,6 +846,7 @@ where
         if conclusive || rounds.len() >= rounds_allowed(rules.max_tries, unfit.as_deref()) {
             break;
         }
+        tokio::time::sleep(rest_after(rounds.len())).await;
         params = params.next_round(fresh());
     }
 
@@ -1489,7 +1491,7 @@ mod tests {
         let db = FingerPrintDb::default();
         let began = Instant::now();
         let r = scan_host_rounds(&mut sender, silent, params(), numbers, &db, &rules, None).await;
-        // Some 2.5 s a round, or else more than ten.
+        // Some 3.5 s a round with its rest, or else more than ten.
         let rounds = u32::try_from(r.rounds.len()).expect("a few");
         assert!(began.elapsed() < Duration::from_secs(7).saturating_mul(rounds));
         assert_eq!(sender.sent.len(), r.rounds.len().saturating_mul(SILENT));
@@ -1718,7 +1720,8 @@ mod tests {
         let mut p = params();
         p.open_tcp_port = None;
         p.closed_tcp_port = None;
-        let delay = Duration::from_millis(500);
+        // Longer than the scan rests between the rounds.
+        let delay = Duration::from_millis(1100);
         let rules = OsScanRules {
             max_tries: 2,
             submission: SubmissionInputs {
@@ -1740,6 +1743,40 @@ mod tests {
         assert!(sender.left[0].duration_since(began) >= delay);
         let gaps = sender.gaps();
         assert!(gaps.iter().all(|g| *g >= delay), "{gaps:?}");
+    }
+
+    /// The scan rests before every round but the first, and longest before the fourth.
+    #[tokio::test]
+    async fn the_scan_rests_between_rounds() {
+        // Three probes a round, and fit for every round as far as the caller knows.
+        let mut p = params();
+        p.open_tcp_port = None;
+        p.closed_tcp_port = None;
+        let rules = OsScanRules {
+            max_tries: 4,
+            submission: SubmissionInputs {
+                timing_level: 3,
+                have_open_tcp_port: true,
+                have_closed_tcp_port: true,
+                have_closed_udp_port: true,
+                ..SubmissionInputs::default()
+            },
+            timing: TimingParams::default(),
+            rtt: None,
+            host: HostFacts::default(),
+            ttl: None,
+            source: None,
+        };
+        let mut sender = Timed::default();
+        let db = FingerPrintDb::default();
+        let began = Instant::now();
+        scan_host_rounds(&mut sender, |_| Ok(Ended), p, numbers, &db, &rules, None).await;
+        assert_eq!(sender.left.len(), 12);
+        assert!(sender.left[0].duration_since(began) < Duration::from_secs(1));
+        let gaps = sender.gaps();
+        for (after, rest) in [(2, 1000), (5, 1000), (8, 2500)] {
+            assert!(gaps[after] >= Duration::from_millis(rest), "{gaps:?}");
+        }
     }
 
     /// 7.94 reports the last round's sequence facts, though the fingerprint may be another

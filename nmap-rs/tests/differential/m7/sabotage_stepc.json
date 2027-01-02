@@ -5296,7 +5296,7 @@
     "name": "osscan-delay: each round starts a new count of the gap",
     "file": "crates/sys/src/osscan.rs",
     "old": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n",
-    "new": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n        pace.last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or(pace.last_sent);\n",
+    "new": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n        pace.last_sent = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or(pace.last_sent);\n",
     "cmd": [
       "cargo",
       "test",
@@ -8083,6 +8083,60 @@
     ],
     "expect": [
       "osscan::tests::one_try_is_one_round_even_when_unfit"
+    ]
+  },
+  {
+    "name": "OS rest: none is taken",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        tokio::time::sleep(rest_after(rounds.len())).await;\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_scan_rests_between_rounds"
+    ],
+    "expect": [
+      "osscan::tests::the_scan_rests_between_rounds"
+    ]
+  },
+  {
+    "name": "OS rest: the fourth round is like the others",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "rest_after(rounds.len())",
+    "new": "rest_after(1)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_scan_rests_between_rounds"
+    ],
+    "expect": [
+      "osscan::tests::the_scan_rests_between_rounds"
+    ]
+  },
+  {
+    "name": "OS rest: the longer one comes a round late",
+    "file": "crates/core/src/osscan.rs",
+    "old": "        3 => 2500,",
+    "new": "        4 => 2500,",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_rest_before_the_fourth_round_is_longer"
+    ],
+    "expect": [
+      "osscan::tests::the_rest_before_the_fourth_round_is_longer"
     ]
   }
 ]

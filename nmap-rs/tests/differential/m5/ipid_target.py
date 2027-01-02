@@ -44,7 +44,7 @@ The probes of both tools are compared too: the order in which each kind is first
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs; which of
 the SYN ones were sent, by their number (0-5 `SEQ`, 6-11 `OPS`, 13 `T1`); how often each
 probe was sent; the tests that come of them; and how long the run takes, give or take
-half a second, if it is one round.
+half a second.
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
@@ -265,8 +265,7 @@ def scan(binary, mode, data):
     xml = re.search(r'<osfingerprint fingerprint="([^"]*)"', out)
     first = list(dict.fromkeys(target.kinds))
     return {
-        # The port does not rest between rounds (`osscan-no-rest-between-rounds`).
-        **({"seconds": took} if mode not in ("half-open", "changed") else {}),
+        "seconds": took,
         "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
         "TS": attrs.get("TS"),
         "uptime": "<uptime " in out,

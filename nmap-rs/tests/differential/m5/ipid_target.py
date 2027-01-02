@@ -17,12 +17,19 @@ namespace of its own with no other interface up, so nothing can leave the machin
   bad-ts   as shared, and the SYN/ACKs to OS probes have a timestamp of a wrong length
   reset    as shared, and a reset goes ahead of each SYN/ACK to a SEQ or OPS probe
   ttl      as shared, and the tools are given `--ttl 99`
+  lost     as shared, but the third SEQ probe gets no answer
+  lost-1   as shared, but the first gets none, which serves for T1
+  lost-all as shared, but none of the six gets one
+  late     as shared, but the answers to SYN probes take 0.3 s, and the tools are
+           given `--min-rtt-timeout 1s`
   changed  as shared, for three rounds, and after the first the windows of the answers to
            ECN and from the closed port are others: the fingerprint has the tests of all
            rounds (in the text and in the XML)
 
 The probes of both tools are compared too: the order in which each kind is first sent
-(`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs.
+(`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs; which of
+the SYN ones were sent, by their number (0-5 `SEQ`, 6-11 `OPS`, 13 `T1`); and the tests
+that come of them.
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
@@ -65,6 +72,7 @@ class Target(threading.Thread):
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
         self.answered, self.half_open, self.wire, self.heads, self.udp, self.ecn = 0, {}, [], [], [], 0
+        self.syns = []
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -103,6 +111,11 @@ class Target(threading.Thread):
             # A probe of the port scan has an MSS option at most.
             if len(opts) > 4:
                 self.kinds.append("ECN" if flags & 0xC0 else "SF" if flags & 1 else "SYN")
+                if not flags & 0xC1:
+                    self.syns.append(sport)
+                    lost = {"lost": [2], "lost-1": [0], "lost-all": range(6)}.get(self.mode, [])
+                    if sport - self.syns[0] in lost:
+                        return
             self.isn += 6400
             # 40 Hz: a slower clock, read every 100 ms, can come out as either of two values.
             ticks = int((time.time() - self.began) * 40) + 5000
@@ -137,7 +150,9 @@ class Target(threading.Thread):
             reply = (0, seq + (flags >> 1 & 1) + (flags & 1), 0x14, self.closed_window(), b"")
         elif opts:
             self.kinds.append("T-open")
-        if reply:
+        if reply and self.mode == "late" and len(opts) > 4 and dport == OPEN and not flags & 0xC1:
+            threading.Timer(0.3, self.reply, (ip, dport, sport, *reply)).start()
+        elif reply:
             self.reply(ip, dport, sport, *reply)
 
     def closed_window(self):
@@ -181,7 +196,7 @@ def scan(binary, mode, data):
     target.start()
     normal = os.path.join(data, os.path.basename(binary))
     cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", {"half-open": "2", "changed": "3"}.get(mode, "1"), "-oX", "-", "-oN", normal, TARGET]
-    cmd[1:1] = ["--ttl", "99"] if mode == "ttl" else []
+    cmd[1:1] = {"ttl": ["--ttl", "99"], "late": ["--min-rtt-timeout", "1s"]}.get(mode, [])
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
     target.stop = True
     target.join()
@@ -203,6 +218,8 @@ def scan(binary, mode, data):
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
+        "SYN probes": syn_probes(target.syns, mode) if mode not in ("half-open", "changed") else len(target.syns),
+        "OPS WIN T1": re.findall(r"(?:OPS|WIN|T1)\([^)]*\)", joined) if mode != "half-open" else "not compared",
         "line breaks in the XML fingerprint": bool(re.search(r'<osfingerprint [^>]*\n', run.stdout)),
         "TTLs": ttls([h[0] for h in target.heads]),
         "a new IP ID for each probe": len({h[1] for h in target.heads}) > len(target.heads) // 2,
@@ -210,6 +227,14 @@ def scan(binary, mode, data):
         **({"merged text": merged(open(normal).read()) or sys.exit("no fingerprint in the text"), "merged XML": merged(xml[1]) if xml else None} if mode == "changed" else {}),
         **(rounds(target.wire, out) if mode == "half-open" else {}),
     }, (target.kinds, "TTL, IP ID", [(h[0], h[1].hex()) for h in target.heads]), run.stderr
+
+
+def syn_probes(ports, mode):
+    """The numbers of the SYN probes sent, in their order."""
+    sent = [p - ports[0] for p in ports]
+    # Here none is answered. 7.94 sends each up to three times more, and the port does not
+    # (`osscan-probes-not-sent-again`).
+    return list(dict.fromkeys(sent)) if mode == "bad-ts" else sent
 
 
 def ttls(seen):
@@ -232,7 +257,7 @@ def rounds(wire, out):
         "U1 ports": len({w[1] for w in wire if w[0] == "U1"}),
         "echo IDs": len({w[1] for w in wire if w[0] == "IE"}),
         "U1 TTL in range": all(w[2] for w in wire if w[0] == "U1"),
-        "last round's ISNs are new": isns and int(isns[1].split(",")[0], 16) > 0x10000000 + 6400 * 16,
+        "last round's ISNs are new": isns and int(isns[1].split(",")[0], 16) > 0x10000000 + 6400 * 8,
         "answers with old numbers": sum(w[0] == "old answer" for w in wire),
     }
 
@@ -256,7 +281,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "changed"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "changed"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:

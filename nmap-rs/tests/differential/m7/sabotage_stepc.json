@@ -7193,5 +7193,131 @@
     "expect": [
       "route::tests::a_loopback_source_is_the_first_address_of_the_targets_subnet"
     ]
+  },
+  {
+    "name": "OS battery: what the SEQ replies served for is sent all the same",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        if served.contains(&probe) {",
+    "new": "        if false && served.contains(&probe) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ],
+    "expect": [
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ]
+  },
+  {
+    "name": "OS battery: the SEQ replies are not waited for",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "                while !out.seq_served_for_ops() {",
+    "new": "                while false && !out.seq_served_for_ops() {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ],
+    "expect": [
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ]
+  },
+  {
+    "name": "OS battery: a reply to the first SEQ probe does not serve for T1",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "(i == 0).then_some(OsProbe::T(1))",
+    "new": "(i == 9).then_some(OsProbe::T(1))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ],
+    "expect": [
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ]
+  },
+  {
+    "name": "OS battery: any SEQ reply serves for T1",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "(i == 0).then_some(OsProbe::T(1))",
+    "new": "(i < 9).then_some(OsProbe::T(1))",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ],
+    "expect": [
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ]
+  },
+  {
+    "name": "OS battery: a later reply replaces the one that served",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "            out.replies.entry(test).or_insert_with(|| reply.clone());",
+    "new": "            out.replies.insert(test, reply.clone());",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_reset_does_not_answer_a_seq_probe"
+    ],
+    "expect": [
+      "osscan::tests::a_reset_does_not_answer_a_seq_probe"
+    ]
+  },
+  {
+    "name": "OS battery: the wait ends with the first SEQ reply",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "(0..NUM_SEQ_SAMPLES).all(|i| self",
+    "new": "(0..NUM_SEQ_SAMPLES).any(|i| self",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ],
+    "expect": [
+      "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
+    ]
+  },
+  {
+    "name": "OS battery: a scan delay does not lengthen the wait for SEQ replies",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        SEQ_REPLY_TIMEOUT.max(Duration::from_millis(self.scan_delay_ms))",
+    "new": "        SEQ_REPLY_TIMEOUT",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+    ],
+    "expect": [
+      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+    ]
   }
 ]

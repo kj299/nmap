@@ -318,9 +318,10 @@ fn os_detection_probes_come_from_the_source_address() {
             echoes += 1;
         }
     }
-    // Two of the port scan's, and the battery's twenty, one and two.
+    // Two of the port scan's, and the battery's: thirteen, one and two. `OPS` and `T1`
+    // would be seven more, and the `SEQ` replies serve for them. One may come twice.
     assert!(
-        tcp >= 22 && udp == 1 && echoes == 2,
+        (15..=16).contains(&tcp) && udp == 1 && echoes == 2,
         "{tcp} TCP, {udp} UDP, {echoes} echoes"
     );
 }

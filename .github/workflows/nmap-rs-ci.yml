@@ -516,8 +516,9 @@ jobs:
       # name and by category) and records what oracle/m63_probe.nse printed;
       # the test runs the same probe through the port and requires the same
       # output and log lines. Regenerated live here; the ordinary test job runs
-      # against the committed golden.
-      - run: sudo python3 tests/differential/m6/oracle/gen_m63_nmap.py "$RUNNER_TEMP"
+      # against the committed golden. REQUIRE_IPV6 makes a runner without IPv6
+      # fail, not skip that scenario.
+      - run: sudo REQUIRE_IPV6=1 python3 tests/differential/m6/oracle/gen_m63_nmap.py "$RUNNER_TEMP"
       - run: M63_GOLDEN="$RUNNER_TEMP/m63_nmap_golden.txt" cargo test -p nmap-core --test nmaplib_differential
       # M6.4c1: nmap itself, over this repository's nselib/, requires every
       # library and runs every unit-test suite (two probe scripts, prerules,

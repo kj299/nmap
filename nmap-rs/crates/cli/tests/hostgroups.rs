@@ -526,10 +526,38 @@ fn has_ipv6_default_route() -> Option<bool> {
             .exists()
             .then_some(false);
     };
-    Some(table.lines().any(|l| {
-        let mut f = l.split_whitespace();
-        f.next() == Some("00000000000000000000000000000000") && f.next() == Some("00")
-    }))
+    Some(lists_a_default_route(&table))
+}
+
+/// Whether `table`, in `/proc/net/ipv6_route`'s format, holds a default route
+/// that leads somewhere. Linux with IPv6 on and no default route lists `::/0`
+/// all the same, as a reject entry on `lo`; that one is not a route.
+fn lists_a_default_route(table: &str) -> bool {
+    const RTF_REJECT: u32 = 0x0200;
+    table.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.len() >= 10
+            && f[0].bytes().all(|b| b == b'0')
+            && f[1] == "00"
+            && u32::from_str_radix(f[8], 16).is_ok_and(|flags| flags & RTF_REJECT == 0)
+    })
+}
+
+/// The kernel's own lines, from Linux 6.8 without and with a default route.
+#[test]
+fn a_reject_entry_is_no_default_route() {
+    let zero = "0".repeat(32);
+    let without = format!(
+        "fe80{:028} 40 {zero} 00 {zero} 00000100 00000001 00000000 00000001     eth0\n\
+         {zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200       lo\n",
+        0
+    );
+    assert!(!lists_a_default_route(&without));
+    let with = format!(
+        "{without}{zero} 00 {zero} 00 fd00{:027}1 00000400 00000001 00000000 00000003     eth0\n",
+        0
+    );
+    assert!(lists_a_default_route(&with));
 }
 
 /// In a routed run, a target with no route groups with the other unroutable

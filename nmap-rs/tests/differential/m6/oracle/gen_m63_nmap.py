@@ -108,7 +108,8 @@ def have_ipv6():
 
 
 # A host without IPv6 loopback (some containers) skips the `ipv6` scenario;
-# CI's runners have it, and CI regenerates the golden before testing.
+# REQUIRE_IPV6=1 makes that a failure instead (CI sets it), since the golden
+# then written lacks the scenario and the test that reads it still passes.
 HAVE_IPV6 = have_ipv6()
 
 TCP_PORTS = "1,7,%d-%d" % (TCP_OPEN_BANNER, TCP_CLOSED)
@@ -190,6 +191,8 @@ def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."
     if os.geteuid() != 0:
         raise SystemExit("run as root: the UDP and IPv6 scenarios need raw sockets")
+    if os.environ.get("REQUIRE_IPV6") == "1" and not HAVE_IPV6:
+        raise SystemExit("REQUIRE_IPV6 is set, but there is no IPv6 loopback here")
     stop = threading.Event()
     socks = fixtures(stop)
     work = tempfile.mkdtemp()

@@ -20,7 +20,7 @@
 //! The caller (the `sys` driver) owns the clock and feeds elapsed times in as
 //! plain integers; this module never blocks or reaches for I/O.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::congestion::{PerfVars, TimingVals};
 use crate::model::{PortState, Protocol};
@@ -306,14 +306,19 @@ pub struct HostScheduler {
     /// rate-limit wait, as in 7.94 (`sendNextRetryStackProbe`, `:2212-2230`).
     retry_stack: Vec<Probe>,
     /// Timed-out probes at the try limit, waiting to learn whether it rises
-    /// (`probe_bench`). Marked `true` once benched: a probe at the limit
-    /// is benched as it times out, so only one under it when it timed out
-    /// goes to `retransmit`. (7.94 benches a raw probe only once it has
-    /// expired, up to 10 s later: `scan-engine-bench-expire-time`.)
+    /// (`probe_bench`). Marked `true` once benched, when it has expired
+    /// ([`on_expired`](Self::on_expired)): one the limit rises for before then
+    /// goes to `retransmit`.
     bench: Vec<(Probe, bool)>,
-    /// Ports given up on since the driver last asked: resolved with no
-    /// answer, their scan's default state theirs.
-    given_up: Vec<u16>,
+    /// The last tries given up on since the driver last asked. A port with no
+    /// answer to any other is resolved so, its scan's default state its own.
+    given_up: Vec<Probe>,
+    /// The ports answered or given up on, each counted once in `resolved`:
+    /// two tries of one may both be answered, the first late.
+    settled: HashSet<u16>,
+    /// Whether the driver keeps timed-out probes for late answers, and so says
+    /// when the bench is gone through ([`review_bench`](Self::review_bench)).
+    late_answers: bool,
     /// Probes currently in flight (`num_probes_active`).
     active: u32,
     /// Ports that reached a definitive outcome (a reply, or exhausted retries).
@@ -405,7 +410,10 @@ impl HostScheduler {
         let to = TimeoutInfo::new(&params);
         // At least one attempt; `max_retransmissions` additional tries.
         let max_tries = params.max_retransmissions.saturating_add(1);
-        let total = u32::try_from(ports.len()).unwrap_or(u32::MAX);
+        // A port given twice is one port: it is done with once.
+        let mut seen = HashSet::new();
+        let fresh: VecDeque<u16> = ports.iter().copied().filter(|p| seen.insert(*p)).collect();
+        let total = u32::try_from(fresh.len()).unwrap_or(u32::MAX);
         let delay_ms = params.scan_delay_ms.max(0);
         let max_delay_ms = params.max_tcp_scan_delay_ms;
         HostScheduler {
@@ -416,11 +424,13 @@ impl HostScheduler {
             max_tries,
             max_successful_tryno: 0,
             last_drop_us: None,
-            fresh: ports.iter().copied().collect(),
+            fresh,
             retransmit: VecDeque::new(),
             retry_stack: Vec::new(),
             bench: Vec::new(),
             given_up: Vec::new(),
+            settled: HashSet::new(),
+            late_answers: false,
             active: 0,
             resolved: 0,
             total,
@@ -454,6 +464,16 @@ impl HostScheduler {
             Protocol::Udp => self.params.max_udp_scan_delay_ms,
             Protocol::Sctp => self.params.max_sctp_scan_delay_ms,
         };
+        self
+    }
+
+    /// This host, for a driver that takes answers to timed-out probes: a raw
+    /// scan's. A try is given up no sooner than
+    /// [`review_bench`](Self::review_bench), so that the answers that come in the
+    /// wait before it count.
+    #[must_use]
+    pub fn with_late_answers(mut self) -> Self {
+        self.late_answers = true;
         self
     }
 
@@ -664,6 +684,12 @@ impl HostScheduler {
     pub fn on_ping_reply(&mut self, rtt_us: i64, sent_us: i64, now_us: i64) {
         debug_assert!(self.active > 0, "ping reply with no probe in flight");
         self.active = self.active.saturating_sub(1);
+        self.on_late_ping_reply(rtt_us, sent_us, now_us);
+    }
+
+    /// As [`on_ping_reply`](Self::on_ping_reply), for a ping that had timed
+    /// out, and left the window then.
+    pub fn on_late_ping_reply(&mut self, rtt_us: i64, sent_us: i64, now_us: i64) {
         self.to.adjust(rtt_us, &self.params);
         self.lastrcvd_us = now_us;
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
@@ -793,6 +819,32 @@ impl HostScheduler {
         // (`:2200`).
         let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
+        self.answered(probe, rtt_us, sent_us, now_us, in_flight);
+    }
+
+    /// As [`on_reply`](Self::on_reply), for a probe already timed out, which
+    /// 7.94 keeps in case its answer does come (`markProbeTimedout`,
+    /// `scan_engine.cc:1672-1684`): it left the window then, and is not to be
+    /// tried again now (`destroyOutstandingProbe`, `:1562-1565`). Another try
+    /// of the port already sent stays in flight.
+    pub fn on_late_reply(&mut self, probe: Probe, rtt_us: i64, sent_us: i64, now_us: i64) {
+        self.call_off(probe);
+        self.answered(probe, rtt_us, sent_us, now_us, self.active);
+    }
+
+    /// Take `probe`, timed out and now answered, from those waiting for
+    /// another try.
+    fn call_off(&mut self, probe: Probe) {
+        let next = Probe {
+            port: probe.port,
+            tryno: probe.tryno.saturating_add(1),
+        };
+        self.retransmit.retain(|p| *p != next);
+        self.bench.retain(|(p, _)| *p != probe);
+    }
+
+    /// What an answer does, `in_flight` probes being so as it came.
+    fn answered(&mut self, probe: Probe, rtt_us: i64, sent_us: i64, now_us: i64, in_flight: u32) {
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         if probe.tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
@@ -811,8 +863,15 @@ impl HostScheduler {
                 self.boost_delay(now_us);
             }
         }
-        self.resolved = self.resolved.saturating_add(1);
+        self.resolve(probe.port);
         self.settle();
+    }
+
+    /// Count `port` as done with, once.
+    fn resolve(&mut self, port: u16) {
+        if self.settled.insert(port) {
+            self.resolved = self.resolved.saturating_add(1);
+        }
     }
 
     /// Whether an answer in `state` to try `tryno` adjusts timing, or is
@@ -842,12 +901,23 @@ impl HostScheduler {
     /// toward the window's growth scale or raise the try limit: 7.94 does
     /// both only in the branch it skips here (`scan_engine.cc:1612-1616`,
     /// `:2154-2160`).
-    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {
+    pub fn on_reply_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {
         debug_assert!(self.active > 0, "reply with no probe in flight");
         self.active = self.active.saturating_sub(1);
+        self.answered_untimed(probe, rtt_us, now_us);
+    }
+
+    /// As [`on_reply_untimed`](Self::on_reply_untimed), for a probe already
+    /// timed out ([`on_late_reply`](Self::on_late_reply)).
+    pub fn on_late_reply_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {
+        self.call_off(probe);
+        self.answered_untimed(probe, rtt_us, now_us);
+    }
+
+    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {
         self.to.adjust(rtt_us, &self.params);
         self.lastrcvd_us = now_us;
-        self.resolved = self.resolved.saturating_add(1);
+        self.resolve(probe.port);
         self.settle();
     }
 
@@ -857,14 +927,32 @@ impl HostScheduler {
     /// silent probe, only for an answered retransmission (`:1618-1633`).
     /// The port is tried again if its try number is under the limit
     /// ([`allowed_tryno`](Self::allowed_tryno)); otherwise it waits on the
-    /// bench until the limit rises or is known never to.
-    pub fn on_timeout(&mut self, probe: Probe) {
+    /// bench until the limit rises or is known never to. An answer may yet
+    /// come ([`on_late_reply`](Self::on_late_reply)) until the driver says it
+    /// has expired ([`on_expired`](Self::on_expired)).
+    pub fn on_timeout_awaited(&mut self, probe: Probe) {
         debug_assert!(self.active > 0, "timeout with no probe in flight");
         self.active = self.active.saturating_sub(1);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         self.bench.push((probe, false));
         self.settle();
+    }
+
+    /// As [`on_timeout_awaited`](Self::on_timeout_awaited), for a probe that
+    /// expires as it times out, as a connect does: its socket is closed, and no
+    /// answer can come (`probeExpireTime`, `scan_engine.cc:527-529`).
+    pub fn on_timeout(&mut self, probe: Probe) {
+        self.on_timeout_awaited(probe);
+        self.on_expired(probe);
+    }
+
+    /// Record that no answer to `probe`, timed out, is waited for any more
+    /// (`probeExpireTime`, `scan_engine.cc:2671-2677`): at the try limit, it is
+    /// benched. Whether it was: one still to be sent again is kept until it is.
+    pub fn on_expired(&mut self, probe: Probe) -> bool {
+        let held = self.bench.iter_mut().find(|(p, held)| !held && *p == probe);
+        held.map(|b| b.1 = true).is_some()
     }
 
     /// The highest try number a probe may be sent with
@@ -882,50 +970,78 @@ impl HostScheduler {
     }
 
     /// The bench's fate, as `processData` decides it each pass
-    /// (`scan_engine.cc:2607-2680`): a probe under the try limit goes back
-    /// for another try (`retransmitBench`); one at it is given up once the
-    /// limit can rise no further (`dismissBench`) — at the cap, or with
-    /// nothing in flight or left to send that could raise it.
+    /// (`scan_engine.cc:2607-2680`), before it times out any more: a probe
+    /// under the try limit goes back for another try (`retransmitBench`); one
+    /// at it is given up once the limit can rise no further (`dismissBench`) —
+    /// at the cap, or with nothing in flight or left to send that could raise
+    /// it.
+    pub fn review_bench(&mut self) {
+        self.sort_bench(true);
+    }
+
+    /// Whether [`review_bench`](Self::review_bench) has a try to give up, for
+    /// which 7.94 waits only to look for answers already in: to its `sendOK`
+    /// the try is still one to send (`scan_engine.cc:584-589`).
+    /// `forced` as in [`ready_to_send`](Self::ready_to_send).
+    pub fn ready_to_give_up(&self, now_us: i64, forced: bool, group: &GroupScheduler) -> bool {
+        if self.bench.is_empty() || self.limit_may_rise() {
+            return false;
+        }
+        if let Some(until) = self.rld_until_us.filter(|_| !forced) {
+            return now_us >= until;
+        }
+        forced || !self.delay_holds(now_us) && self.send_cwnd(group) >= f64::from(self.active) + 0.5
+    }
+
+    /// Whether the try limit may still rise (`allowedTryno`'s `mayincrease`,
+    /// `scan_engine.cc:692-712`).
+    fn limit_may_rise(&self) -> bool {
+        !self.allowed_tryno().1 && (self.active > 0 || self.has_work())
+    }
+
+    /// After an answer or a timeout: what it means for the bench.
     fn settle(&mut self) {
+        self.sort_bench(!self.late_answers);
+    }
+
+    /// Go through the bench. Unless `all`, only the probes not yet benched are
+    /// sent back, and none is given up.
+    fn sort_bench(&mut self, all: bool) {
         if self.bench.is_empty() {
             return;
         }
-        let (maxval, capped) = self.allowed_tryno();
+        let (maxval, _) = self.allowed_tryno();
         let mut waiting = Vec::new();
         for (p, held) in std::mem::take(&mut self.bench) {
-            if p.tryno < maxval {
-                // A timeout under the limit is retransmitted
-                // (`doAnyOutstandingRetransmits`); a benched one goes back by
-                // the retry stack (`retransmitBench`).
-                if held {
-                    self.retry_stack.push(Probe {
-                        port: p.port,
-                        tryno: p.tryno.saturating_add(1),
-                    });
-                } else {
-                    self.retransmit.push_back(Probe {
-                        port: p.port,
-                        tryno: p.tryno.saturating_add(1),
-                    });
-                }
+            let next = Probe {
+                port: p.port,
+                tryno: p.tryno.saturating_add(1),
+            };
+            if p.tryno >= maxval || (held && !all) {
+                waiting.push((p, held));
+            } else if held {
+                // A benched one goes back by the retry stack
+                // (`retransmitBench`).
+                self.retry_stack.push(next);
             } else {
-                waiting.push((p, true));
+                // A timeout under the limit is retransmitted
+                // (`doAnyOutstandingRetransmits`).
+                self.retransmit.push_back(next);
             }
         }
-        let may_increase = !capped && (self.active > 0 || self.has_work());
-        if may_increase {
+        if !all || self.limit_may_rise() {
             self.bench = waiting;
         } else {
             for (p, _) in waiting {
-                self.resolved = self.resolved.saturating_add(1);
-                self.given_up.push(p.port);
+                self.resolve(p.port);
+                self.given_up.push(p);
             }
         }
     }
 
-    /// The ports given up on since the last call, each resolved with no
-    /// answer: the driver gives them its scan's default state.
-    pub fn take_given_up(&mut self) -> Vec<u16> {
+    /// The last tries given up on since the last call: the driver gives each
+    /// port that has had no answer its scan's default state.
+    pub fn take_given_up(&mut self) -> Vec<Probe> {
         std::mem::take(&mut self.given_up)
     }
 
@@ -1141,10 +1257,19 @@ impl GroupScheduler {
     /// **gently** (`drop_group`, `cwnd /= 2`) if it answered a retransmission
     /// sent since the last drop; and grow it (`scan_engine.cc:1612-1640`).
     pub fn on_reply(&mut self, tryno: u32, rtt_us: i64, sent_us: i64, now_us: i64) {
-        self.to.adjust(rtt_us, &self.params);
-        self.lastrcvd_us = now_us;
         let in_flight = self.active;
         self.active = self.active.saturating_sub(1);
+        self.answered(tryno, rtt_us, sent_us, now_us, in_flight);
+    }
+
+    /// As [`on_reply`](Self::on_reply), for a probe already timed out, its
+    /// slot freed then (`HostScheduler::on_late_reply`).
+    pub fn on_late_reply(&mut self, tryno: u32, rtt_us: i64, sent_us: i64, now_us: i64) {
+        self.answered(tryno, rtt_us, sent_us, now_us, self.active);
+    }
+
+    fn answered(&mut self, tryno: u32, rtt_us: i64, sent_us: i64, now_us: i64, in_flight: u32) {
+        self.on_late_reply_untimed(rtt_us, now_us);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         if tryno > 0 && self.last_drop_us.is_none_or(|d| sent_us > d) {
@@ -1159,9 +1284,15 @@ impl GroupScheduler {
     /// window: an ICMP error answering a retransmission
     /// (`HostScheduler::on_reply_untimed`).
     pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {
+        self.active = self.active.saturating_sub(1);
+        self.on_late_reply_untimed(rtt_us, now_us);
+    }
+
+    /// As [`on_reply_untimed`](Self::on_reply_untimed), for a probe already
+    /// timed out.
+    pub fn on_late_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {
         self.to.adjust(rtt_us, &self.params);
         self.lastrcvd_us = now_us;
-        self.active = self.active.saturating_sub(1);
     }
 
     /// A probe in the group timed out: free the slot and count the reply
@@ -1178,9 +1309,14 @@ impl GroupScheduler {
     /// folds into the group's estimate, and the window grows as three
     /// answers would (`ping_magnifier`, `:1610`).
     pub fn on_ping_reply(&mut self, rtt_us: i64, now_us: i64) {
-        self.to.adjust(rtt_us, &self.params);
-        self.lastrcvd_us = now_us;
         self.active = self.active.saturating_sub(1);
+        self.on_late_ping_reply(rtt_us, now_us);
+    }
+
+    /// As [`on_ping_reply`](Self::on_ping_reply), for a ping already timed
+    /// out.
+    pub fn on_late_ping_reply(&mut self, rtt_us: i64, now_us: i64) {
+        self.on_late_reply_untimed(rtt_us, now_us);
         self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);
         self.timing.num_updates = self.timing.num_updates.saturating_add(1);
         self.timing.ack(&self.perf, PING_MAGNIFIER);
@@ -1464,6 +1600,158 @@ mod tests {
         assert_eq!(s.resolved(), 1);
     }
 
+    /// The ports given up on since the last call.
+    fn given_up(s: &mut HostScheduler) -> Vec<u16> {
+        s.take_given_up().iter().map(|p| p.port).collect()
+    }
+
+    /// A probe answered after it timed out is not sent again, takes no place in
+    /// the window, and its time is learnt: the next is waited for that long
+    /// (`scan_engine.cc:1562-1565`, `:1591-1601`).
+    #[test]
+    fn a_late_answer_calls_off_the_next_try_and_teaches_the_timeout() {
+        let g = GroupScheduler::new(TimingTemplate::Aggressive, 0, 0);
+        for timed in [true, false] {
+            let mut s = HostScheduler::new(&[1, 2], TimingTemplate::Aggressive);
+            let a = s.next_probe(0, &g).expect("a probe");
+            let b = s.next_probe(0, &g).expect("another");
+            assert_eq!(s.probe_timeout_us(&g), 500_000);
+            s.on_timeout_awaited(a);
+            assert_eq!(s.in_flight(), 1);
+            if timed {
+                s.on_late_reply(a, 600_000, 0, 600_000);
+            } else {
+                s.on_late_reply_untimed(a, 600_000, 600_000);
+            }
+            assert_eq!((s.in_flight(), s.resolved()), (1, 1), "b is still out");
+            assert!(s.probe_timeout_us(&g) > 600_000);
+            s.on_reply(b, 600_000, 0, 600_000);
+            assert!(s.is_done(), "nothing of a is left to send");
+            assert!(s.take_given_up().is_empty());
+        }
+    }
+
+    /// An answer to a try already sent again: the later one stays out, and its
+    /// answer counts the port no second time. Nor does giving the later up.
+    #[test]
+    fn two_answered_tries_are_one_port() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        for answered in [true, false] {
+            let mut s = HostScheduler::new(&[1], TimingTemplate::Normal).with_late_answers();
+            let p = s.next_probe(0, &g).expect("a probe");
+            s.on_timeout_awaited(p);
+            let again = s.next_probe(1_000_000, &g).expect("its next try");
+            s.on_late_reply(p, 1_100_000, 0, 1_100_000);
+            assert_eq!((s.in_flight(), s.resolved()), (1, 1));
+            assert!(!s.is_done(), "7.94 waits for the later try");
+            if answered {
+                s.on_reply(again, 1_100_000, 1_000_000, 2_100_000);
+            } else {
+                s.on_timeout_awaited(again);
+                assert!(!s.is_done(), "given up when the bench is gone through");
+                assert!(s.ready_to_give_up(2_000_000, false, &g));
+                s.review_bench();
+                assert!(!s.ready_to_give_up(2_000_000, false, &g));
+            }
+            assert_eq!(s.resolved(), 1);
+            assert!(s.is_done());
+        }
+    }
+
+    /// A probe at the try limit is benched once it has expired. If the limit
+    /// rises before that it is sent again as any timed-out probe, and after it by
+    /// the retry stack (`scan_engine.cc:2671-2677`, `:1933-1945`); and a late
+    /// answer takes it off the bench.
+    #[test]
+    fn a_probe_is_benched_when_it_expires() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        for expired in [false, true] {
+            let mut s = HostScheduler::new(&[1, 2, 3], TimingTemplate::Normal).with_late_answers();
+            let first: Vec<Probe> = (0..3).filter_map(|_| s.next_probe(0, &g)).collect();
+            first.iter().for_each(|p| s.on_timeout_awaited(*p));
+            assert!(!s.on_expired(first[0]), "still to be sent again");
+            assert_eq!(s.next_probe(1_000_000, &g), None, "the rate-limit wait");
+            let again: Vec<Probe> = (0..3).filter_map(|_| s.next_probe(2_000_000, &g)).collect();
+            assert_eq!(again.len(), 3);
+            s.on_timeout_awaited(again[0]);
+            s.on_timeout_awaited(again[1]);
+            s.review_bench();
+            assert!(!s.ready_to_give_up(2_000_000, false, &g));
+            assert!(
+                s.take_given_up().is_empty(),
+                "the third may raise the limit"
+            );
+            s.on_late_reply_untimed(again[1], 1_000, 2_001_000);
+            if expired {
+                assert!(s.on_expired(again[0]));
+                assert!(!s.on_expired(again[0]), "once");
+            }
+            s.on_reply(again[2], 1_000, 2_000_000, 2_001_000);
+            s.review_bench();
+            let third = Probe {
+                port: again[0].port,
+                tryno: 2,
+            };
+            assert_eq!(s.retry_stack, if expired { vec![third] } else { vec![] });
+            assert_eq!(s.retransmit.len(), usize::from(!expired));
+        }
+    }
+
+    /// A port given twice is scanned once, and the scan ends.
+    #[test]
+    fn a_port_given_twice_is_scanned_once() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let mut s = HostScheduler::new(&[80, 81, 80], TimingTemplate::Normal);
+        for port in [80, 81] {
+            let p = s.next_probe(0, &g).expect("a probe");
+            assert_eq!(p.port, port);
+            s.on_reply(p, 1_000, 0, 1_000);
+        }
+        assert!(s.is_done());
+    }
+
+    /// Giving up waits for what a send would: the send delay, unless
+    /// `--min-rate` forces one (`scan_engine.cc:552-579`), and room in the
+    /// window.
+    #[test]
+    fn giving_up_waits_as_a_send_does() {
+        let g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let params = TimingParams {
+            scan_delay_ms: 5_000,
+            max_retransmissions: 0,
+            ..TimingParams::for_template(TimingTemplate::Normal)
+        };
+        let mut s = HostScheduler::with_params(&[1, 2], TimingTemplate::Normal, params, 0, 1)
+            .with_late_answers();
+        let p = s.next_probe(5_000_000, &g).expect("a probe");
+        s.on_timeout_awaited(p);
+        assert!(!s.ready_to_give_up(6_000_000, false, &g));
+        assert!(s.ready_to_give_up(6_000_000, true, &g));
+        assert!(s.ready_to_give_up(10_000_000, false, &g));
+        // One probe at a time, and the other is out.
+        s.next_probe(10_000_000, &g).expect("the other");
+        assert!(!s.ready_to_give_up(15_000_000, false, &g));
+        assert!(s.ready_to_give_up(15_000_000, true, &g));
+    }
+
+    /// Late answers free no slot of the group's: their probes' went when they
+    /// timed out.
+    #[test]
+    fn a_late_answer_leaves_the_groups_slots() {
+        let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        g.on_send();
+        let timeout = g.to.timeout;
+        g.on_late_reply(0, 2_000_000, 0, 2_000_000);
+        assert!(g.to.timeout > timeout);
+        g.on_late_reply_untimed(2_000_000, 2_000_000);
+        g.on_late_ping_reply(2_000_000, 2_000_000);
+        assert_eq!(g.in_flight(), 1);
+        let mut s = HostScheduler::new(&[1], TimingTemplate::Normal);
+        s.next_probe(0, &g).expect("a probe");
+        s.on_late_ping_reply(2_000_000, 0, 2_000_000);
+        assert_eq!(s.in_flight(), 1);
+    }
+
     /// An untimed reply resolves the port, frees its slot and folds in its
     /// RTT, but leaves both congestion windows as they were
     /// (`scan_engine.cc:2107-2118`).
@@ -1510,7 +1798,7 @@ mod tests {
         let retry = take(&mut s).expect("a second try");
         assert_eq!(retry.tryno, 1);
         s.on_timeout(retry);
-        assert_eq!(s.take_given_up(), vec![80], "given up after two tries");
+        assert_eq!(given_up(&mut s), vec![80], "given up after two tries");
         assert!(take(&mut s).is_none());
         assert_eq!(s.resolved(), 1);
         assert!(s.is_done());
@@ -1535,7 +1823,7 @@ mod tests {
         let a2 = take(&mut s).expect("port 1 tried a third time");
         assert_eq!((a2.port, a2.tryno), (1, 2));
         s.on_timeout(a2);
-        assert_eq!(s.take_given_up(), vec![1]);
+        assert_eq!(given_up(&mut s), vec![1]);
         assert!(s.is_done());
         assert_eq!(s.resolved(), 2);
     }
@@ -1555,7 +1843,7 @@ mod tests {
         let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_reply(b1, 1_000, 10, 1_010);
         s.on_timeout(a1);
-        assert_eq!(s.take_given_up(), vec![1], "capped at try 1");
+        assert_eq!(given_up(&mut s), vec![1], "capped at try 1");
         assert!(s.is_done());
 
         let params = TimingParams {
@@ -1565,7 +1853,7 @@ mod tests {
         let mut s = HostScheduler::with_params(&[1], TimingTemplate::Normal, params, 0, 0);
         let p = take(&mut s).unwrap();
         s.on_timeout(p);
-        assert_eq!(s.take_given_up(), vec![1], "--max-retries 0: one try");
+        assert_eq!(given_up(&mut s), vec![1], "--max-retries 0: one try");
     }
 
     /// `--scan-delay` spaces a host's probes (`sendOK`,
@@ -2446,7 +2734,7 @@ mod tests {
         let (a1, b1) = (take(&mut s).unwrap(), take(&mut s).unwrap());
         s.on_timeout(a1);
         s.on_reply_untimed(b1, 1_000, 0);
-        assert_eq!(s.take_given_up(), vec![1], "no third try for port 1");
+        assert_eq!(given_up(&mut s), vec![1], "no third try for port 1");
         assert!(take(&mut s).is_none());
         assert!(s.is_done());
     }

@@ -22,7 +22,7 @@
 //! filter ([`ScanFamily::reply_filter`]) and, through `core::ipfamily`, how its replies
 //! are read. The kinds are written once for both.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -254,7 +254,10 @@ fn tcp_ping_score(flags: u8, dport: u16, state: PortState) -> u32 {
 struct HostCtx<A> {
     sched: HostScheduler,
     target: A,
-    finals: Vec<(u16, PortState, Reason)>,
+    /// Each port's state so far, and why.
+    finals: BTreeMap<u16, (PortState, Reason)>,
+    /// Its probes out of time, whose answers may yet come.
+    late: Late,
     /// The host's `--host-timeout` clock (`core::hosttimeout`), started at its
     /// first probe.
     clock: nmap_core::hosttimeout::HostClock,
@@ -275,6 +278,94 @@ enum Sent {
     GlobalPing,
 }
 
+/// A host's probes that have timed out. An answer to one still counts, as 7.94
+/// keeps them "just in case they come really late" (`probeExpireTime`,
+/// `scan_engine.cc:520-533`): a host slower than the first timeout would else have
+/// no answer in time, and never be waited for longer.
+#[derive(Debug, Default)]
+struct Late {
+    probes: HashMap<(u16, u32), LateProbe>,
+    /// Their keys and when each was sent, the oldest first. One may have gone
+    /// from `probes` since.
+    oldest: VecDeque<(u16, u32, i64)>,
+}
+
+/// One of them.
+#[derive(Clone, Copy, Debug)]
+struct LateProbe {
+    sent_us: i64,
+    /// A timing ping.
+    ping: bool,
+    /// Another try of it may still be to send: kept until it is, or is not to be.
+    waiting: bool,
+    /// Whether it is in `oldest`: one still waiting when its time is up is not.
+    queued: bool,
+}
+
+impl Late {
+    /// How long after it was sent a probe is kept, its host's timeout being
+    /// `timeout_us` (`probeExpireTime`, `scan_engine.cc:532`).
+    fn lifetime_us(timeout_us: i64) -> i64 {
+        timeout_us.min(1_000_000).saturating_mul(10)
+    }
+
+    /// Keep one that has just timed out.
+    fn keep(&mut self, port: u16, tryno: u32, sent_us: i64, ping: bool) {
+        let waiting = !ping;
+        self.probes.insert(
+            (port, tryno),
+            LateProbe {
+                sent_us,
+                ping,
+                waiting,
+                queued: true,
+            },
+        );
+        self.oldest.push_back((port, tryno, sent_us));
+    }
+
+    /// Try `tryno` of `port` goes out: the one before waits for it no more,
+    /// and goes if its time is up at `now_us`.
+    fn resent(&mut self, port: u16, tryno: u32, now_us: i64, timeout_us: i64) {
+        let Some(key) = tryno.checked_sub(1).map(|t| (port, t)) else {
+            return;
+        };
+        if let Some(p) = self.probes.get_mut(&key) {
+            p.waiting = false;
+            if now_us.saturating_sub(p.sent_us) > Self::lifetime_us(timeout_us) {
+                self.probes.remove(&key);
+            } else if !p.queued {
+                // The timeout has grown since. It is older than those queued.
+                p.queued = true;
+                self.oldest.push_front((port, key.1, p.sent_us));
+            }
+        }
+    }
+
+    /// Let go of those whose time is up at `now_us` (`processData`,
+    /// `scan_engine.cc:2671-2684`): `sched` benches one at the try limit, and one
+    /// it has still to send again stays.
+    fn expire(&mut self, sched: &mut HostScheduler, now_us: i64, timeout_us: i64) {
+        let due = now_us.saturating_sub(Self::lifetime_us(timeout_us));
+        while let Some(&(port, tryno, sent_us)) = self.oldest.front() {
+            if sent_us >= due {
+                break;
+            }
+            self.oldest.pop_front();
+            let key = (port, tryno);
+            // Gone, or another ping with its number.
+            let Some(p) = self.probes.get_mut(&key).filter(|p| p.sent_us == sent_us) else {
+                continue;
+            };
+            if p.waiting && !sched.on_expired(Probe { port, tryno }) {
+                p.queued = false;
+            } else {
+                self.probes.remove(&key);
+            }
+        }
+    }
+}
+
 /// When a probe host `idx` sent at `sent_us` times out: its host's
 /// probe timeout now (`probeTimeout`, `scan_engine.cc:507-518`), the global
 /// ping's its ping host's (`:2694-2700`).
@@ -284,24 +375,31 @@ fn expiry<A>(ctxs: &[HostCtx<A>], group: &GroupScheduler, idx: usize, sent_us: i
 }
 
 /// The try number of a timing ping to `(idx, port)` that no ping still
-/// outstanding there carries, if there is one.
+/// outstanding there carries, if there is one: one that no late ping does
+/// either, or else that one's, which is to be waited for no more if the ping goes.
 fn free_ping_code(
     outstanding: &HashMap<(usize, u16, u32), (i64, Sent)>,
     max_tryno: u32,
     next: &mut u32,
     idx: usize,
     port: u16,
+    late: &Late,
 ) -> Option<u32> {
+    let mut taken_over = None;
     for _ in 0..PING_CODES {
         let code = max_tryno
             .saturating_add(1)
             .saturating_add(*next % PING_CODES);
         *next = next.wrapping_add(1);
-        if !outstanding.contains_key(&(idx, port, code)) {
+        if outstanding.contains_key(&(idx, port, code)) {
+            continue;
+        }
+        if !late.probes.contains_key(&(port, code)) {
             return Some(code);
         }
+        taken_over = taken_over.or(Some(code));
     }
-    None
+    taken_over
 }
 
 /// Run a group scan over `targets` that share one route (interface + source), driving
@@ -347,9 +445,11 @@ where
         .iter()
         .map(|&t| HostCtx {
             sched: HostScheduler::with_params(ports, template, params, min_par, max_par)
-                .with_protocol(kind.protocol()),
+                .with_protocol(kind.protocol())
+                .with_late_answers(),
             target: t,
-            finals: Vec::new(),
+            finals: BTreeMap::new(),
+            late: Late::default(),
             clock: nmap_core::hosttimeout::HostClock::new(
                 u64::try_from(params.host_timeout_ms).unwrap_or(0),
             ),
@@ -429,6 +529,7 @@ where
                 ctx.clock.stop(clock_now);
                 let before = outstanding.len();
                 outstanding.retain(|&(i, _, _), _| i != idx);
+                ctx.late = Late::default();
                 group.on_cancel(
                     u32::try_from(before.saturating_sub(outstanding.len())).unwrap_or(u32::MAX),
                 );
@@ -487,6 +588,9 @@ where
                 order.sent(false);
                 continue;
             };
+            let timeout_us = ctx.sched.probe_timeout_us(&group);
+            ctx.late
+                .resent(probe.port, probe.tryno, now_launch, timeout_us);
             // One logical probe, one outstanding entry, however many datagrams
             // it takes — a reply is matched by (port, tryno), and for UDP we
             // cannot tell which payload provoked it anyway.
@@ -512,8 +616,11 @@ where
         // take the scan's no-response default.
         let (st, rs) = kind.default_final();
         for ctx in ctxs.iter_mut() {
-            for port in ctx.sched.take_given_up() {
-                ctx.finals.push((port, st, rs));
+            for Probe { port, tryno } in ctx.sched.take_given_up() {
+                // 7.94 is done with this try (`scan_engine.cc:2653-2669`). An
+                // answer to an earlier one stands, or may yet come.
+                ctx.late.probes.remove(&(port, tryno));
+                ctx.finals.entry(port).or_insert((st, rs));
             }
         }
 
@@ -754,16 +861,27 @@ fn take_reply<A: ScanFamily, K: RawScanKind>(
     let Some(&idx) = by_ip.get(&reply.src_ip) else {
         return false;
     };
-    let Some((send_us, what)) = outstanding.remove(&(idx, reply.port, reply.tryno)) else {
-        return false;
+    let key = (reply.port, reply.tryno);
+    let (send_us, what, late) = match outstanding.remove(&(idx, key.0, key.1)) {
+        Some((sent, what)) => (sent, what, false),
+        None => match ctxs[idx].late.probes.remove(&key) {
+            Some(p) if p.ping => (p.sent_us, Sent::Ping, true),
+            Some(p) => (p.sent_us, Sent::Probe, true),
+            None => return false,
+        },
     };
     let rtt = now.saturating_sub(send_us).max(1);
     // A timing ping's answer, whatever it says, is timing only
     // (`get_pcap_result`, `scan_engine_raw.cc:2140-2141`).
     match what {
         Sent::Ping => {
-            ctxs[idx].sched.on_ping_reply(rtt, send_us, now);
-            group.on_ping_reply(rtt, now);
+            if late {
+                ctxs[idx].sched.on_late_ping_reply(rtt, send_us, now);
+                group.on_late_ping_reply(rtt, now);
+            } else {
+                ctxs[idx].sched.on_ping_reply(rtt, send_us, now);
+                group.on_ping_reply(rtt, now);
+            }
             return true;
         }
         Sent::GlobalPing => {
@@ -785,21 +903,54 @@ fn take_reply<A: ScanFamily, K: RawScanKind>(
     // default is open|filtered, but 7.94 does not count it, `:880-882`.)
     let noresp_open = kind.default_final().0 != PortState::Filtered;
     let sched = &mut ctxs[idx].sched;
-    if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {
-        sched.on_reply(probe, rtt, send_us, now);
-        group.on_reply(reply.tryno, rtt, send_us, now);
-    } else {
-        sched.on_reply_untimed(probe, rtt, now);
-        group.on_reply_untimed(rtt, now);
+    match (
+        sched.adjusts_timing(reply.tryno, reply.state, noresp_open),
+        late,
+    ) {
+        (true, false) => {
+            sched.on_reply(probe, rtt, send_us, now);
+            group.on_reply(reply.tryno, rtt, send_us, now);
+        }
+        (true, true) => {
+            sched.on_late_reply(probe, rtt, send_us, now);
+            group.on_late_reply(reply.tryno, rtt, send_us, now);
+        }
+        (false, false) => {
+            sched.on_reply_untimed(probe, rtt, now);
+            group.on_reply_untimed(rtt, now);
+        }
+        (false, true) => {
+            sched.on_late_reply_untimed(probe, rtt, now);
+            group.on_late_reply_untimed(rtt, now);
+        }
     }
     // `adjust_ping` (`scan_engine.cc:2105-2151`, `:2174-2184`).
     if sched.adjusts_ping(reply.state, noresp_open) {
         sched.offer_ping(reply.port, kind.ping_score(reply.port, reply.state));
     }
-    ctxs[idx]
-        .finals
-        .push((reply.port, reply.state, reply.reason));
+    let state = match ctxs[idx].finals.get(&reply.port) {
+        // The reason is the last answer's either way (`scan_engine_raw.cc:2149-2155`).
+        Some(&(old, reason))
+            if reason != Reason::NoResponse && !replaces(old, reply.state, noresp_open) =>
+        {
+            old
+        }
+        _ => reply.state,
+    };
+    ctxs[idx].finals.insert(reply.port, (state, reply.reason));
     true
+}
+
+/// Whether a second answer, to another try of a port, changes its state from
+/// `old` to `new` (`ultrascan_port_pspec_update`, `scan_engine.cc:1859-1899`).
+fn replaces(old: PortState, new: PortState, noresp_open_scan: bool) -> bool {
+    match old {
+        PortState::Open => noresp_open_scan,
+        PortState::Closed => !noresp_open_scan && new != PortState::Filtered,
+        PortState::Filtered => !(noresp_open_scan && new == PortState::Open),
+        PortState::Unfiltered => matches!(new, PortState::Open | PortState::Closed),
+        _ => true,
+    }
 }
 
 /// The shortest a raw scan's wait reads its capture, as 7.94's
@@ -910,12 +1061,14 @@ fn send_pings<A: ScanFamily, K: RawScanKind, S: RawSender>(
         let Some(port) = ctx.sched.ping_port() else {
             continue;
         };
-        let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port) else {
+        let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port, &ctx.late)
+        else {
             continue;
         };
         if ctx.sched.take_ping(now_ping, group, forced).is_none() {
             continue;
         }
+        ctx.late.probes.remove(&(port, code));
         group.on_send();
         let now = now_us(start);
         if wire.send(ctx.target, port, code, rate, start) {
@@ -935,12 +1088,14 @@ fn send_pings<A: ScanFamily, K: RawScanKind, S: RawSender>(
     let Some(port) = ctxs[idx].sched.ping_port() else {
         return;
     };
-    let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port) else {
+    let Some(code) = free_ping_code(outstanding, max_tryno, ping_seq, idx, port, &ctxs[idx].late)
+    else {
         return;
     };
     if group.take_global_ping(now_ping).is_none() {
         return;
     }
+    ctxs[idx].late.probes.remove(&(port, code));
     let now = now_us(start);
     if wire.send(ctxs[idx].target, port, code, rate, start) {
         outstanding.insert((idx, port, code), (now, Sent::GlobalPing));
@@ -964,25 +1119,34 @@ fn expire_due<A>(
 ) {
     let retiring =
         |c: &HostCtx<A>| !c.timed_out && !c.sched.is_done() && c.clock.timed_out(clock_now);
-    let expired: Vec<(usize, u16, u32)> = outstanding
+    for ctx in ctxs.iter_mut().filter(|c| !c.finished()) {
+        ctx.sched.review_bench();
+        let timeout_us = ctx.sched.probe_timeout_us(group);
+        ctx.late.expire(&mut ctx.sched, now_us, timeout_us);
+    }
+    let mut expired: Vec<(i64, (usize, u16, u32))> = outstanding
         .iter()
         .filter(|(&(i, _, _), &(sent, _))| {
             !ctxs.get(i).is_some_and(retiring) && expiry(ctxs, group, i, sent) <= now_us
         })
-        .map(|(k, _)| *k)
+        .map(|(k, &(sent, _))| (sent, *k))
         .collect();
-    for key in expired {
+    // The oldest first, as 7.94 keeps them.
+    expired.sort_unstable();
+    for (_, key) in expired {
         let Some((send_us, what)) = outstanding.remove(&key) else {
             continue;
         };
         let (idx, port, tryno) = key;
         match what {
             Sent::Probe => {
-                ctxs[idx].sched.on_timeout(Probe { port, tryno });
+                ctxs[idx].sched.on_timeout_awaited(Probe { port, tryno });
+                ctxs[idx].late.keep(port, tryno, send_us, false);
                 group.on_timeout();
             }
             Sent::Ping => {
                 ctxs[idx].sched.on_ping_timeout(send_us, now_us);
+                ctxs[idx].late.keep(port, tryno, send_us, true);
                 group.on_ping_timeout(send_us, now_us);
             }
             Sent::GlobalPing => group.on_global_ping_timeout(send_us, now_us),
@@ -1013,7 +1177,8 @@ fn may_send_at_once<A>(
     ctxs.iter().any(|c| {
         !c.finished()
             && !c.clock.timed_out(clock_now)
-            && c.sched.ready_to_send(now_us, forced, group)
+            && (c.sched.ready_to_send(now_us, forced, group)
+                || c.sched.ready_to_give_up(now_us, forced, group))
     })
 }
 
@@ -1030,15 +1195,14 @@ fn finish_host<A: Into<IpAddr>>(mut ctx: HostCtx<A>, proto: Protocol, end: Timev
     // (`host-timeout-before-any-answer-is-down`).
     let up = ctx
         .finals
-        .iter()
-        .any(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered));
+        .values()
+        .any(|(s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered));
     // Kept for a timed-out host: why it is up (`Host::discarded_reason`).
-    let mut answered: Vec<_> = ctx.finals.iter().collect();
-    answered.sort_by_key(|f| f.0);
-    let discarded_reason = answered
-        .into_iter()
-        .find(|(_, s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered))
-        .map(|f| f.2)
+    let discarded_reason = ctx
+        .finals
+        .values()
+        .find(|(s, _)| !matches!(s, PortState::OpenFiltered | PortState::Filtered))
+        .map(|f| f.1)
         .filter(|_| timed_out);
     if timed_out {
         ctx.finals.clear();
@@ -1048,7 +1212,7 @@ fn finish_host<A: Into<IpAddr>>(mut ctx: HostCtx<A>, proto: Protocol, end: Timev
         if up { HostState::Up } else { HostState::Down },
     );
     host.discarded_reason = discarded_reason;
-    for (port, state, reason) in ctx.finals.drain(..) {
+    for (port, (state, reason)) in ctx.finals {
         host.ports.push(Port::new(port, proto, state, reason));
     }
     host.ports.sort_by_key(|p| (p.protocol, p.number));
@@ -2204,7 +2368,8 @@ mod tests {
         HostCtx {
             sched: HostScheduler::new(&[80], TimingTemplate::Normal),
             target: Ipv4Addr::new(127, 0, 0, 2),
-            finals,
+            finals: finals.into_iter().map(|(p, s, r)| (p, (s, r))).collect(),
+            late: Late::default(),
             clock,
             timed_out: false,
             noted: false,
@@ -2849,7 +3014,8 @@ mod tests {
         let mut ctxs = vec![HostCtx {
             sched: HostScheduler::new(&[80, 81, 82], TimingTemplate::Normal),
             target: host,
-            finals: Vec::new(),
+            finals: BTreeMap::new(),
+            late: Late::default(),
             clock: nmap_core::hosttimeout::HostClock::new(0),
             timed_out: false,
             noted: false,
@@ -2944,7 +3110,8 @@ mod tests {
                 HostCtx {
                     sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
                     target: Ipv4Addr::new(127, 0, 0, last),
-                    finals: Vec::new(),
+                    finals: BTreeMap::new(),
+                    late: Late::default(),
                     clock,
                     timed_out: false,
                     noted: false,
@@ -2972,7 +3139,8 @@ mod tests {
                 HostCtx {
                     sched: HostScheduler::new(&[80], TimingTemplate::Normal),
                     target: Ipv4Addr::new(127, 0, 0, 4),
-                    finals: Vec::new(),
+                    finals: BTreeMap::new(),
+                    late: Late::default(),
                     clock: nmap_core::hosttimeout::HostClock::new(500),
                     timed_out: false,
                     noted: false,
@@ -3115,7 +3283,8 @@ mod tests {
             .map(|last| HostCtx {
                 sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
                 target: Ipv4Addr::new(127, 0, 0, last),
-                finals: Vec::new(),
+                finals: BTreeMap::new(),
+                late: Late::default(),
                 clock: nmap_core::hosttimeout::HostClock::new(0),
                 timed_out: false,
                 noted: false,
@@ -3153,7 +3322,8 @@ mod tests {
             .map(|(last, ports)| HostCtx {
                 sched: HostScheduler::new(ports, TimingTemplate::Normal),
                 target: Ipv4Addr::new(127, 0, 0, last),
-                finals: Vec::new(),
+                finals: BTreeMap::new(),
+                late: Late::default(),
                 clock: nmap_core::hosttimeout::HostClock::new(0),
                 timed_out: false,
                 noted: false,
@@ -3262,7 +3432,8 @@ mod tests {
         let mut ctxs = vec![HostCtx {
             sched: HostScheduler::new(&[80, 81], TimingTemplate::Normal),
             target: Ipv4Addr::new(127, 0, 0, 2),
-            finals: Vec::new(),
+            finals: BTreeMap::new(),
+            late: Late::default(),
             clock: nmap_core::hosttimeout::HostClock::new(0),
             timed_out: false,
             noted: false,
@@ -3391,7 +3562,8 @@ mod tests {
                 HostCtx {
                     sched,
                     target: Ipv4Addr::new(127, 0, 0, last),
-                    finals: Vec::new(),
+                    finals: BTreeMap::new(),
+                    late: Late::default(),
                     clock: nmap_core::hosttimeout::HostClock::new(0),
                     timed_out: false,
                     noted: false,
@@ -3836,6 +4008,277 @@ mod tests {
             took < Duration::from_secs(4),
             "the group's timeout: {took:?}"
         );
+    }
+
+    /// What a slow target does: `answers` says what comes back for a probe,
+    /// and how long after it.
+    struct SlowSender<F> {
+        sent: Arc<Mutex<Vec<(u16, u32)>>>,
+        frames: Timed,
+        answers: F,
+    }
+    impl<F: FnMut(u16, u32) -> Option<(u64, u8)> + Send> RawSender for SlowSender<F> {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<usize> {
+            let tcp = &packet[20..];
+            let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+            let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+            let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+            let tryno = u32::from(sport.saturating_sub(40_000));
+            self.sent.lock().unwrap().push((dport, tryno));
+            if let Some((after_ms, flags)) = (self.answers)(dport, tryno) {
+                let from: [u8; 4] = packet[16..20].try_into().unwrap();
+                let spec = Ipv4Spec::new(from, US, 64, 1);
+                let ack = seq.wrapping_add(1);
+                let seg =
+                    build_tcp_raw(&spec, dport, sport, 5, ack, 0, flags, 0, 0, &[], &[]).unwrap();
+                let at = Instant::now()
+                    .checked_add(Duration::from_millis(after_ms))
+                    .unwrap();
+                self.frames.lock().unwrap().push((at, framed(&seg)));
+            }
+            Ok(packet.len())
+        }
+    }
+    struct SlowSource(Timed);
+    /// Frames, and when each comes.
+    type Timed = Arc<Mutex<Vec<(Instant, Vec<u8>)>>>;
+    impl PacketSource for SlowSource {
+        fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            let mut frames = self.0.lock().unwrap();
+            if let Some(i) = frames.iter().position(|f| f.0 <= Instant::now()) {
+                return Ok(Some(frames.remove(i).1));
+            }
+            drop(frames);
+            std::thread::sleep(Duration::from_micros(200));
+            Ok(None)
+        }
+    }
+
+    /// A SYN scan of `ports` of a target that is waited for 100 ms at first:
+    /// each port's state and reason, and the probes sent.
+    async fn slow_scan(
+        ports: &[u16],
+        answers: impl FnMut(u16, u32) -> Option<(u64, u8)> + Send,
+    ) -> (Vec<(u16, PortState, Reason)>, Vec<(u16, u32)>) {
+        slow_scan_with(ports, 6, 100, answers).await
+    }
+
+    /// As [`slow_scan`], with at most `max_retries`, and waited for `initial_ms`.
+    async fn slow_scan_with(
+        ports: &[u16],
+        max_retries: u32,
+        initial_ms: i64,
+        answers: impl FnMut(u16, u32) -> Option<(u64, u8)> + Send,
+    ) -> (Vec<(u16, PortState, Reason)>, Vec<(u16, u32)>) {
+        let (sent, frames) = <(Arc<Mutex<Vec<_>>>, Arc<_>)>::default();
+        let params = TimingParams {
+            initial_rtt_timeout_ms: initial_ms,
+            // Once an answer has come: a busy machine has time for the others.
+            min_rtt_timeout_ms: 1_000,
+            max_retransmissions: max_retries,
+            ..TimingParams::for_template(TimingTemplate::Aggressive)
+        };
+        let hosts = group_scan(
+            Ipv4Addr::from(US),
+            &[Ipv4Addr::new(127, 0, 0, 2)],
+            ports,
+            SlowSender {
+                sent: Arc::clone(&sent),
+                frames: Arc::clone(&frames),
+                answers,
+            },
+            SlowSource(frames),
+            &SynKind {
+                seqmask: 0x0BAD_F00D,
+            },
+            TimingTemplate::Aggressive,
+            params,
+            0,
+            40_000,
+            true,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let ports = hosts[0].ports.iter();
+        let found = ports.map(|p| (p.number, p.state, p.reason)).collect();
+        let sent = sent.lock().unwrap().clone();
+        (found, sent)
+    }
+
+    /// A target slower than the first timeout has its ports found as they are,
+    /// with no second try, and the ports after them are waited for as long as it
+    /// takes (`probeExpireTime`, `scan_engine.cc:520-533`).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_host_slower_than_the_first_timeout_is_scanned() {
+        let ports: Vec<u16> = (1..=30).collect();
+        let (found, sent) = slow_scan(&ports, |port, _| {
+            let flags = if port % 2 == 0 {
+                TH_RST | TH_ACK
+            } else {
+                TH_SYN | TH_ACK
+            };
+            Some((300, flags))
+        })
+        .await;
+        assert_eq!(found.len(), 30);
+        for (port, state, reason) in found {
+            let want = if port % 2 == 0 {
+                (PortState::Closed, Reason::Reset)
+            } else {
+                (PortState::Open, Reason::ConnAccept)
+            };
+            assert_eq!((state, reason), want, "{port}");
+        }
+        assert!(sent.iter().all(|p| p.1 == 0), "{sent:?}");
+    }
+
+    /// An answer to a try given another since still counts: with one port, the
+    /// next try goes at once. And a later answer replaces an open state with no
+    /// other (`scan_engine.cc:1865-1870`).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_late_answer_to_an_earlier_try_counts() {
+        // The second try goes at 300 ms, and is never answered.
+        let (found, sent) = slow_scan_with(&[80], 6, 300, |_, t| {
+            (t == 0).then_some((450, TH_SYN | TH_ACK))
+        })
+        .await;
+        assert_eq!(found, [(80, PortState::Open, Reason::ConnAccept)]);
+        assert!(sent.contains(&(80, 1)), "{sent:?}");
+
+        // Or is, by a reset.
+        let (found, _) = slow_scan_with(&[80], 6, 300, |_, t| match t {
+            0 => Some((450, TH_SYN | TH_ACK)),
+            _ => Some((600, TH_RST | TH_ACK)),
+        })
+        .await;
+        assert_eq!(found[0].1, PortState::Open);
+    }
+
+    /// Nor is a last try given up while the answers to the ones before it come
+    /// in: with `--max-retries 0`, ten ports time out, ten more go, and the wait
+    /// for those takes the first ten's answers (`processData` gives up before it
+    /// times out, `scan_engine.cc:2607-2669`).
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a capture thread; miri cannot run real threads/time"
+    )]
+    #[tokio::test]
+    async fn a_last_try_is_given_up_a_wait_after_it_times_out() {
+        let ports: Vec<u16> = (1..=20).collect();
+        let answers = |_, _| Some((600, TH_RST | TH_ACK));
+        let (found, sent) = slow_scan_with(&ports, 0, 400, answers).await;
+        assert_eq!(sent.len(), 20);
+        for (port, state, reason) in found {
+            assert_eq!(
+                (state, reason),
+                (PortState::Closed, Reason::Reset),
+                "{port}"
+            );
+        }
+    }
+
+    /// Which second answers change a port's state
+    /// (`ultrascan_port_pspec_update`, `scan_engine.cc:1859-1899`).
+    #[test]
+    fn a_second_answer_changes_the_states_it_may() {
+        use PortState::{Closed, Filtered, Open, OpenFiltered, Unfiltered};
+        for (old, new, otherwise, silence_is_open) in [
+            (Open, Closed, false, true),
+            (Open, Filtered, false, true),
+            (Closed, Open, true, false),
+            (Closed, Filtered, false, false),
+            (Filtered, Open, true, false),
+            (Filtered, Closed, true, true),
+            (Unfiltered, Filtered, false, false),
+            (Unfiltered, Closed, true, true),
+            (OpenFiltered, Closed, true, true),
+        ] {
+            assert_eq!(replaces(old, new, false), otherwise, "{old:?} {new:?}");
+            assert_eq!(replaces(old, new, true), silence_is_open, "{old:?} {new:?}");
+        }
+    }
+
+    /// A late probe is kept ten timeouts, of at most a second each, from when
+    /// it was sent (`scan_engine.cc:532`); longer while it is still to be sent
+    /// again, and then not past that.
+    #[test]
+    fn late_probes_are_kept_ten_timeouts() {
+        assert_eq!(Late::lifetime_us(100_000), 1_000_000);
+        assert_eq!(Late::lifetime_us(3_000_000), 10_000_000);
+        let mut sched = HostScheduler::new(&[1, 2], TimingTemplate::Normal);
+        let group = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
+        let p = sched.next_probe(0, &group).expect("a probe");
+        sched.on_timeout_awaited(p);
+        for resent_at in [None, Some(900_000), Some(1_100_000)] {
+            let mut late = Late::default();
+            late.keep(p.port, 0, 0, false);
+            late.keep(p.port, 7, 50_000, true);
+            if let Some(at) = resent_at {
+                late.resent(p.port, 1, at, 100_000);
+            }
+            late.expire(&mut sched, 1_000_000, 100_000);
+            let kept = late.probes.contains_key(&(p.port, 0));
+            assert_eq!(kept, resent_at != Some(1_100_000), "{resent_at:?}");
+            assert!(late.probes.contains_key(&(p.port, 7)));
+            late.expire(&mut sched, 1_050_001, 100_000);
+            let kept = late.probes.contains_key(&(p.port, 0));
+            assert_eq!(kept, resent_at.is_none(), "{resent_at:?}");
+            assert!(!late.probes.contains_key(&(p.port, 7)), "a ping's is up");
+        }
+        // One past its time while it waits, and sent again once the timeout has
+        // grown, is let go at its new time.
+        let mut late = Late::default();
+        late.keep(p.port, 0, 0, false);
+        late.expire(&mut sched, 2_000_000, 100_000);
+        late.resent(p.port, 1, 3_000_000, 1_000_000);
+        late.expire(&mut sched, 9_000_000, 1_000_000);
+        assert_eq!(late.probes.len(), 1);
+        late.expire(&mut sched, 10_000_001, 1_000_000);
+        assert!(late.probes.is_empty());
+    }
+
+    /// A late ping's number is another's only when none is free.
+    #[test]
+    fn a_late_pings_number_is_taken_last() {
+        let mut late = Late::default();
+        let (out, mut next) = (HashMap::new(), 0);
+        for sent in 0..8 {
+            let code = free_ping_code(&out, 3, &mut next, 0, 80, &late).expect("free");
+            assert!(!late.probes.contains_key(&(80, code)));
+            late.keep(80, code, sent, true);
+            next = 0;
+        }
+        assert_eq!(late.probes.len(), 8);
+        let code = free_ping_code(&out, 3, &mut next, 0, 80, &late);
+        assert_eq!(code, Some(4));
+        assert!(late.probes.contains_key(&(80, 4)), "no ping has gone yet");
+
+        // One is taken over as the ping that carries it goes, and not before.
+        let (mut ctxs, mut group) = due_a_ping(0);
+        let port = ctxs[0].sched.ping_port().expect("a ping probe");
+        for code in 1..=PING_CODES {
+            ctxs[0].late.keep(port, code, 0, true);
+        }
+        let kind = Packets(1);
+        let mut wire = wire_of(&kind, MockSender::default());
+        let mut rate = RateLimiter::new(None, None);
+        let (mut out, mut next) = (HashMap::new(), 0);
+        for _ in 0..2 {
+            let start = five_seconds_in();
+            send_pings(
+                &mut wire, &mut ctxs, &mut group, &mut rate, &mut out, &mut next, 0, start,
+            );
+            assert_eq!(ctxs[0].late.probes.len(), 7, "the second is not due");
+        }
     }
 
     /// Each kind scores its answers as ping probes as 7.94's

@@ -1311,8 +1311,8 @@
   {
     "name": "an untimed host reply counts toward the growth scale",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "old": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n",
+    "new": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1330,8 +1330,8 @@
   {
     "name": "an untimed reply counts toward the growth scale",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n        self.lastrcvd_us = now_us;\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n        self.lastrcvd_us = now_us;\n        self.active = self.active.saturating_sub(1);\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
+    "old": "    pub fn on_late_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n",
+    "new": "    pub fn on_late_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.timing.num_replies_expected = self.timing.num_replies_expected.saturating_add(1);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1349,8 +1349,8 @@
   {
     "name": "an untimed host reply grows the window",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, _probe: Probe, rtt_us: i64, now_us: i64) {\n        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.timing.ack(&self.perf, 1.0);\n",
+    "old": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n",
+    "new": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n        self.timing.ack(&self.perf, 1.0);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1501,8 +1501,8 @@
   {
     "name": "the bench is never given up",
     "file": "crates/core/src/engine.rs",
-    "old": "        let may_increase = !capped && (self.active > 0 || self.has_work());\n",
-    "new": "        let may_increase = true || !capped;\n",
+    "old": "        if !all || self.limit_may_rise() {\n",
+    "new": "        if true || !all {\n",
     "cmd": [
       "cargo",
       "test",
@@ -1520,8 +1520,8 @@
   {
     "name": "the bench is never retried",
     "file": "crates/core/src/engine.rs",
-    "old": "            if p.tryno < maxval {\n",
-    "new": "            if false {\n",
+    "old": "            if p.tryno >= maxval || (held && !all) {\n",
+    "new": "            if true || (held && !all) {\n",
     "cmd": [
       "cargo",
       "test",
@@ -1577,8 +1577,8 @@
   {
     "name": "connect scan drops given-up ports",
     "file": "crates/sys/src/scan.rs",
-    "old": "    for port in ctx.sched.take_given_up() {",
-    "new": "    for port in Vec::<u16>::new() {",
+    "old": "    for Probe { port, .. } in ctx.sched.take_given_up() {",
+    "new": "    for Probe { port, .. } in ctx.sched.take_given_up().into_iter().take(0) {",
     "cmd": [
       "cargo",
       "test",
@@ -1596,8 +1596,8 @@
   {
     "name": "the raw engine drops given-up ports",
     "file": "crates/sys/src/group.rs",
-    "old": "            for port in ctx.sched.take_given_up() {\n                ctx.finals.push((port, st, rs));\n",
-    "new": "            for port in ctx.sched.take_given_up().into_iter().take(0) {\n                ctx.finals.push((port, st, rs));\n",
+    "old": "                ctx.finals.entry(port).or_insert((st, rs));\n",
+    "new": "                let _ = (port, st, rs);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1674,8 +1674,8 @@
   {
     "name": "an untimed answer raises the try limit",
     "file": "crates/core/src/engine.rs",
-    "old": "        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.to.adjust(rtt_us, &self.params);\n",
-    "new": "        debug_assert!(self.active > 0, \"reply with no probe in flight\");\n        self.active = self.active.saturating_sub(1);\n        self.max_successful_tryno = self.max_successful_tryno.max(_probe.tryno);\n        self.to.adjust(rtt_us, &self.params);\n",
+    "old": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n",
+    "new": "    fn answered_untimed(&mut self, probe: Probe, rtt_us: i64, now_us: i64) {\n        self.max_successful_tryno = self.max_successful_tryno.max(probe.tryno);\n",
     "cmd": [
       "cargo",
       "test",
@@ -1693,8 +1693,8 @@
   {
     "name": "the raw engine times every answer",
     "file": "crates/sys/src/group.rs",
-    "old": "    if sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
-    "new": "    if true || sched.adjusts_timing(reply.tryno, reply.state, noresp_open) {\n",
+    "old": "        sched.adjusts_timing(reply.tryno, reply.state, noresp_open),\n",
+    "new": "        true || sched.adjusts_timing(reply.tryno, reply.state, noresp_open),\n",
     "cmd": [
       "cargo",
       "test",
@@ -1961,8 +1961,8 @@
   {
     "name": "the end of a rate-limit wait obeys the window",
     "file": "crates/core/src/engine.rs",
-    "old": "            return now_us >= until;\n",
-    "new": "            if now_us < until {\n                return false;\n            }\n",
+    "old": "        if let Some(until) = self.rld_until_us {\n            return now_us >= until;\n",
+    "new": "        if let Some(until) = self.rld_until_us {\n            if now_us < until {\n                return false;\n            }\n",
     "cmd": [
       "cargo",
       "test",
@@ -1999,8 +1999,8 @@
   {
     "name": "benched probes go back by the rate-limited queue",
     "file": "crates/core/src/engine.rs",
-    "old": "                if held {\n                    self.retry_stack.push(Probe {\n",
-    "new": "                if held {\n                    self.retransmit.push_back(Probe {\n",
+    "old": "                self.retry_stack.push(next);\n",
+    "new": "                self.retransmit.push_back(next);\n",
     "cmd": [
       "cargo",
       "test",
@@ -2325,8 +2325,8 @@
   {
     "name": "an untimed answer leaves the group's estimate",
     "file": "crates/core/src/engine.rs",
-    "old": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n",
-    "new": "    pub fn on_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        let _ = rtt_us;\n",
+    "old": "    pub fn on_late_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        self.to.adjust(rtt_us, &self.params);\n",
+    "new": "    pub fn on_late_reply_untimed(&mut self, rtt_us: i64, now_us: i64) {\n        let _ = rtt_us;\n",
     "cmd": [
       "cargo",
       "test",
@@ -3491,8 +3491,8 @@
   {
     "name": "sends-between-waits: raw probes expire only after a quiet wait",
     "file": "crates/sys/src/group.rs",
-    "old": "    for key in expired {\n        let Some((send_us, what)) = outstanding.remove(&key) else {",
-    "new": "    for key in expired.into_iter().take(0) {\n        let Some((send_us, what)) = outstanding.remove(&key) else {",
+    "old": "    for (_, key) in expired {\n",
+    "new": "    for (_, key) in expired.into_iter().take(0) {\n",
     "cmd": [
       "cargo",
       "test",
@@ -7642,6 +7642,338 @@
     ],
     "expect": [
       "osscan::tests::answers_in_line_are_read_before_a_probe_is_given_up"
+    ]
+  },
+  {
+    "name": "late answers: the next try goes all the same",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.retransmit.retain(|p| *p != next);\n",
+    "new": "        let _ = next;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_late_answer_calls_off_the_next_try_and_teaches_the_timeout"
+    ],
+    "expect": [
+      "engine::tests::a_late_answer_calls_off_the_next_try_and_teaches_the_timeout"
+    ]
+  },
+  {
+    "name": "late answers: a benched probe stays there",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.bench.retain(|(p, _)| *p != probe);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_probe_is_benched_when_it_expires"
+    ],
+    "expect": [
+      "engine::tests::a_probe_is_benched_when_it_expires"
+    ]
+  },
+  {
+    "name": "late answers: a port counts twice",
+    "file": "crates/core/src/engine.rs",
+    "old": "        if self.settled.insert(port) {\n",
+    "new": "        if self.settled.insert(port) || true {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::two_answered_tries_are_one_port"
+    ],
+    "expect": [
+      "engine::tests::two_answered_tries_are_one_port"
+    ]
+  },
+  {
+    "name": "late answers: a late host answer frees a place",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.answered(probe, rtt_us, sent_us, now_us, self.active);\n",
+    "new": "        self.active = self.active.saturating_sub(1);\n        self.answered(probe, rtt_us, sent_us, now_us, self.active);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_late_answer_calls_off_the_next_try_and_teaches_the_timeout"
+    ],
+    "expect": [
+      "engine::tests::a_late_answer_calls_off_the_next_try_and_teaches_the_timeout"
+    ]
+  },
+  {
+    "name": "late answers: a late group answer frees a slot",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.answered(tryno, rtt_us, sent_us, now_us, self.active);\n",
+    "new": "        self.active = self.active.saturating_sub(1);\n        self.answered(tryno, rtt_us, sent_us, now_us, self.active);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_late_answer_leaves_the_groups_slots"
+    ],
+    "expect": [
+      "engine::tests::a_late_answer_leaves_the_groups_slots"
+    ]
+  },
+  {
+    "name": "late answers: a probe is benched as it times out",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.bench.push((probe, false));\n",
+    "new": "        self.bench.push((probe, self.late_answers));\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_probe_is_benched_when_it_expires"
+    ],
+    "expect": [
+      "engine::tests::a_probe_is_benched_when_it_expires"
+    ]
+  },
+  {
+    "name": "late answers: a try is given up as it times out",
+    "file": "crates/core/src/engine.rs",
+    "old": "        self.sort_bench(!self.late_answers);\n",
+    "new": "        self.sort_bench(true);\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_last_try_is_given_up_a_wait_after_it_times_out"
+    ],
+    "expect": [
+      "group::tests::a_last_try_is_given_up_a_wait_after_it_times_out"
+    ]
+  },
+  {
+    "name": "late answers: giving up ignores a forced send",
+    "file": "crates/core/src/engine.rs",
+    "old": "        forced || !self.delay_holds(now_us) && ",
+    "new": "        !self.delay_holds(now_us) && ",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::giving_up_waits_as_a_send_does"
+    ],
+    "expect": [
+      "engine::tests::giving_up_waits_as_a_send_does"
+    ]
+  },
+  {
+    "name": "late answers: none is taken",
+    "file": "crates/sys/src/group.rs",
+    "old": "        None => match ctxs[idx].late.probes.remove(&key) {\n",
+    "new": "        None => match ctxs[idx].late.probes.remove(&key).filter(|_| false) {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_host_slower_than_the_first_timeout_is_scanned"
+    ],
+    "expect": [
+      "group::tests::a_host_slower_than_the_first_timeout_is_scanned"
+    ]
+  },
+  {
+    "name": "late answers: a try given another is forgotten",
+    "file": "crates/sys/src/group.rs",
+    "old": "            p.waiting = false;\n",
+    "new": "            p.waiting = false;\n            p.sent_us = i64::MIN;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_late_answer_to_an_earlier_try_counts"
+    ],
+    "expect": [
+      "group::tests::a_late_answer_to_an_earlier_try_counts"
+    ]
+  },
+  {
+    "name": "late answers: a second answer always changes the state",
+    "file": "crates/sys/src/group.rs",
+    "old": "        PortState::Open => noresp_open_scan,\n",
+    "new": "        PortState::Open => true,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_late_answer_to_an_earlier_try_counts"
+    ],
+    "expect": [
+      "group::tests::a_late_answer_to_an_earlier_try_counts"
+    ]
+  },
+  {
+    "name": "late answers: kept one timeout",
+    "file": "crates/sys/src/group.rs",
+    "old": "timeout_us.min(1_000_000).saturating_mul(10)",
+    "new": "timeout_us.min(1_000_000).saturating_mul(1)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ],
+    "expect": [
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ]
+  },
+  {
+    "name": "late answers: one still to be sent again goes too",
+    "file": "crates/sys/src/group.rs",
+    "old": "            if p.waiting && !sched.on_expired(Probe { port, tryno }) {\n",
+    "new": "            if p.waiting && !sched.on_expired(Probe { port, tryno }) && false {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ],
+    "expect": [
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ]
+  },
+  {
+    "name": "late answers: a late ping keeps its number when another takes it",
+    "file": "crates/sys/src/group.rs",
+    "old": "        ctx.late.probes.remove(&(port, code));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::a_late_pings_number_is_taken_last"
+    ],
+    "expect": [
+      "group::tests::a_late_pings_number_is_taken_last"
+    ]
+  },
+  {
+    "name": "late answers: a try is given up only once a send could go",
+    "file": "crates/sys/src/group.rs",
+    "old": "                || c.sched.ready_to_give_up(now_us, forced, group))\n",
+    "new": "                || false)\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::min_rate_drives_a_raw_scan"
+    ],
+    "expect": [
+      "group::tests::min_rate_drives_a_raw_scan"
+    ]
+  },
+  {
+    "name": "late answers: one sent again past its time is never let go",
+    "file": "crates/sys/src/group.rs",
+    "old": "                self.oldest.push_front((port, key.1, p.sent_us));\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ],
+    "expect": [
+      "group::tests::late_probes_are_kept_ten_timeouts"
+    ]
+  },
+  {
+    "name": "late answers: a port given twice never ends",
+    "file": "crates/core/src/engine.rs",
+    "old": ".filter(|p| seen.insert(*p))",
+    "new": ".filter(|p| seen.insert(*p) || true)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::a_port_given_twice_is_scanned_once"
+    ],
+    "expect": [
+      "engine::tests::a_port_given_twice_is_scanned_once"
     ]
   }
 ]

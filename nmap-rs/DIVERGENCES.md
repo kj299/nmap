@@ -502,9 +502,8 @@ narrower *rendering* of the same result.
       driver (`HostScheduler::adjusts_timing`). A
       timed-out try at that limit waits on a bench, sent again if the limit
       rises (`retransmitBench`) and given up once nothing in flight or left
-      to send could raise it (`dismissBench`). The bench takes a probe at
-      once, where 7.94 waits out `probeExpireTime` first
-      (`scan-engine-bench-expire-time`). *Measured* on loopback, 40 ports
+      to send could raise it (`dismissBench`). The bench takes a raw
+      probe once `probeExpireTime` is out (`scan-engine-bench-expire-time`). *Measured* on loopback, 40 ports
       silenced by an `-o lo -d 127.0.0.2` DROP rule (removed after): `-sU`
       sent 80 probes in 8.1 s, as 7.94 sent 80 in 7.3 s, where the old build sent 440 in
       432 s; `-sT` sent 80 SYNs in 8.0 s, as 7.94 sent 80 in 9.0 s, where
@@ -612,9 +611,8 @@ narrower *rendering* of the same result.
       retry limit, so the capture's port range is eight wider; 7.94 uses a
       ping bit in its try number and 128 sequence numbers, so where 7.94
       would tell a very late answer to an old ping from a newer one's, the
-      port may not, once eight pings have gone to the port. Like a probe, a ping is dropped at its
-      timeout and a late answer to it ignored
-      (`synscan-late-reply-no-grace-window`), the ping probe starts empty
+      port may not, once eight pings have gone to the port. A late answer to a ping counts as one to a probe does
+      (`synscan-late-reply-no-grace-window`); the ping probe starts empty
       (`scan-engine-discovery-ping-probe`), and a host retired by
       `--host-timeout` may become the ping host
       (`scan-engine-timed-out-ping-host`).
@@ -675,21 +673,26 @@ narrower *rendering* of the same result.
       `:430-431`). Such a host's
       window then falls back to the group's past 80 probes (`getTiming`,
       `:1723`). Found porting `scan-engine-timing-pings`. Open.
-- [ ] `scan-engine-bench-expire-time` (`core::engine::HostScheduler`; ports
+- [x] `scan-engine-bench-expire-time` (`core::engine::HostScheduler`; ports
       the bench move in `processData`, `scan_engine.cc:2671-2677`, and
-      `probeExpireTime`, `:525-533`) — **the port benches a timed-out probe
-      at the try limit at once; 7.94 waits until it expires.** On a raw
-      scan 7.94 keeps it outstanding until `10 * min(1 s, timeout)` after
-      it was sent; a connect probe expires with its timeout, so there the
-      two agree. If the limit rises in that time, 7.94 retransmits it as a
-      timed-out probe, which waits out the rate-limit second the first time
-      that try number is sent; the port sends it back from the bench, which
-      does not. 7.94's `allowedTryno` also leaves the
-      retry stack out of whether the limit may still rise (`:693-705`),
-      where the port counts it, so the port may keep a bench a little
-      longer. Raw scans of lossy ports may send some try-2 probes up to a
-      second sooner than 7.94. Found in review of `scan-engine-send-delay`.
-      Open.
+      `probeExpireTime`, `:525-533`) — **the port benched a timed-out raw
+      probe at the try limit at once; it now waits until it expires, as
+      7.94 does,** `10 * min(1 s, timeout)` after it was sent. If the limit
+      rises before that it is sent again as any timed-out probe, which waits
+      out the rate-limit second the first time that try number is sent, and
+      only after it from the bench. A connect probe expires with its timeout,
+      so there nothing changed. One difference is kept: 7.94's `allowedTryno`
+      leaves the retry stack out of whether the limit may still rise
+      (`:693-705`), where the port counts it, so the port may keep a bench a
+      little longer. Found in review of `scan-engine-send-delay`.
+- [ ] `scan-engine-ping-for-last-tries` (`core::engine::HostScheduler::take_ping`;
+      ports `HostScanStats::sendOK`, `scan_engine.cc:584-589`) — **7.94 may
+      ping a host whose last tries have just timed out, and wait for the
+      answer; the port does not.** To 7.94 a try not yet given up is one
+      still to send. No port's result changes, but 7.94's scan ends later by
+      the answer's time. *Measured* (`slow_host.py`): 20 ports of a host whose
+      answers take 1.2 s, `-sS -T4`, 28 probes in 5.3 s, where the port sends
+      27 in 4.1 s. Open.
 - [x] `raw-scan-capture-snaplen` (`sys::group`; ports the capture open in
       `ultra_scan`, `scan_engine_raw.cc:869`) — **the raw port scan lost
       replies that came in a burst.** It captured 65535 bytes a frame, where
@@ -838,11 +841,9 @@ narrower *rendering* of the same result.
       retired in the same pass (`:2690`). (The port drops a retired host's
       probes at once, where 7.94 keeps them in flight for up to 120 s,
       `COMPL_HOST_LIFETIME_MS`, `:1120-1141`: `scan-engine-timed-out-ping-host`.) The port judges a reply late by
-      when it takes the frame, not when the frame was
-      captured, and drops an expired probe at once, so a reply captured
-      in time but queued behind a backlog longer than its timeout is
-      ignored, where 7.94 reads every frame ready first and keeps an
-      expired probe matchable (`scan-engine-bench-expire-time`). Some differences
+      when it takes the frame, not when the frame was captured, so one
+      captured in time but queued behind a backlog longer than its timeout
+      counts as a late one (`synscan-late-reply-no-grace-window`). Some differences
       remain. An unlimited open-file limit leaves the port only `select`'s
       cap, where 7.94 reads it as 0 (an unlimited hard limit as -1) and
       allows 5 sockets; so too on FreeBSD and DragonFly, whose signed
@@ -2100,16 +2101,30 @@ the driver-specific choices.
 - [x] ~~`synscan-icmp-match-deferred`~~ — **resolved**: `match_syn_response` now matches
       an ICMP unreachable/time-exceeded quoting one of our SYNs and reports *filtered*
       with the specific ICMP reason. See the ICMP back-fill section below.
-- [ ] `synscan-late-reply-no-grace-window` (`sys::synscan`): nmap keeps a probe
-      matchable for `10*min(1s,RTO)` past its timeout (`probeExpireTime`,
-      `scan_engine.cc:525`), so a very late reply can still resolve a port. This driver
-      resolves a probe when its timeout elapses (retransmit or, at the retry cap,
-      `Filtered`) and drops a reply arriving after that. It was accepted as a
-      simplification that could only call an open port `filtered`, but it does that to
-      every port of a host slower than the first timeout, as no reply is ever on time to
-      lengthen it. *Measured* with a host whose answers take 0.6 s: `-sS -T4`, which waits
-      0.5 s at first, finds its open and its closed port `filtered` (`no-response`);
-      7.94 finds both. By default it takes an answer later than a second. Open.
+- [x] `synscan-late-reply-no-grace-window` (`sys::group`,
+      `core::engine::HostScheduler`; ports `probeExpireTime`,
+      `scan_engine.cc:520-533`, `destroyOutstandingProbe`, `:1550-1573`, and
+      `processData`, `:2607-2684`) — **a raw scan dropped a reply that came
+      after its probe's timeout; it now takes it, as 7.94 does.** It had been
+      accepted as a simplification that could only call an open port
+      `filtered`, but it did that to every port of a host slower than the
+      first timeout, as no reply was ever in time to lengthen it. *Fixed:* a
+      timed-out probe stays matchable until `10 * min(1 s, timeout)` after it
+      was sent, and while it waits for another try. A late reply sets the
+      port's state, counts for the timeout and the windows as one in time
+      does, and calls off the next try if that has not gone. A later try
+      that has gone is still waited for, and its reply changes the state only
+      where 7.94's would (`ultrascan_port_pspec_update`, `:1859-1899`). A last
+      try is given up a wait after it times out, not at once (`:2646-2652`).
+      Late answers to timing pings count too. All the raw scans share this, IPv6
+      ones included. A finished host's probes stay matchable to the scan's
+      end, where 7.94 keeps them 120 s; one out of time has its dropped. *Measured* with
+      `tests/differential/m4/slow_host.py`, thirteen scans (`-sS`, `-sA`,
+      `-sF`, `-sU`, `-T3` to `-T5`, `--max-retries 0`, `--open`,
+      `--scan-delay`) of an IPv4 host whose answers take up to 1.5 s: every
+      port's state and reason the same as 7.94's, where the build before
+      found none of the ports that took longer than the first timeout. 20000
+      ports, 1 in 1000 or 1 in 2 answering, take as long as before.
 - [x] `synscan-bpf-self-probe-filter` (`sys::synscan` + `core::synscan`): on loopback
       the scanner sees its **own** outgoing SYNs. nmap drops them with an ipid
       self-probe guard (`scan_engine_raw.cc:1675`); this port instead scopes the pcap

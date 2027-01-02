@@ -119,3 +119,10 @@ vectors are the exception that proves the rule — there the C and Rust projecti
 *must diverge* (the C overflows / aborts; the port degrades safely), and that divergence
 is asserted, ledgered in `DIVERGENCES.md` (`udp-checksum-no-fixed-buffer`,
 `parse-no-fatal-on-hostile`), not matched.
+
+## Slow hosts
+
+`slow_host.py PORT-BINARY` runs nmap 7.94 and the port against a host whose answers
+take up to 1.5 s, most longer than the first timeout, and compares each port's state and reason, the
+probes sent and the time taken. The host is the script itself, in a network namespace of
+its own, so nothing leaves the machine. Needs root and `/dev/net/tun`.

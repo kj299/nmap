@@ -530,7 +530,7 @@ fn take_result(
 /// Any port given up on, a timed-out one or one waiting on the bench, is
 /// filtered for want of an answer.
 fn take_given_up(ctx: &mut HostCtx) {
-    for port in ctx.sched.take_given_up() {
+    for Probe { port, .. } in ctx.sched.take_given_up() {
         ctx.finals
             .push((port, PortState::Filtered, Reason::NoResponse));
     }

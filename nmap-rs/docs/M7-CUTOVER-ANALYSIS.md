@@ -242,7 +242,7 @@ will be measured.
 | Group sizes for SCTP scans (128) | `scan_engine.cc:1222-1225` | the port has no SCTP scan to compare | when SCTP scans are ported |
 | The first-group rule at `-T4` (8) and `-T5` (none) | `scan_engine.cc:1228-1238` | — | **measured at step a** (§10) |
 | A repeated target starts a new group as root | `targets.cc:306-313` | — | **measured at step a** (§10) |
-| FreeBSD forms the same groups | — | no FreeBSD here | CI's VM job, when CI runs |
+| FreeBSD forms the same groups | — | — | **measured on 15.1**: the port groups as 7.94 does there. Both differ from Linux, as a `lo0` alias is its own source (`hostgroups.rs`, `a_routed_run_groups_by_route`) |
 | IPv6 targets group the same way | `targets.cc:287` | no IPv6 here | CI, when CI runs |
 
 ## 7. Proposed build order

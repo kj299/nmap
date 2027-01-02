@@ -7301,5 +7301,23 @@
     "expect": [
       "osscan::tests::only_what_the_seq_replies_left_open_is_asked_again"
     ]
+  },
+  {
+    "name": "OS battery: a scan delay does not lengthen the wait for SEQ replies",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        SEQ_REPLY_TIMEOUT.max(Duration::from_millis(self.scan_delay_ms))",
+    "new": "        SEQ_REPLY_TIMEOUT",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+    ],
+    "expect": [
+      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+    ]
   }
 ]

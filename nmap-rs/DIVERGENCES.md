@@ -1391,22 +1391,32 @@ narrower *rendering* of the same result.
       them only for the `SEQ` probes that had no reply: seven probes a round
       more. A reply to a `SEQ` probe, a reset too, now serves for the `OPS`
       and `WIN` of its number, and one to the first for `T1`; what is missing
-      when all six are answered, or a second after the last, is asked again.
+      when all six are answered, or a second after the last (or the scan
+      delay, if longer), is asked again.
       So against a host that sends a reset before its SYN/ACK, `T1`, `OPS` and
       `WIN` are those of the reset, as in 7.94. *Measured* the same with
-      `ipid_target.py`, in every mode, `lost`, `lost-1` and `lost-all` among
-      them.
+      `ipid_target.py`, in every mode, `lost`, `lost-1`, `lost-all` and `late`
+      among them.
 - [ ] `osscan-seq-wait-fixed` (`sys::osscan::SEQ_REPLY_TIMEOUT`; ports
       `timeProbeTimeout`, `osscan2.cc:1669`) — **an unanswered `SEQ` probe is
-      waited for for a second**, 7.94's time for a host it has not measured.
-      It has mostly measured it, in the port scan, and waits less or more by
-      that; the port's OS scan is not given the time. Read, not measured.
+      waited for for a second** (or the scan delay, if longer), 7.94's default
+      for a host it has not measured. It has mostly measured it, in the port
+      scan, and waits by that; if not, `-T` and `--initial-rtt-timeout` set
+      it. The port's OS scan is given none of these. Read, not measured.
       Open.
+- [ ] `osscan-drain-without-end` (`sys::osscan::run_round`; ports
+      `doTUITests`, `osscan2.cc:627`) — **a target that keeps sending holds the
+      scan up for as long as it does.** After the last probe of a round the
+      port listens until nothing has come for 1.5 s, and each packet from the
+      target that the capture lets through starts that again: one a second is
+      enough. 7.94 stops listening 0.2 s past its deadline. Read, not
+      measured. Found in review of `osscan-battery-always-whole`. Open.
 - [ ] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
       `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ` six
       that gets no answer is sent once; 7.94 sends it up to three times
-      more.** One lost packet is then an `R=N` in the port's fingerprint, or
-      leaves out `OPS` and `WIN`. *Measured* with `ipid_target.py` (`bad-ts`,
+      more.** One lost packet is then an `R=N` in the port's fingerprint,
+      for any of them but `OPS` and `T1`, which are themselves a second try.
+      *Measured* with `ipid_target.py` (`bad-ts`,
       whose SYN/ACKs are not taken): four times each in 7.94. Open.
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
@@ -2838,8 +2848,8 @@ legitimately run-to-run variable.
       are compared strictly. Their *presence* is not comparable between the two tools.
       Each needs at least two usable samples, and C nmap discards the sample from any
       probe it retransmitted (`osscan2.cc`: "Retransmitted ipid is useless"), so under
-      packet loss it emits fewer of these than a clean run. This port re-sends the whole
-      battery per round rather than retransmitting individual probes, so its samples always
+      packet loss it emits fewer of these than a clean run. This port sends the battery
+      again per round rather than retransmitting individual probes, so its samples always
       come from first transmissions. Comparing presence would diff the two tools' luck
       rather than their fidelity — the CI runner produced exactly that, with C nmap
       omitting `II` after an `IE` retransmission while this port emitted `II=I`. The

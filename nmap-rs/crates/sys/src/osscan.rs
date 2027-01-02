@@ -63,8 +63,9 @@ pub const IDEAL_SEQ_SPAN: Duration = Duration::from_millis(500);
 
 /// How long to keep listening after the last probe before giving up on stragglers.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
-/// How long an unanswered `SEQ` probe holds the rest of the battery back: what 7.94 waits
-/// for a host whose round-trip time it has not measured (`osscan2.cc:1655-1666`).
+/// How long an unanswered `SEQ` probe holds the rest of the battery back, at the least:
+/// what 7.94 waits by default for a host whose round-trip time it has not measured
+/// (`osscan2.cc:1669-1680`).
 const SEQ_REPLY_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Capture backlog.
 const CAPTURE_CAPACITY: usize = 2048;
@@ -130,6 +131,13 @@ impl Pace {
             PROBE_DELAY
         };
         least.max(Duration::from_millis(self.scan_delay_ms))
+    }
+
+    /// How long after the last `SEQ` probe its replies are waited for. The probe after it
+    /// has to hold off for the scan delay anyway, and the C reads until then
+    /// (`osscan2.cc:534-585`).
+    fn seq_wait(&self) -> Duration {
+        SEQ_REPLY_TIMEOUT.max(Duration::from_millis(self.scan_delay_ms))
     }
 }
 
@@ -356,8 +364,9 @@ where
         if !matches!(probe, OsProbe::Seq(_)) && !waited {
             waited = true;
             if let Some(sent) = last_seq {
+                let wait = pace.seq_wait();
                 while !out.seq_served_for_ops() {
-                    let remaining = SEQ_REPLY_TIMEOUT.saturating_sub(sent.elapsed());
+                    let remaining = wait.saturating_sub(sent.elapsed());
                     // A target that sends without end is not read without end.
                     if remaining.is_zero() {
                         break;
@@ -568,7 +577,7 @@ pub struct OsScanRules {
 
 /// Run OS detection against one host, retrying until it matches or the tries run out.
 ///
-/// Ports the loop in `os_scan_ipv4`: each round sends the whole battery afresh, because a
+/// Ports the loop in `os_scan_ipv4`: each round sends the battery afresh, because a
 /// probe dropped in one round may be answered in the next. A round that scores a **perfect
 /// match** ends the scan (`endRound`'s completion test), and a fingerprint not fit to
 /// submit gets two rounds at most (`expireUnmatchedHosts`); otherwise the best round
@@ -932,6 +941,16 @@ mod tests {
             let window = test(TestId::Win).and_then(|t| t.get("W6"));
             assert_eq!(window, (answered.len() == 6).then_some("45"));
             assert_eq!(test(TestId::Ops).is_some(), answered.len() == 6);
+        }
+    }
+
+    /// The next probe keeps its distance from the last `SEQ` one, and a reply that comes
+    /// before it goes still counts.
+    #[test]
+    fn a_long_scan_delay_gives_the_seq_replies_as_long() {
+        for (scan_delay_ms, wait) in [(0, 1000), (1000, 1000), (5000, 5000)] {
+            let wait = Duration::from_millis(wait);
+            assert_eq!(Pace::new(scan_delay_ms).seq_wait(), wait);
         }
     }
 

@@ -200,7 +200,9 @@ narrower *rendering* of the same result.
       the address up (`user-set`) with every port at its no-response default.
       Measured at IPv6 scans step e: `-sS -Pn` of 192.0.2.77, an unused address on
       this VM's own /24, gives `hosts up=0 down=1` under 7.94 and the host up with 3
-      filtered ports here. No CI gate has an on-link IPv4 neighbor.
+      filtered ports here. No CI gate has an on-link IPv4 neighbor. The ping also
+      tells 7.94 how long the host takes: if no port answers, the port scan and `-O` of
+      the port wait for `--initial-rtt-timeout` at first.
 - [ ] `on-link-mac-address-line-unported` (`core::output`) — for an on-link target,
       7.94 prints the MAC its ARP or ND ping found ("MAC Address: 02:00:00:00:00:02
       (Unknown)", with the vendor from `nmap-mac-prefixes`) and lists it in XML as
@@ -1285,8 +1287,10 @@ narrower *rendering* of the same result.
       `doSeqTests`, `doTUITests`) — **OS detection finishes one host before
       it starts the next.** 7.94 takes a group at once, each host with its
       own gap, so the waits overlap. The port's add up: two rounds at
-      `-T1 -O` are some 11.5 minutes a host. No probe leaves too early.
-      Arithmetic, not measured. Open.
+      `-T1 -O` are some 11.5 minutes a host. Arithmetic, not measured. And a
+      host nothing was measured of is waited for as the others of the group
+      answer (`stats->to`, `osscan2.cc:1674-1676`), where the port gives it
+      `--initial-rtt-timeout`. Open.
 - [x] `osscan-probe-order` (`core::osprobe::build::OsProbe::all`,
       `sys::osscan::seq_inputs`; ports `buildTUIProbeList`,
       `osscan2.cc:1921`, `:1964`, `:1984`, `:2447-2461`) — **a host with one
@@ -1392,22 +1396,43 @@ narrower *rendering* of the same result.
       them only for the `SEQ` probes that had no reply: seven probes a round
       more. A reply to a `SEQ` probe, a reset too, now serves for the `OPS`
       and `WIN` of its number, and one to the first for `T1`; what is missing
-      when all six are answered, or a second after the last (or the scan
-      delay, if longer), is asked again.
+      when all six are answered, or are waited for no more, is asked again.
       So against a host that sends a reset before its SYN/ACK, `T1`, `OPS` and
       `WIN` are those of the reset, as in 7.94. *Measured* the same with
       `ipid_target.py`, in every mode, `lost`, `lost-1`, `lost-all` and `late`
       among them.
-- [ ] `osscan-seq-wait-fixed` (`sys::osscan::Pace::timeout`; ports
-      `timeProbeTimeout`, `osscan2.cc:1669`) — **what the port scan measured of
-      a host is not used to time its OS scan.** 7.94 waits by it from the
-      first probe. The port starts from `--initial-rtt-timeout`, a second by
-      default, and goes by the answers from the first one on, a late one to
-      a `SEQ` probe too. So a host that answers none of those is waited for
-      longer, and one whose first answer takes longer than the `SEQ` probes
-      are waited for (1.5 s, or 1 s under `-T4`) is sent the others again too
-      soon, which costs `II` and `SS`. *Measured* with `ipid_target.py`
-      (`lost-all`): 2.8 s for the run, 1.7 s in 7.94. Open.
+- [x] `osscan-seq-wait-fixed` (`core::model::Host::rtt`,
+      `sys::osscan::Pace::new`; ports `timeProbeTimeout`, `osscan2.cc:1669`) —
+      **what the port scan had measured of a host was not used to time its OS
+      scan.** 7.94 keeps it on the host (`Target::to`) and waits by it from the
+      first probe. The port started from `--initial-rtt-timeout`, a second by
+      default. So a host that answered no probe was waited for longer, and one
+      whose first answer took longer than the `SEQ` probes were waited for
+      (1.5 s, or 1 s under `-T4`) was sent the others again too soon, which
+      cost `II` and `SS`. Now either port scan hands it over with the host.
+      An answer to a `SEQ` probe that is waited for no more tells 7.94 nothing
+      (`osscan2.cc:2000`), nor the port any more, but for a host of which
+      nothing at all was measured; there 7.94 mostly has the time of a ping.
+      Pinned by `the_wait_starts_from_what_the_port_scan_measured`,
+      `an_answer_that_is_too_late_still_tells_something`, and by
+      `ipid_target.py` (`slower`, `later`, and the time of every mode of one round).
+- [x] `osscan-served-probe-sent-again` (`sys::osscan::Battery::drop_answered`;
+      `osscan2.cc:1929-1945`, `:2671`, `:2693`) — **deliberate: a probe whose
+      answer is there already is not sent again.** The answer to a `SEQ`
+      probe also serves for the `OPS` probe of its number. If it comes when
+      that one is in line already, or has gone, 7.94 sends it all the same, has
+      no use for its own answer, does not count it as answered, and sends it
+      three times more. The port is done with it. The tests are the same.
+      *Measured* with `ipid_target.py` (`later`): the last two `OPS` probes
+      four times each in 7.94; here one of them, once.
+- [ ] `osscan-no-rest-between-rounds` (`sys::osscan::scan_host_rounds`;
+      `osscan2.cc:3464-3467`) — **a retry round of an IPv4 OS scan starts at
+      once.** 7.94 rests a second before every round but the first, and another
+      second and a half before the fourth. So the port is done sooner, but what
+      disturbed one round (a rate limit, a passing loss) has less time to pass
+      before the next. *Measured* with `ipid_target.py`: 3.5 s in 7.94 and 2.6 s
+      here for two rounds (`half-open`), 5.6 s and 3.9 s for three
+      (`changed`). Open.
 - [x] `osscan-drain-without-end` (`sys::osscan::run_round`,
       `sys::fpengine::run_round`; for IPv4 ports `doTUITests`,
       `osscan2.cc:627`) — **a target that kept sending held the scan up for as long as it did**, over

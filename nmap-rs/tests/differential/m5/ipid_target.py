@@ -22,7 +22,16 @@ namespace of its own with no other interface up, so nothing can leave the machin
   lost-all as shared, but none of the six gets one
   late     as shared, but the answers to SYN probes take 0.3 s, and the tools are
            given `--min-rtt-timeout 1s`
+  later    as late, but they take 0.25 s, and the tools are given no such option: nobody
+           waits that long, and an answer that comes too late does not tell them to. Which OPS probes and T1
+           go, and how often, is not compared (`osscan-served-probe-sent-again`), nor is
+           T4, which comes behind them in line
+  longer   as shared, but the answers to the port scan take 35 ms and those to the OS probes
+           0.17 s: longer than they are waited for by the former, but less than it takes
+           until the next SEQ probe has gone and it is seen that they are overdue
   slow     as shared, but every answer takes 0.6 s
+  slower   as shared, but every answer takes 1.7 s, longer than the SEQ probes would be
+           waited for had the port scan not told how long it takes
   flood    as shared, and once it has been sent an OS probe the host sends an echo
            reply nobody asked for, five times a second, for as long as it is there
   again    as shared, but of each probe after the SEQ six the first try gets no answer
@@ -34,7 +43,8 @@ namespace of its own with no other interface up, so nothing can leave the machin
 The probes of both tools are compared too: the order in which each kind is first sent
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs; which of
 the SYN ones were sent, by their number (0-5 `SEQ`, 6-11 `OPS`, 13 `T1`); how often each
-probe was sent; and the tests that come of them.
+probe was sent; the tests that come of them; and how long the run takes, give or take
+half a second, if it is one round.
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
@@ -103,8 +113,10 @@ class Target(threading.Thread):
         head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), self.ip_id(proto), 0, 128,
                            proto, 0, socket.inet_aton(TARGET), dst)
         packet = head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body
-        if self.mode == "slow":
-            threading.Timer(0.6, self.write, (packet,)).start()
+        if self.mode == "longer":
+            threading.Timer(0.17 if hasattr(self, "base") else 0.035, self.write, (packet,)).start()
+        elif self.mode in ("slow", "slower"):
+            threading.Timer(0.6 if self.mode == "slow" else 1.7, self.write, (packet,)).start()
         else:
             self.write(packet)
 
@@ -177,8 +189,9 @@ class Target(threading.Thread):
             reply = (0, seq + (flags >> 1 & 1) + (flags & 1), 0x14, self.closed_window(), b"")
         elif opts:
             self.kinds.append("T-open")
-        if reply and self.mode == "late" and len(opts) > 4 and dport == OPEN and not flags & 0xC1:
-            threading.Timer(0.3, self.reply, (ip, dport, sport, *reply)).start()
+        if reply and self.mode in ("late", "later") and len(opts) > 4 and dport == OPEN and not flags & 0xC1:
+            # `later`: half way between two probes, so that neither is a race.
+            threading.Timer(0.3 if self.mode == "late" else 0.25, self.reply, (ip, dport, sport, *reply)).start()
         elif reply:
             self.reply(ip, dport, sport, *reply)
 
@@ -236,7 +249,9 @@ def scan(binary, mode, data):
     normal = os.path.join(data, os.path.basename(binary))
     cmd = [binary, "-n", "-Pn", "-sS", "-O", "-d", "-p", f"{OPEN},{CLOSED}", "--max-os-tries", {"half-open": "2", "changed": "3"}.get(mode, "1"), "-oX", "-", "-oN", normal, TARGET]
     cmd[1:1] = {"ttl": ["--ttl", "99"], "late": ["--min-rtt-timeout", "1s"]}.get(mode, [])
+    began = time.time()
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "NMAPDIR": DATA}, cwd=data)
+    took = time.time() - began
     target.stop = True
     target.join()
     out = run.stdout.replace("&#xa;", "\n").replace("&#x25;", "%")
@@ -250,6 +265,8 @@ def scan(binary, mode, data):
     xml = re.search(r'<osfingerprint fingerprint="([^"]*)"', out)
     first = list(dict.fromkeys(target.kinds))
     return {
+        # The port does not rest between rounds (`osscan-no-rest-between-rounds`).
+        **({"seconds": took} if mode not in ("half-open", "changed") else {}),
         "TI CI II SS": tuple(attrs.get(k) for k in ("TI", "CI", "II", "SS")),
         "TS": attrs.get("TS"),
         "uptime": "<uptime " in out,
@@ -257,8 +274,8 @@ def scan(binary, mode, data):
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
-        "SYN probes": syn_probes(target.syns) if mode not in ("half-open", "changed") else len(target.syns),
-        "times sent": sorted(target.tries.items(), key=str) if mode not in ("half-open", "changed") else "not compared",
+        "SYN probes": syn_probes(target.syns) if mode not in ("half-open", "changed", "later") else len(target.syns) if mode != "later" else "not compared",
+        "times sent": sorted((t for t in target.tries.items() if mode != "later" or t[0] not in (*range(6, 12), 13, 16)), key=str) if mode not in ("half-open", "changed") else "not compared",
         "all tests": re.findall(r"(?:ECN|T[1-7]|U1|IE)\([^)]*\)", joined) if mode in ("again", "silent") else "not compared",
         "OPS WIN T1": re.findall(r"(?:OPS|WIN|T1)\([^)]*\)", joined) if mode != "half-open" else "not compared",
         "line breaks in the XML fingerprint": bool(re.search(r'<osfingerprint [^>]*\n', run.stdout)),
@@ -319,7 +336,9 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "slow", "flood", "again", "silent", "changed"]:
+        # Both have been run before one is timed.
+        scan(nmap, "shared", data), scan(port, "shared", data)
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "later", "longer", "slow", "slower", "flood", "again", "silent", "changed"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:
@@ -327,7 +346,7 @@ def main():
                     differ += not good
                     print(f"{'ok  ' if good else 'DIFF'} {mode:8} {what}: 7.95 {HALF_OPEN[what]}  port {b[what]}  (7.94 {a[what]})")
                     continue
-                same = a[what] == b[what]
+                same = a[what] == b[what] if what != "seconds" else abs(a[what] - b[what]) < 0.5
                 differ += not same
                 print(f"{'ok  ' if same else 'DIFF'} {mode:8} {what}: nmap {a[what]}" + ("" if same else f"  port {b[what]}"))
             if os.environ.get("V"):

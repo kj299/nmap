@@ -263,6 +263,9 @@ pub struct Host {
     /// is up, and 7.94 still prints why (`Host is up, received …`) on the
     /// header it writes for a timed-out host. `None` otherwise.
     pub discarded_reason: Option<Reason>,
+    /// What the port scan measured of how long the host takes to answer (C's
+    /// `Target::to`), which OS detection starts from. `None` if it timed no answer.
+    pub rtt: Option<crate::timing::TimeoutInfo>,
 }
 
 impl Host {
@@ -277,6 +280,7 @@ impl Host {
             timed_out: false,
             clock: crate::hosttimeout::HostClock::new(0),
             discarded_reason: None,
+            rtt: None,
         }
     }
 

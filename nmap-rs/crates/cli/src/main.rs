@@ -1304,6 +1304,7 @@ async fn run_os_detection(once: &RunOnce, cfg: &RunConfig, results: &mut ScanRes
                 max_tries: cfg.max_os_tries.unwrap_or(nmap_sys::osscan::MAX_OS_TRIES),
                 submission: known,
                 timing: cfg.timing_params(),
+                rtt: host.rtt,
                 host: facts,
                 ttl: cfg.ttl,
                 source: match once.source {

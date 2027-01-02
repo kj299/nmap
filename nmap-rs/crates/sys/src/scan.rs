@@ -182,6 +182,7 @@ fn finish_host(mut ctx: HostCtx, end: Timeval) -> Host {
             .push(Port::new(port, Protocol::Tcp, state, reason));
     }
     ctx.host.ports.sort_by_key(|p| (p.protocol, p.number));
+    ctx.host.rtt = ctx.sched.rtt();
     ctx.host
 }
 
@@ -1071,6 +1072,8 @@ mod tests {
         let closed = host.ports.iter().find(|p| p.number == closed_port).unwrap();
         assert_eq!(closed.state, PortState::Closed);
         assert_eq!(closed.reason, Reason::ConnRefused);
+        // OS detection goes by it.
+        assert!(host.rtt.is_some());
 
         let numbers: Vec<u16> = host.ports.iter().map(|p| p.number).collect();
         let mut sorted = numbers.clone();

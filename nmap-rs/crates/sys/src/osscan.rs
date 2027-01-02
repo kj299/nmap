@@ -109,7 +109,7 @@ pub struct Pace {
     last_sent: Instant,
     /// The bounds on the time an answer may take.
     params: TimingParams,
-    /// What the answers so far say of it.
+    /// What the answers so far say of it, those to the port scan too.
     to: TimeoutInfo,
     /// How many probes may be out at once.
     perf: PerfVars,
@@ -119,9 +119,15 @@ pub struct Pace {
 }
 
 impl Pace {
-    /// A pace that keeps `scan_delay_ms`, counted from now, and goes by the timing options.
+    /// A pace that keeps `scan_delay_ms`, counted from now, and goes by the timing options
+    /// and by what the port scan measured of the host, `rtt`.
     #[must_use]
-    pub fn new(scan_delay_ms: u64, params: TimingParams, template: TimingTemplate) -> Self {
+    pub fn new(
+        scan_delay_ms: u64,
+        params: TimingParams,
+        template: TimingTemplate,
+        rtt: Option<TimeoutInfo>,
+    ) -> Self {
         let now = Instant::now();
         let perf = PerfVars::new(template, params.min_parallelism, params.max_parallelism);
         Pace {
@@ -129,7 +135,7 @@ impl Pace {
             began: now,
             last_sent: now,
             params,
-            to: TimeoutInfo::new(&params),
+            to: rtt.unwrap_or_else(|| TimeoutInfo::new(&params)),
             perf,
             window: TimingVals::new_host(&perf),
             last_drop: now,
@@ -250,9 +256,11 @@ impl Battery {
             if let Some(p) = self.out.iter().find(is_it) {
                 pace.answered(p, self.out.len());
             } else if let Some(p) = self.given_up.iter().find(is_it) {
-                // Too late for the C, which has the port scan's times to go by. Sent once,
-                // a `SEQ` probe leaves no doubt which try this answers.
-                if p.resends == 0 {
+                // Too late for the C (`osscan2.cc:2000`), and so for us, unless there is
+                // nothing else to go by: of the host discovery and the other hosts of a
+                // group, which the C has too, we know nothing. Sent once, a `SEQ` probe
+                // leaves no doubt which try this answers.
+                if p.resends == 0 && pace.to.srtt < 0 {
                     pace.took(p);
                 }
             }
@@ -732,6 +740,9 @@ pub struct OsScanRules {
     /// The timing options, for how long an answer is waited for and how many probes may
     /// wait for one at once.
     pub timing: TimingParams,
+    /// What the port scan measured of how long the host takes to answer
+    /// ([`nmap_core::model::Host::rtt`]).
+    pub rtt: Option<TimeoutInfo>,
     /// What we know of the host ourselves: its distance, and whether it is this machine,
     /// by which its IP IDs are read too.
     pub host: HostFacts,
@@ -782,7 +793,12 @@ where
     let mut unsent = Vec::new();
     let template = TimingTemplate::from_level(rules.submission.timing_level);
     let template = template.unwrap_or(TimingTemplate::Normal);
-    let mut pace = Pace::new(rules.submission.scan_delay_ms, rules.timing, template);
+    let mut pace = Pace::new(
+        rules.submission.scan_delay_ms,
+        rules.timing,
+        template,
+        rules.rtt,
+    );
 
     loop {
         let Ok(source) = open_source(&params) else {
@@ -998,7 +1014,7 @@ mod tests {
 
     /// A pace with the default timing, but for an answer's being given `ms` at first.
     fn pace(ms: i64) -> Pace {
-        Pace::new(0, patience(ms), TimingTemplate::Normal)
+        Pace::new(0, patience(ms), TimingTemplate::Normal, None)
     }
 
     fn patience(ms: i64) -> TimingParams {
@@ -1138,7 +1154,7 @@ mod tests {
                 max_rtt_timeout_ms: 700,
                 ..patience(700)
             };
-            let mut pace = Pace::new(0, timing, TimingTemplate::Normal);
+            let mut pace = Pace::new(0, timing, TimingTemplate::Normal, None);
             let (seen, capture) = scan_host(
                 &mut sender,
                 source,
@@ -1184,7 +1200,7 @@ mod tests {
     #[test]
     fn a_long_scan_delay_gives_the_replies_as_long() {
         for (scan_delay_ms, wait) in [(0, 1000), (1000, 1000), (5000, 5000)] {
-            let pace = Pace::new(scan_delay_ms, patience(1000), TimingTemplate::Normal);
+            let pace = Pace::new(scan_delay_ms, patience(1000), TimingTemplate::Normal, None);
             assert_eq!(pace.timeout(), Duration::from_millis(wait));
         }
     }
@@ -1263,7 +1279,7 @@ mod tests {
                 min_rtt_timeout_ms: 400,
                 ..patience(400)
             };
-            let mut pace = Pace::new(0, timing, TimingTemplate::Normal);
+            let mut pace = Pace::new(0, timing, TimingTemplate::Normal, None);
             let (sent, out) = answered_after(after, &mut pace).await;
             let times = |probe| sent.iter().filter(|q| **q == probe).count();
             assert_eq!(times(OsProbe::Ie(0)), after);
@@ -1288,8 +1304,30 @@ mod tests {
         assert!(pace.to.srtt > 0);
     }
 
+    /// What the port scan measured is gone by from the first probe on, and the answers to
+    /// these are added to it.
+    #[tokio::test]
+    async fn the_wait_starts_from_what_the_port_scan_measured() {
+        let timing = patience(2000);
+        let mut to = TimeoutInfo::new(&timing);
+        to.adjust(20_000, &timing);
+        let mut pace = Pace::new(0, timing, TimingTemplate::Normal, Some(to));
+        let began = Instant::now();
+        answered_after(usize::MAX, &mut pace).await;
+        // Otherwise the three are waited for four times for two seconds.
+        assert!(began.elapsed() < Duration::from_secs(4));
+
+        let gone = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        pace.took(&InFlight {
+            probe: OsProbe::U1,
+            resends: 0,
+            sent: gone(100).expect("a clock past its first second"),
+        });
+        assert!((30_000..90_000).contains(&pace.to.srtt), "{:?}", pace.to);
+    }
+
     /// An answer that comes when none is waited for any more still tells how long they
-    /// take, if it is to a probe sent once; and of an echo reply to a later try the IP ID
+    /// take, if it is to a probe sent once and nothing has told it before; and of an echo reply to a later try the IP ID
     /// is of no use then either.
     #[test]
     fn an_answer_that_is_too_late_still_tells_something() {
@@ -1304,14 +1342,24 @@ mod tests {
         let port = nmap_core::osprobe::build::source_port(OsProbe::Seq(0), &p).expect("port");
         let syn_ack = tcp(port, 7, p.tcp_seq_base + 1, TH_SYN | TH_ACK, 9);
         let reset = tcp(port, 7, p.tcp_seq_base + 1, TH_RST | TH_ACK, 9);
-        for (segment, learnt) in [(syn_ack, true), (reset, false)] {
-            let (mut pace, mut round) = (pace(500), RoundCapture::default());
+        let known = TimeoutInfo {
+            srtt: 300_000,
+            rttvar: 50_000,
+            timeout: 500_000,
+        };
+        for (segment, rtt, learnt) in [
+            (&syn_ack, None, true),
+            (&syn_ack, Some(known), false),
+            (&reset, None, false),
+        ] {
+            let mut pace = Pace::new(0, patience(500), TimingTemplate::Normal, rtt);
+            let mut round = RoundCapture::default();
             let mut battery = Battery::default();
             battery.add([OsProbe::Ops(0), OsProbe::Ops(1)]);
             battery.out = vec![gone(OsProbe::Seq(0), 0), gone(OsProbe::Ie(0), RESENDS)];
             battery.expire(pace.timeout());
             assert!(battery.out.is_empty());
-            let frame = ipv4(&p, 6, 61, 50, true, &segment);
+            let frame = ipv4(&p, 6, 61, 50, true, segment);
             battery.receive(&frame, false, &p, &mut pace, &mut round);
             assert_eq!(pace.timeout() > Duration::from_millis(600), learnt);
             // Either way it has served for the first `OPS`.
@@ -1371,7 +1419,7 @@ mod tests {
         let source = Scripted {
             frames: Arc::default(),
         };
-        let mut narrow = Pace::new(0, one, TimingTemplate::Normal);
+        let mut narrow = Pace::new(0, one, TimingTemplate::Normal, None);
         let (mut p3, mut n) = (p, numbers);
         p3.open_tcp_port = None;
         p3.closed_tcp_port = None;
@@ -1414,7 +1462,8 @@ mod tests {
         }
     }
 
-    /// An OS scan that nothing answers.
+    /// An OS scan that nothing answers, of a host that did answer the port scan: it goes by
+    /// that, not by the two seconds it would wait otherwise.
     async fn silent_scan(max_tries: usize, submission: SubmissionInputs) -> OsScanResult {
         let mut sender = MockSender::default();
         let silent = |_: &ProbeParams| {
@@ -1422,16 +1471,27 @@ mod tests {
                 frames: Arc::new(Mutex::new(Vec::new())),
             })
         };
+        let timing = TimingParams {
+            min_rtt_timeout_ms: 20,
+            ..patience(2000)
+        };
+        let mut to = TimeoutInfo::new(&timing);
+        to.adjust(1, &timing);
         let rules = OsScanRules {
             max_tries,
             submission,
-            timing: patience(20),
+            timing,
+            rtt: Some(to),
             host: HostFacts::default(),
             ttl: None,
             source: None,
         };
         let db = FingerPrintDb::default();
+        let began = Instant::now();
         let r = scan_host_rounds(&mut sender, silent, params(), numbers, &db, &rules, None).await;
+        // Some 2.5 s a round, or else more than ten.
+        let rounds = u32::try_from(r.rounds.len()).expect("a few");
+        assert!(began.elapsed() < Duration::from_secs(7).saturating_mul(rounds));
         assert_eq!(sender.sent.len(), r.rounds.len().saturating_mul(SILENT));
         r
     }
@@ -1447,6 +1507,7 @@ mod tests {
                 max_tries: 1,
                 submission: SubmissionInputs::default(),
                 timing: patience(50),
+                rtt: None,
                 host: HostFacts {
                     is_localhost,
                     has_mac_address: false,
@@ -1508,6 +1569,7 @@ mod tests {
             max_tries: 2,
             submission: SubmissionInputs::default(),
             timing: TimingParams::default(),
+            rtt: None,
             host: HostFacts::default(),
             ttl: None,
             source: None,
@@ -1664,6 +1726,7 @@ mod tests {
                 ..SubmissionInputs::default()
             },
             timing: TimingParams::default(),
+            rtt: None,
             host: HostFacts::default(),
             ttl: None,
             source: None,
@@ -1712,10 +1775,10 @@ mod tests {
     /// past a second leaves the ISNs unjudged, as in 7.94 (`osscan2.cc:2333`).
     #[test]
     fn a_scan_delay_stretches_the_seq_probes_and_reaches_their_analysis() {
-        let pace = Pace::new(300, patience(1000), TimingTemplate::Normal);
+        let pace = Pace::new(300, patience(1000), TimingTemplate::Normal, None);
         assert_eq!(pace.gap(OsProbe::Seq(1)), Duration::from_millis(300));
         assert_eq!(pace.gap(OsProbe::U1), Duration::from_millis(300));
-        let pace = Pace::new(50, patience(1000), TimingTemplate::Normal);
+        let pace = Pace::new(50, patience(1000), TimingTemplate::Normal, None);
         assert_eq!(pace.gap(OsProbe::Seq(1)), SEQ_PROBE_DELAY);
         assert_eq!(pace.gap(OsProbe::U1), Duration::from_millis(50));
 

@@ -7575,8 +7575,8 @@
   {
     "name": "OS resends: a late answer tells nothing of the time it takes",
     "file": "crates/sys/src/osscan.rs",
-    "old": "                if p.resends == 0 {\n",
-    "new": "                if p.resends > 9 {\n",
+    "old": "if p.resends == 0 && pace",
+    "new": "if false && p.resends == 0 && pace",
     "cmd": [
       "cargo",
       "test",
@@ -7974,6 +7974,115 @@
     ],
     "expect": [
       "engine::tests::a_port_given_twice_is_scanned_once"
+    ]
+  },
+  {
+    "name": "OS wait: the port scan tells nothing",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "to: rtt.unwrap_or_else(|| TimeoutInfo::new(&params)),",
+    "new": "to: TimeoutInfo::new(&params),",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_wait_starts_from_what_the_port_scan_measured"
+    ],
+    "expect": [
+      "osscan::tests::the_wait_starts_from_what_the_port_scan_measured"
+    ]
+  },
+  {
+    "name": "OS wait: a raw scan does not hand it over",
+    "file": "crates/sys/src/group.rs",
+    "old": "    host.rtt = ctx.sched.rtt();\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "group::tests::a_host_slower_than_the_first_timeout_is_scanned"
+    ],
+    "expect": [
+      "group::tests::a_host_slower_than_the_first_timeout_is_scanned"
+    ]
+  },
+  {
+    "name": "OS wait: a connect scan does not hand it over",
+    "file": "crates/sys/src/scan.rs",
+    "old": "    ctx.host.rtt = ctx.sched.rtt();\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "scan::tests::scans_open_and_closed_ports_on_localhost"
+    ],
+    "expect": [
+      "scan::tests::scans_open_and_closed_ports_on_localhost"
+    ]
+  },
+  {
+    "name": "OS wait: a host that did not answer has one too",
+    "file": "crates/core/src/engine.rs",
+    "old": "(self.to.srtt >= 0).then_some(self.to)",
+    "new": "Some(self.to)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-core",
+      "--lib",
+      "--no-fail-fast",
+      "--",
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ],
+    "expect": [
+      "engine::tests::untimed_reply_resolves_without_touching_cwnd"
+    ]
+  },
+  {
+    "name": "OS wait: a late answer counts beside what was measured",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "if p.resends == 0 && pace.to.srtt < 0 {",
+    "new": "if p.resends == 0 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ],
+    "expect": [
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ]
+  },
+  {
+    "name": "OS wait: the rounds are not told",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        rules.rtt,\n",
+    "new": "        None,\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::one_try_is_one_round_even_when_unfit"
+    ],
+    "expect": [
+      "osscan::tests::one_try_is_one_round_even_when_unfit"
     ]
   }
 ]

@@ -1060,6 +1060,11 @@ impl HostScheduler {
         }
     }
 
+    /// What the answers so far say of how long the host takes, if one was timed.
+    pub fn rtt(&self) -> Option<TimeoutInfo> {
+        (self.to.srtt >= 0).then_some(self.to)
+    }
+
     /// Probes in flight right now.
     pub fn in_flight(&self) -> u32 {
         self.active
@@ -1762,6 +1767,7 @@ mod tests {
         let p = take(&mut s).unwrap();
         let (cwnd, timeout) = (s.cwnd(), s.probe_timeout_us(&lone()));
         let expected = s.timing.num_replies_expected;
+        assert!(s.rtt().is_none(), "nothing has answered yet");
         s.on_reply_untimed(p, 5_000, 0);
         assert_eq!(
             s.timing.num_replies_expected, expected,
@@ -1771,6 +1777,7 @@ mod tests {
         assert_eq!(s.resolved(), 1);
         assert!((s.cwnd() - cwnd).abs() < f64::EPSILON, "cwnd unchanged");
         assert_ne!(s.probe_timeout_us(&lone()), timeout, "the RTT still counts");
+        assert_eq!(s.rtt().map(|to| to.srtt), Some(5_000));
 
         let mut g = GroupScheduler::new(TimingTemplate::Normal, 0, 0);
         g.on_send();

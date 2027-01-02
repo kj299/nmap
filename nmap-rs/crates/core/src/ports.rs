@@ -16,6 +16,7 @@
 //! safer-than-C divergence — a bad data file degrades instead of aborting).
 
 use crate::model::Protocol;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 // ---- nmap-services table ---------------------------------------------------
@@ -52,11 +53,11 @@ impl ServiceTable {
                 continue;
             }
             if let Some(entry) = parse_service_line(trimmed) {
-                table
-                    .by_port
-                    .entry((entry.protocol, entry.port))
-                    .or_insert_with(|| entry.name.clone());
-                table.entries.push(entry);
+                // The first of two for one port is kept (`services.cc:241-249`).
+                if let Entry::Vacant(new) = table.by_port.entry((entry.protocol, entry.port)) {
+                    new.insert(entry.name.clone());
+                    table.entries.push(entry);
+                }
             }
         }
         table
@@ -430,6 +431,13 @@ domain\t53/udp\t0.213496
 
     fn table() -> ServiceTable {
         ServiceTable::parse(SAMPLE)
+    }
+
+    #[test]
+    fn a_port_listed_twice_is_one_port() {
+        let t = ServiceTable::parse("http 80/tcp 0.5\nweb 80/tcp 0.9\nhttp 80/udp 0.1\n");
+        assert_eq!(t.service_name(80, Protocol::Tcp), Some("http"));
+        assert_eq!(t.entries.len(), 2);
     }
 
     #[test]

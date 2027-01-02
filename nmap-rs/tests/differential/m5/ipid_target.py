@@ -22,6 +22,8 @@ namespace of its own with no other interface up, so nothing can leave the machin
   lost-all as shared, but none of the six gets one
   late     as shared, but the answers to SYN probes take 0.3 s, and the tools are
            given `--min-rtt-timeout 1s`
+  flood    as shared, and once it has been sent an OS probe the host sends an echo
+           reply nobody asked for, five times a second, for as long as it is there
   changed  as shared, for three rounds, and after the first the windows of the answers to
            ECN and from the closed port are others: the fingerprint has the tests of all
            rounds (in the text and in the XML)
@@ -72,7 +74,7 @@ class Target(threading.Thread):
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
         self.answered, self.half_open, self.wire, self.heads, self.udp, self.ecn = 0, {}, [], [], [], 0
-        self.syns = []
+        self.syns, self.flooded = [], 0
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -168,6 +170,14 @@ class Target(threading.Thread):
 
     def run(self):
         while not self.stop:
+            if self.mode == "flood" and self.syns and time.time() > self.flooded + 0.2:
+                self.flooded = time.time()
+                e = b"\0\0\0\0\xff\xff\xff\xff"
+                e = e[:2] + struct.pack("!H", checksum(e)) + e[4:]
+                # With an IP ID of its own, out of the way of the counter.
+                head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(e), 7, 0, 128, 1, 0,
+                                   socket.inet_aton(TARGET), socket.inet_aton(US))
+                os.write(self.tun, head[:10] + struct.pack("!H", checksum(head)) + head[12:] + e)
             if not select.select([self.tun], [], [], 0.1)[0]:
                 continue
             ip = os.read(self.tun, 65535)
@@ -281,7 +291,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "changed"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "flood", "changed"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:

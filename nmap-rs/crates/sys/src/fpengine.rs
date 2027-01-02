@@ -128,9 +128,23 @@ where
         send_probe(sender, probe, &mut sent);
     }
 
-    // Drain until nothing has arrived for DRAIN_TIMEOUT (or the capture ended).
-    while let Ok(Some(frame)) = tokio::time::timeout(DRAIN_TIMEOUT, capture.recv()).await {
+    // Until no answer has come for DRAIN_TIMEOUT (or the capture ended). Whatever else the
+    // target sends does not count, or it could hold the scan up for as long as it liked;
+    // each probe is answered once, so there is an end to it.
+    let mut answered = Instant::now();
+    loop {
+        let remaining = DRAIN_TIMEOUT.saturating_sub(answered.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(Some(frame)) = tokio::time::timeout(remaining, capture.recv()).await else {
+            break;
+        };
+        let known = responses.len();
         attribute(&frame.data, &mut sent, &mut responses, eth_included);
+        if responses.len() > known {
+            answered = Instant::now();
+        }
     }
     capture.stop();
     responses
@@ -602,6 +616,37 @@ mod tests {
         )
         .await;
         assert!(responses.is_empty());
+    }
+
+    /// What answers no probe, or one already answered, does not keep a round going; an
+    /// answer does, as long as there is one to come.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real capture thread and reads the system clock; Miri supports neither"
+    )]
+    async fn a_round_ends_while_the_target_keeps_sending() {
+        // The reply to S1, over and over, then S2's, then S3's: the last comes longer after
+        // the battery than a silence may be.
+        struct Endless(Instant);
+        impl PacketSource for Endless {
+            fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+                std::thread::sleep(Duration::from_millis(5));
+                let probe = match self.0.elapsed().as_millis() {
+                    0..1700 => 0,
+                    1700..2700 => 1,
+                    _ => 2,
+                };
+                Ok(Some(ipv6(THEM, US, 6, &tcp(22, 33000 + probe, 0x12))))
+            }
+        }
+        let (mut sender, p) = (MockSender::default(), params());
+        let round = run_round(&mut sender, Endless(Instant::now()), &p, false);
+        let out = tokio::time::timeout(Duration::from_secs(8), round).await;
+        let out = out.expect("the round ends");
+        for probe in [Fp6Probe::S1, Fp6Probe::S2, Fp6Probe::S3] {
+            assert!(out.contains_key(&probe), "{probe:?}");
+        }
     }
 
     #[test]

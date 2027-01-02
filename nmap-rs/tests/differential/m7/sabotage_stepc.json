@@ -7319,5 +7319,77 @@
     "expect": [
       "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
     ]
+  },
+  {
+    "name": "OS scan end: any packet keeps an IPv4 round going",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "if out.replies.len() > known {",
+    "new": "if out.replies.len() >= known {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+    ],
+    "expect": [
+      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+    ]
+  },
+  {
+    "name": "OS scan end: an answer does not keep an IPv4 round going",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "if out.replies.len() > known {",
+    "new": "if out.replies.len() > known + 99 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+    ],
+    "expect": [
+      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+    ]
+  },
+  {
+    "name": "OS scan end: any packet keeps an IPv6 round going",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "if responses.len() > known {",
+    "new": "if responses.len() >= known {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "fpengine::tests::a_round_ends_while_the_target_keeps_sending"
+    ],
+    "expect": [
+      "fpengine::tests::a_round_ends_while_the_target_keeps_sending"
+    ]
+  },
+  {
+    "name": "OS scan end: an answer does not keep an IPv6 round going",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "if responses.len() > known {",
+    "new": "if responses.len() > known + 99 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "fpengine::tests::a_round_ends_while_the_target_keeps_sending"
+    ],
+    "expect": [
+      "fpengine::tests::a_round_ends_while_the_target_keeps_sending"
+    ]
   }
 ]

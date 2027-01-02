@@ -1405,14 +1405,19 @@ narrower *rendering* of the same result.
       it. The port's OS scan is given none of these. Read, not measured.
       Open.
 - [x] `osscan-drain-without-end` (`sys::osscan::run_round`,
-      `sys::fpengine::run_round`; ports `doTUITests`, `osscan2.cc:627`) — **a
-      target that kept sending held the scan up for as long as it did**, over
+      `sys::fpengine::run_round`; for IPv4 ports `doTUITests`,
+      `osscan2.cc:627`) — **a target that kept sending held the scan up for as long as it did**, over
       IPv4 and IPv6. After the last probe of a round the port listened until
       nothing had come for 1.5 s, and each packet from the target that the
       capture let through started that again: one a second was enough. 7.94
       stops listening 0.2 s past its deadline. Now only an answer starts it
       again, and each probe is answered once, so a round ends 1.5 s after the
-      last of them. *Measured* for IPv4 with `ipid_target.py` (`flood`).
+      last of them. Over IPv6 a target that sent a thousand or more packets a
+      second could also hold up the `SEQ` probes, after each of which the port
+      read on while there was something to read; it reads until the next is
+      due. A host that answers after more than 1.5 s can lose a late answer it
+      did not before, where one in between was not needed. *Measured* for IPv4
+      with `ipid_target.py` (`flood`).
 - [ ] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
       `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ` six
       that gets no answer is sent once; 7.94 sends it up to three times

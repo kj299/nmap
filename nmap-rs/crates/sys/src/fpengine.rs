@@ -111,18 +111,23 @@ where
 
     let mut last_seq: Option<Instant> = None;
     for probe in seq {
-        if let Some(previous) = last_seq {
-            if let Some(deadline) = previous.checked_add(SEQ_PROBE_DELAY) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
+        // Until the next is due, and no longer, whatever the target sends: replies are read.
+        while let Some(previous) = last_seq {
+            let remaining = SEQ_PROBE_DELAY.saturating_sub(previous.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, capture.recv()).await {
+                Ok(Some(frame)) => {
+                    attribute(&frame.data, &mut sent, &mut responses, eth_included);
                 }
+                // The capture has ended: there is nothing to read, but the gap still holds.
+                Ok(None) => tokio::time::sleep(remaining).await,
+                Err(_) => {}
             }
         }
         send_probe(sender, probe, &mut sent);
         last_seq = Some(Instant::now());
-        // Drain what has already arrived, inside the pacing window.
-        drain_ready(&mut capture, &mut sent, &mut responses, eth_included).await;
     }
     for probe in rest {
         send_probe(sender, probe, &mut sent);
@@ -161,19 +166,6 @@ fn send_probe<S: RawSender>(sender: &mut S, probe: &Probe6, sent: &mut Vec<SentP
         sent_usec: usec,
         answered: false,
     });
-}
-
-/// Drain frames already queued (zero-timeout), attributing each.
-async fn drain_ready(
-    capture: &mut AsyncCapture,
-    sent: &mut [SentProbe],
-    responses: &mut HashMap<Fp6Probe, Fp6Response>,
-    eth_included: bool,
-) {
-    while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(0), capture.recv()).await
-    {
-        attribute(&frame.data, sent, responses, eth_included);
-    }
 }
 
 /// Attribute one captured frame to the first outstanding probe it answers.
@@ -647,6 +639,39 @@ mod tests {
         for probe in [Fp6Probe::S1, Fp6Probe::S2, Fp6Probe::S3] {
             assert!(out.contains_key(&probe), "{probe:?}");
         }
+    }
+
+    /// Nor does it hold up the `SEQ` probes, however fast it sends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a real capture thread and reads the system clock; Miri supports neither"
+    )]
+    async fn the_seq_probes_go_out_on_time_through_a_flood() {
+        struct Flood;
+        impl PacketSource for Flood {
+            fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+                Ok(Some(vec![0; 40]))
+            }
+        }
+        #[derive(Default)]
+        struct Timed(Vec<Instant>);
+        impl RawSender for Timed {
+            fn send(&mut self, packet: &[u8]) -> io::Result<usize> {
+                self.0.push(Instant::now());
+                Ok(packet.len())
+            }
+        }
+        let (mut sender, p) = (Timed::default(), params());
+        let round = run_round(&mut sender, Flood, &p, false);
+        let out = tokio::time::timeout(Duration::from_secs(20), round).await;
+        assert!(out.expect("the round ends").is_empty());
+        assert_eq!(sender.0.len(), 17);
+        let gaps: Vec<_> = sender.0.windows(2).map(|w| w[1] - w[0]).take(5).collect();
+        // A little short is the clock being read just before the probe is noted here.
+        let least = SEQ_PROBE_DELAY - Duration::from_millis(5);
+        assert!(gaps.iter().all(|g| *g >= least), "{gaps:?}");
+        assert!(gaps.iter().all(|g| *g < SEQ_PROBE_DELAY * 5), "{gaps:?}");
     }
 
     #[test]

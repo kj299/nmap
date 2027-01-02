@@ -7391,5 +7391,41 @@
     "expect": [
       "fpengine::tests::a_round_ends_while_the_target_keeps_sending"
     ]
+  },
+  {
+    "name": "OS scan end: an IPv6 SEQ probe waits for a quiet moment",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "            match tokio::time::timeout(remaining, capture.recv()).await {\n",
+    "new": "            while let Ok(Some(_)) = tokio::time::timeout(Duration::ZERO, capture.recv()).await {}\n            match tokio::time::timeout(remaining, capture.recv()).await {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "fpengine::tests::the_seq_probes_go_out_on_time_through_a_flood"
+    ],
+    "expect": [
+      "fpengine::tests::the_seq_probes_go_out_on_time_through_a_flood"
+    ]
+  },
+  {
+    "name": "OS scan end: the IPv6 SEQ probes do not keep their distance",
+    "file": "crates/sys/src/fpengine.rs",
+    "old": "SEQ_PROBE_DELAY.saturating_sub(previous.elapsed())",
+    "new": "(SEQ_PROBE_DELAY / 9).saturating_sub(previous.elapsed())",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "fpengine::tests::the_seq_probes_go_out_on_time_through_a_flood"
+    ],
+    "expect": [
+      "fpengine::tests::the_seq_probes_go_out_on_time_through_a_flood"
+    ]
   }
 ]

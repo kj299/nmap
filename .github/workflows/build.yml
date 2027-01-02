@@ -159,7 +159,7 @@ jobs:
         if: startsWith(matrix.name,'freebsd')
         uses: vmactions/freebsd-vm@v1
         with:
-          release: "15.0"
+          release: "15.1"
           usesh: true
           prepare: |
             # OS has libpcap already installed (and adding puts a second in /usr/local)

@@ -8,7 +8,7 @@ how the result will be proven against C nmap, and the decisions that need you
 ## 0. Value
 
 FreeBSD is nmap's best-supported BSD. The repository's own CI builds C nmap
-on FreeBSD 15.0 (`.github/workflows/build.yml`, `freebsd-15-gcc`/`-clang`).
+on FreeBSD 15.1 (`.github/workflows/build.yml`, `freebsd-15-gcc`/`-clang`).
 A port that cannot run where the C runs is not yet a replacement.
 
 ## 1. Measured
@@ -400,6 +400,9 @@ path is already layer 2 on Linux. That was said here to be for want of
 - (c) Both: twice the CI time.
 
 **Decided: (a)**, as recommended. The C job already proves the oracle builds there.
+
+**Updated 2027-01-02:** both jobs now use 15.1. FreeBSD no longer publishes 15.0;
+the results above that name 15.0 were measured on it.
 
 ### D4 — When the VM job runs
 

@@ -980,7 +980,7 @@ jobs:
       - run: cargo test -p nmap-cli --test nse_exit_differential
 
   # The FreeBSD backend (docs/FREEBSD-ANALYSIS.md; D1-D4 decided 2026-11-01):
-  # the port built and tested on FreeBSD 15.0, the release the repository's C
+  # the port built and tested on FreeBSD 15.1, the release the repository's C
   # FreeBSD job builds on (build.yml), against C nmap 7.94 built in the same
   # VM from 3be01efb1 (D2): the commit Debian's 7.94, the oracle of every
   # golden, is built from (docs/M6.5-ANALYSIS.md §1.1). This repository's own
@@ -994,7 +994,7 @@ jobs:
   # rustup, so the toolchain is the one nmap-rs/rust-toolchain.toml pins;
   # FreeBSD's packaged Rust is older.
   freebsd:
-    name: FreeBSD 15.0 (build + test + differential vs C nmap)
+    name: FreeBSD 15.1 (build + test + differential vs C nmap)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -1007,7 +1007,7 @@ jobs:
         working-directory: .
       - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
         with:
-          release: "15.0"
+          release: "15.1"
           mem: 8192
           cpu: 4
           copyback: false

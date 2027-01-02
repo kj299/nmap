@@ -34,12 +34,16 @@ on:
       - "nmap-rs/**"
       - "porting-kit/**"
       - ".github/workflows/nmap-rs-ci.yml"
+      - ".github/workflows/nmap-rs-freebsd.yml"
   workflow_dispatch:
     inputs:
       deploymentName:
         description: "Name for this deployment"
         required: true
         default: "Manual Deployment"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

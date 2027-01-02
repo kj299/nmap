@@ -1,0 +1,142 @@
+# The FreeBSD job of nmap-rs-ci.yml, by hand only ("Run workflow" in the Actions tab).
+#
+# It needs vmactions/freebsd-vm, which is not GitHub's own, and the repository's
+# Actions settings allow only GitHub's. While they do, GitHub refuses a run of this
+# file before it starts. To use it, allow
+# `vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc` there first.
+name: nmap-rs-freebsd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: nmap-rs
+
+jobs:
+  # The FreeBSD backend (docs/FREEBSD-ANALYSIS.md; D1-D4 decided 2026-11-01):
+  # the port built and tested on FreeBSD 15.1, the release the repository's C
+  # FreeBSD job builds on (build.yml), against C nmap 7.94 built in the same
+  # VM from 3be01efb1 (D2): the commit Debian's 7.94, the oracle of every
+  # golden, is built from (docs/M6.5-ANALYSIS.md §1.1). This repository's own
+  # C is 7.99SVN. The container this port is developed in has no KVM, so this
+  # job is where every FreeBSD runtime claim is proven.
+  #
+  # vmactions/freebsd-vm is third-party, so it is pinned by commit (v1.5.9),
+  # not by a moving tag. The VM runs as root, so the raw/BPF paths are
+  # reachable (FreeBSD has no capabilities; F10). The repository is synced in
+  # and NOT copied back: the target directory is gigabytes. Rust comes from
+  # rustup, so the toolchain is the one nmap-rs/rust-toolchain.toml pins;
+  # FreeBSD's packaged Rust is older.
+  freebsd:
+    name: FreeBSD 15.1 (build + test + differential vs C nmap)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      # The oracle's source, 7.94 at 3be01efb1, beside the tree; the sync
+      # below carries it into the VM.
+      - run: |
+          git fetch --no-tags --depth=1 origin 3be01efb1c11dc9c3d0b53e2a72ae340a48df764
+          git archive --prefix=oracle-794/ FETCH_HEAD | tar -x
+        working-directory: .
+      - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        with:
+          release: "15.1"
+          mem: 8192
+          cpu: 4
+          copyback: false
+          prepare: |
+            # libpcap is in base; gmake, pcre2 and libnet build the C oracle
+            # (as build.yml's FreeBSD job does); bash and python3 run the
+            # differential harness.
+            pkg install -y curl gmake pcre2 libnet pkgconf bash python3
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            id; freebsd-version -ku; uname -m
+            # The oracle: C nmap 7.94 from 3be01efb1 (D2), first on PATH, as
+            # /usr/bin/nmap is in the Linux jobs. pkg's pcre2 is in /usr/local,
+            # outside cc's default search path, and nmap's bundled copy does
+            # not link under FreeBSD's lld (its version script names JIT
+            # symbols the build leaves out), so it is pointed there.
+            (cd oracle-794 && ./configure --with-libpcre=/usr/local --without-zenmap --without-ndiff --without-ncat --without-nping >/dev/null && gmake -j4 >/dev/null)
+            export PATH="$PWD/oracle-794:$PATH"
+            nmap --version | head -1
+            cd nmap-rs
+            rustc --version
+            cargo build --release --all-features
+            # The exit differential's golden, from the oracle on this host: in
+            # its scenarios the OS shows through (isolation, errno text).
+            python3 tests/differential/m6/oracle/gen_m66_exit.py /tmp
+            export M66_EXIT_GOLDEN=/tmp/m66_exit_golden.txt
+            cargo test --all --all-features --no-fail-fast
+            # The gates below all run; any failure fails the job at the end.
+            failed=""
+            gate() { echo "== gate: $*"; "$@" || { echo "== FAILED: $*"; failed="$failed|$*"; }; }
+            # Step d. The privileged e2e tests open the loopback the route
+            # names (F7). 127.0.0.2 answers on lo0 only as an alias, where
+            # Linux routes all of 127/8 to lo.
+            ifconfig lo0 alias 127.0.0.2/32
+            # IPv6 scans step d: scan6_e2e on lo0's ::1, required to run.
+            gate env REQUIRE_IPV6=1 cargo test -p nmap-sys --all-features --no-fail-fast --test rawio_capture_e2e --test synscan_e2e --test udpscan_e2e --test flagscan_e2e --test group_e2e --test scan6_e2e -- --ignored
+            # A loopback target is up whatever its ports say (`targets.cc:588`).
+            gate env REQUIRE_RAW=1 REQUIRE_IPV6=1 cargo test -p nmap-cli --all-features --test loopback_liveness -- --ignored
+            # Host groups split by route as 7.94's do (M7 cutover step b).
+            gate env REQUIRE_RAW=1 cargo test -p nmap-cli --all-features --test hostgroups -- --ignored
+            # F5: netdev's gateway is the one `route get default` gives.
+            gate cargo test -p nmap-sys --all-features --lib the_default_gateway -- --ignored --nocapture
+            # Raw scans and -O of the VM's own address (over lo0, as the C
+            # routes them) and of lo0 itself, against the oracle.
+            gate bash tests/differential/raw/run_raw_differential.sh
+            gate env TARGET=127.0.0.1 bash tests/differential/raw/run_raw_differential.sh
+            gate env TARGET="$(python3 tests/differential/raw/own_address.py)" bash tests/differential/m5/run_os_differential.sh
+            gate bash tests/differential/m5/run_os_differential.sh
+            # Step e: IPv6, on lo0 and on an address of the VM's own (-O, then
+            # -sT and, since IPv6 scans step d, every raw scan type). FreeBSD
+            # keeps IPv6 off an interface rc.conf did not configure (ND6
+            # IFDISABLED), so it is enabled and a ULA added; DAD takes a moment.
+            ifc="$(route -n get default | awk '/interface:/ {print $2}')"
+            ifconfig "$ifc" inet6 -ifdisabled || true
+            gate ifconfig "$ifc" inet6 fd00:5ca1::10/64 alias
+            sleep 3
+            ifconfig "$ifc" inet6 | sed -n '/inet6/p'
+            gate env REQUIRE_IPV6=1 bash tests/differential/m5/run_os6_differential.sh
+            gate env REQUIRE_IPV6=1 TARGET=fd00:5ca1::10 bash tests/differential/m5/run_os6_differential.sh
+            gate env TARGET=::1 bash tests/differential/raw/run_raw_differential.sh
+            gate env TARGET=fd00:5ca1::10 bash tests/differential/raw/run_raw_differential.sh
+            # IPv6 scans step e: an on-link neighbor, a VNET jail behind an epair
+            # holding fd00:6e7::2 with the fixture inside; fd00:6e7::3 is on the
+            # link and silent. As on Linux: every scan type, then the silent one.
+            # The link is set up as one gate: a step that fails is recorded and
+            # the scans over it skipped, and the gates after them still run.
+            # `gate` returns 0 either way, so the link is tested here. In an `if`
+            # condition `set -e` is off, so each step returns.
+            six_link() {
+              kldload -n if_epair || true
+              ep="$(ifconfig epair create)" || return 1
+              ep="${ep%a}"
+              jail -c name=nrs6 persist vnet vnet.interface="${ep}b" path=/ host.hostname=nrs6 || return 1
+              ifconfig "${ep}a" inet6 -ifdisabled fd00:6e7::1/64 up || return 1
+              jexec nrs6 ifconfig lo0 up || return 1
+              jexec nrs6 ifconfig "${ep}b" inet6 -ifdisabled fd00:6e7::2/64 up || return 1
+              sleep 3
+            }
+            echo "== gate: six_link"
+            if six_link; then
+              gate env TARGET=fd00:6e7::2 FIXTURE_IN="jexec nrs6" bash tests/differential/raw/run_raw_differential.sh
+              gate env TARGET=fd00:6e7::3 SILENT=1 bash tests/differential/raw/run_raw_differential.sh
+            else
+              echo "== FAILED: six_link"; failed="$failed|six_link"
+            fi
+            # The M1 matrix. As root, 7.94 SYN-scans by default and nmap-rs
+            # connect-scans (`default-scan-connect-even-privileged`), and on
+            # FreeBSD the connect probe's reset fails the fixture's accept()
+            # (ECONNABORTED), which the fixture now survives (step d).
+            gate env NMAP="$(command -v nmap)" bash tests/differential/run_differential.sh
+            [ -z "$failed" ] || { echo "failed gates: $failed"; exit 1; }

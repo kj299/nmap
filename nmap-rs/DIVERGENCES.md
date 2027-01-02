@@ -1239,8 +1239,7 @@ narrower *rendering* of the same result.
       port before, and now: `-T5` 2, 5, 2; `-T5 --max-os-tries 8` 2, 8, 2; no
       closed TCP port 2, 5, 2; port 0 the closed one 2, 5, 2;
       `--scan-delay 501ms` 2, 5, 2; none of these 5,
-      5, 5. The rounds start as far apart as 7.94's (2.1 s) but for the
-      fourth, which 7.94 puts off 1.5 s more. Probes that failed to send still
+      5, 5. Probes that failed to send still
       make the port call a fingerprint unfit in the report
       (`osscan-unsent-is-not-unanswered`), but do not cut the rounds, since
       7.94 counts them for IPv6 alone. Tests: `osscan::tests::` in `core`,
@@ -1286,8 +1285,9 @@ narrower *rendering* of the same result.
 - [ ] `osscan-one-host-at-a-time` (`cli::run_os_detection`; ports
       `doSeqTests`, `doTUITests`) — **OS detection finishes one host before
       it starts the next.** 7.94 takes a group at once, each host with its
-      own gap, so the waits overlap. The port's add up: two rounds at
-      `-T1 -O` are some 11.5 minutes a host. Arithmetic, not measured. And a
+      own gap, so the waits overlap, and it rests once between two rounds of
+      them all. The port's waits and rests add up: two rounds at `-T1 -O` are
+      some 11.5 minutes a host. Arithmetic, not measured. And a
       host nothing was measured of is waited for as the others of the group
       answer (`stats->to`, `osscan2.cc:1674-1676`), where the port gives it
       `--initial-rtt-timeout`. Open.
@@ -1415,7 +1415,7 @@ narrower *rendering* of the same result.
       nothing at all was measured; there 7.94 mostly has the time of a ping.
       Pinned by `the_wait_starts_from_what_the_port_scan_measured`,
       `an_answer_that_is_too_late_still_tells_something`, and by
-      `ipid_target.py` (`slower`, `later`, and the time of every mode of one round).
+      `ipid_target.py` (`slower`, `later`, and the time of every mode).
 - [x] `osscan-served-probe-sent-again` (`sys::osscan::Battery::drop_answered`;
       `osscan2.cc:1929-1945`, `:2671`, `:2693`) — **deliberate: a probe whose
       answer is there already is not sent again.** The answer to a `SEQ`
@@ -1425,14 +1425,15 @@ narrower *rendering* of the same result.
       three times more. The port is done with it. The tests are the same.
       *Measured* with `ipid_target.py` (`later`): the last two `OPS` probes
       four times each in 7.94; here one of them, once.
-- [ ] `osscan-no-rest-between-rounds` (`sys::osscan::scan_host_rounds`;
-      `osscan2.cc:3464-3467`) — **a retry round of an IPv4 OS scan starts at
-      once.** 7.94 rests a second before every round but the first, and another
-      second and a half before the fourth. So the port is done sooner, but what
-      disturbed one round (a rate limit, a passing loss) has less time to pass
-      before the next. *Measured* with `ipid_target.py`: 3.5 s in 7.94 and 2.6 s
-      here for two rounds (`half-open`), 5.6 s and 3.9 s for three
-      (`changed`). Open.
+- [x] `osscan-no-rest-between-rounds` (`core::osscan::rest_after`,
+      `sys::osscan::scan_host_rounds`; `osscan2.cc:3464-3467`) — **a retry
+      round of an IPv4 OS scan started at once.** 7.94 rests a second before
+      every round but the first, and another second and a half before the
+      fourth. So the port was done sooner, but what disturbed one round (a rate
+      limit, a passing loss) had less time to pass before the next. Now it
+      rests as long. Pinned by `the_scan_rests_between_rounds`; *measured* with
+      `ipid_target.py`, the same time, within half a second, in `half-open`
+      (two rounds) and `changed` (three).
 - [x] `osscan-drain-without-end` (`sys::osscan::run_round`,
       `sys::fpengine::run_round`; for IPv4 ports `doTUITests`,
       `osscan2.cc:627`) — **a target that kept sending held the scan up for as long as it did**, over

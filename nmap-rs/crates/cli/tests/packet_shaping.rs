@@ -296,7 +296,7 @@ fn os_detection_probes_come_from_the_source_address() {
         let text = stdout.replace("\nOS:", "");
         assert!(text.contains(answered), "{answered}: {stdout}{stderr}");
     }
-    let (mut tcp, mut udp, mut echoes) = (0, 0, 0);
+    let (mut tcp, mut udp, mut echoes) = (Vec::new(), 0, 0);
     let mut idle = 0;
     while idle < 20 {
         let Some(frame) = source.next_frame().expect("capture") else {
@@ -310,8 +310,12 @@ fn os_detection_probes_come_from_the_source_address() {
             _ => None,
         });
         assert_eq!(from, Some([127, 0, 0, 5]), "{headers:?}");
-        if headers.iter().any(|h| matches!(h, Header::Tcp(_))) {
-            tcp += 1;
+        let ports = headers.iter().find_map(|h| match h {
+            Header::Tcp(t) => Some((t.sport, t.dport)),
+            _ => None,
+        });
+        if let Some(ports) = ports {
+            tcp.push(ports);
         } else if headers.iter().any(|h| matches!(h, Header::Udp(_))) {
             udp += 1;
         } else {
@@ -319,10 +323,16 @@ fn os_detection_probes_come_from_the_source_address() {
         }
     }
     // Two of the port scan's, and the battery's: thirteen, one and two. `OPS` and `T1`
-    // would be seven more, and the `SEQ` replies serve for them. One may come twice.
+    // would be seven more, and the `SEQ` replies serve for them. One may come twice. Linux
+    // leaves `T2` and `T3` unanswered, so each is sent three times more; on a busy machine
+    // an answer to another can be late, and that one is sent again too.
+    let sent = tcp.len();
+    tcp.sort_unstable();
+    tcp.dedup();
     assert!(
-        (15..=16).contains(&tcp) && udp == 1 && echoes == 2,
-        "{tcp} TCP, {udp} UDP, {echoes} echoes"
+        (15..=16).contains(&tcp.len()) && sent >= 21 && (1..=4).contains(&udp) && echoes >= 2,
+        "{sent} TCP, {} of them different, {udp} UDP, {echoes} echoes",
+        tcp.len()
     );
 }
 

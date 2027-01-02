@@ -421,7 +421,7 @@
     "cli": {
       "unsafe_audited": {
         "files": 3,
-        "sha256": "48032d029682f64e657f356ff04e56e08e3297d9e343a36f818804c201250528"
+        "sha256": "895a379618997913638360e6bcfb55077ea3bbdf584c1dd7f4a3a7aa0ef8b5a4"
       }
     },
     "core::build": {

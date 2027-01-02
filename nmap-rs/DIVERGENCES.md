@@ -1397,34 +1397,46 @@ narrower *rendering* of the same result.
       `WIN` are those of the reset, as in 7.94. *Measured* the same with
       `ipid_target.py`, in every mode, `lost`, `lost-1`, `lost-all` and `late`
       among them.
-- [ ] `osscan-seq-wait-fixed` (`sys::osscan::SEQ_REPLY_TIMEOUT`; ports
-      `timeProbeTimeout`, `osscan2.cc:1669`) — **an unanswered `SEQ` probe is
-      waited for for a second** (or the scan delay, if longer), 7.94's default
-      for a host it has not measured. It has mostly measured it, in the port
-      scan, and waits by that; if not, `-T` and `--initial-rtt-timeout` set
-      it. The port's OS scan is given none of these. Read, not measured.
-      Open.
+- [ ] `osscan-seq-wait-fixed` (`sys::osscan::Pace::timeout`; ports
+      `timeProbeTimeout`, `osscan2.cc:1669`) — **what the port scan measured of
+      a host is not used to time its OS scan.** 7.94 waits by it from the
+      first probe. The port starts from `--initial-rtt-timeout`, a second by
+      default, and goes by the answers from the first one on, a late one to
+      a `SEQ` probe too. So a host that answers none of those is waited for
+      longer, and one whose first answer takes longer than the `SEQ` probes
+      are waited for (1.5 s, or 1 s under `-T4`) is sent the others again too
+      soon, which costs `II` and `SS`. *Measured* with `ipid_target.py`
+      (`lost-all`): 2.8 s for the run, 1.7 s in 7.94. Open.
 - [x] `osscan-drain-without-end` (`sys::osscan::run_round`,
       `sys::fpengine::run_round`; for IPv4 ports `doTUITests`,
       `osscan2.cc:627`) — **a target that kept sending held the scan up for as long as it did**, over
       IPv4 and IPv6. After the last probe of a round the port listened until
       nothing had come for 1.5 s, and each packet from the target that the
       capture let through started that again: one a second was enough. 7.94
-      stops listening 0.2 s past its deadline. Now only an answer starts it
-      again, and each probe is answered once, so a round ends 1.5 s after the
-      last of them. Over IPv6 a target that sent a thousand or more packets a
+      stops listening 0.2 s past its deadline. Over IPv6 only an answer
+      starts it again now, and each probe is answered once, so a round ends
+      1.5 s after the last of them; over IPv4 it ends when each probe has been
+      answered or given up (`osscan-probes-not-sent-again`). Over IPv6 a target that sent a thousand or more packets a
       second could also hold up the `SEQ` probes, after each of which the port
       read on while there was something to read; it reads until the next is
-      due. A host that answers after more than 1.5 s can lose a late answer it
-      did not before, where one in between was not needed. *Measured* for IPv4
+      due. Over IPv6 a host that answers after more than 1.5 s can lose a late
+      answer it did not before, where one in between was not needed; over IPv4
+      an answer counts until the last probe is given up, as in 7.94, which for
+      a host known to be quick can be 0.4 s after the first try. *Measured* for IPv4
       with `ipid_target.py` (`flood`).
-- [ ] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
-      `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ` six
-      that gets no answer is sent once; 7.94 sends it up to three times
-      more.** One lost packet is then an `R=N` in the port's fingerprint,
-      for any of them but `OPS` and `T1`, which are themselves a second try.
-      *Measured* with `ipid_target.py` (`bad-ts`,
-      whose SYN/ACKs are not taken): four times each in 7.94. Open.
+- [x] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
+      `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ`
+      six that got no answer was sent once**, so that one lost packet was an
+      `R=N` in the fingerprint. As in 7.94 it is now sent up to three times
+      more, with a TTL and an IP ID of its own, when its answer is overdue by
+      the round-trip times measured, and no more probes are out than the
+      congestion window has room for. The IP ID of an echo reply to a later
+      try is not used (`II`, `SS`). Two differences are kept: an `OPS` or `T1`
+      that a late `SEQ` reply has served for is not sent again, which in 7.94
+      it is to no use, and nor is a probe answered while it waits for its next
+      try. *Measured* with `ipid_target.py` (`again`, `silent`): as many of
+      each probe, and the same tests. IPv6 is another matter
+      (`osscan6-ignores-max-os-tries`).
 - [ ] `osscan6-ignores-max-os-tries` (`sys::fpengine::os_scan_host6`; ports
       `FPEngine.cc:2044`, `:2123`) — **`-6 -O` does not use
       `--max-os-tries`.** 7.94 sends a probe again up to that many times; the
@@ -2088,13 +2100,16 @@ the driver-specific choices.
 - [x] ~~`synscan-icmp-match-deferred`~~ — **resolved**: `match_syn_response` now matches
       an ICMP unreachable/time-exceeded quoting one of our SYNs and reports *filtered*
       with the specific ICMP reason. See the ICMP back-fill section below.
-- [x] `synscan-late-reply-no-grace-window` (`sys::synscan`): nmap keeps a probe
+- [ ] `synscan-late-reply-no-grace-window` (`sys::synscan`): nmap keeps a probe
       matchable for `10*min(1s,RTO)` past its timeout (`probeExpireTime`,
       `scan_engine.cc:525`), so a very late reply can still resolve a port. This driver
       resolves a probe when its timeout elapses (retransmit or, at the retry cap,
-      `Filtered`) and drops a reply arriving after that. A safe, simpler policy — it can
-      only mislabel a genuinely-open port that answered *after* every retransmission
-      expired as `filtered`, the same conservative direction nmap's own timeout takes.
+      `Filtered`) and drops a reply arriving after that. It was accepted as a
+      simplification that could only call an open port `filtered`, but it does that to
+      every port of a host slower than the first timeout, as no reply is ever on time to
+      lengthen it. *Measured* with a host whose answers take 0.6 s: `-sS -T4`, which waits
+      0.5 s at first, finds its open and its closed port `filtered` (`no-response`);
+      7.94 finds both. By default it takes an answer later than a second. Open.
 - [x] `synscan-bpf-self-probe-filter` (`sys::synscan` + `core::synscan`): on loopback
       the scanner sees its **own** outgoing SYNs. nmap drops them with an ipid
       self-probe guard (`scan_engine_raw.cc:1675`); this port instead scopes the pcap

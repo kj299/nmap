@@ -336,8 +336,9 @@ fn udp_checksum_of_probe(params: &ProbeParams) -> u16 {
 ///
 /// The `SEQ` probes go first, and their replies are waited for; then the rest, without the
 /// `OPS` and `T1` those replies have served for (`buildTUIProbeList`). Each goes no sooner
-/// after the one before than `pace` allows. Then the capture is drained until `DRAIN_TIMEOUT` passes with nothing
-/// arriving.
+/// after the one before than `pace` allows. Then the capture is read until `DRAIN_TIMEOUT`
+/// passes with no answer: whatever else the target sends does not count, or it could hold
+/// the scan up for as long as it liked.
 pub async fn run_round<S, P>(
     sender: &mut S,
     source: P,
@@ -431,9 +432,22 @@ where
         out.seq_span = Some(b.duration_since(a));
     }
 
-    // Drain until nothing has arrived for DRAIN_TIMEOUT (or the capture ended).
-    while let Ok(Some(frame)) = tokio::time::timeout(DRAIN_TIMEOUT, capture.recv()).await {
+    // Until no answer has come for DRAIN_TIMEOUT (or the capture ended). Each probe is
+    // answered once, so there is an end to it.
+    let mut answered = Instant::now();
+    loop {
+        let remaining = DRAIN_TIMEOUT.saturating_sub(answered.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(Some(frame)) = tokio::time::timeout(remaining, capture.recv()).await else {
+            break;
+        };
+        let known = out.replies.len();
         record(&mut out, &frame.data, eth_included, params);
+        if out.replies.len() > known {
+            answered = Instant::now();
+        }
     }
     capture.stop();
     out
@@ -951,6 +965,58 @@ mod tests {
         for (scan_delay_ms, wait) in [(0, 1000), (1000, 1000), (5000, 5000)] {
             let wait = Duration::from_millis(wait);
             assert_eq!(Pace::new(scan_delay_ms).seq_wait(), wait);
+        }
+    }
+
+    /// What answers no probe, or one already answered, does not keep a round going; an
+    /// answer does, as long as there is one to come.
+    #[tokio::test]
+    async fn a_round_ends_while_the_target_keeps_sending() {
+        // Only the three probes that need no TCP port.
+        let mut p = params();
+        p.open_tcp_port = None;
+        p.closed_tcp_port = None;
+        let echo = |n: u16| {
+            let mut e = vec![0u8; 8];
+            e[4..6].copy_from_slice(&(p.icmp_echo_id + n).to_be_bytes());
+            e[6..8].copy_from_slice(&(p.icmp_echo_seq + n).to_be_bytes());
+            ipv4(&p, 1, 61, 0x2b, false, &e)
+        };
+        // The second echo is answered longer after the last probe than a silence may be.
+        let source = Endless {
+            first: echo(0),
+            second: echo(1),
+            began: Instant::now(),
+            turn: DRAIN_TIMEOUT.saturating_sub(Duration::from_millis(500)),
+        };
+        let mut sender = MockSender::default();
+        let mut pace = Pace::new(0);
+        let round = run_round(&mut sender, source, &p, false, &mut pace);
+        let out = tokio::time::timeout(Duration::from_secs(8), round).await;
+        let out = out.expect("the round ends");
+        assert!(out.replies.contains_key(&OsProbe::Ie(0)));
+        assert!(out.replies.contains_key(&OsProbe::Ie(1)));
+    }
+
+    /// Never stops sending: nonsense for a `turn`, then `first` for another, then `second`.
+    struct Endless {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        began: Instant,
+        turn: Duration,
+    }
+
+    impl PacketSource for Endless {
+        fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+            std::thread::sleep(Duration::from_millis(5));
+            let past = self.began.elapsed();
+            Ok(Some(if past < self.turn {
+                vec![0; 40]
+            } else if past < self.turn.saturating_mul(2) {
+                self.first.clone()
+            } else {
+                self.second.clone()
+            }))
         }
     }
 

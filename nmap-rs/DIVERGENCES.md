@@ -1404,13 +1404,15 @@ narrower *rendering* of the same result.
       scan, and waits by that; if not, `-T` and `--initial-rtt-timeout` set
       it. The port's OS scan is given none of these. Read, not measured.
       Open.
-- [ ] `osscan-drain-without-end` (`sys::osscan::run_round`; ports
-      `doTUITests`, `osscan2.cc:627`) — **a target that keeps sending holds the
-      scan up for as long as it does.** After the last probe of a round the
-      port listens until nothing has come for 1.5 s, and each packet from the
-      target that the capture lets through starts that again: one a second is
-      enough. 7.94 stops listening 0.2 s past its deadline. Read, not
-      measured. Found in review of `osscan-battery-always-whole`. Open.
+- [x] `osscan-drain-without-end` (`sys::osscan::run_round`,
+      `sys::fpengine::run_round`; ports `doTUITests`, `osscan2.cc:627`) — **a
+      target that kept sending held the scan up for as long as it did**, over
+      IPv4 and IPv6. After the last probe of a round the port listened until
+      nothing had come for 1.5 s, and each packet from the target that the
+      capture let through started that again: one a second was enough. 7.94
+      stops listening 0.2 s past its deadline. Now only an answer starts it
+      again, and each probe is answered once, so a round ends 1.5 s after the
+      last of them. *Measured* for IPv4 with `ipid_target.py` (`flood`).
 - [ ] `osscan-probes-not-sent-again` (`sys::osscan::run_round`; ports
       `updateActiveTUIProbes`, `osscan2.cc:1499`) — **a probe after the `SEQ` six
       that gets no answer is sent once; 7.94 sends it up to three times

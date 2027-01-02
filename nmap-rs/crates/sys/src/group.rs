@@ -1217,6 +1217,7 @@ fn finish_host<A: Into<IpAddr>>(mut ctx: HostCtx<A>, proto: Protocol, end: Timev
     }
     host.ports.sort_by_key(|p| (p.protocol, p.number));
     host.clock = ctx.clock;
+    host.rtt = ctx.sched.rtt();
     host.timed_out = timed_out;
     host
 }
@@ -4100,6 +4101,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // OS detection goes by it.
+        let rtt = hosts[0].rtt.map(|to| to.srtt > 0);
+        let answered = |p: &Port| p.reason != Reason::NoResponse;
+        assert_eq!(rtt, hosts[0].ports.iter().any(answered).then_some(true));
         let ports = hosts[0].ports.iter();
         let found = ports.map(|p| (p.number, p.state, p.reason)).collect();
         let sent = sent.lock().unwrap().clone();

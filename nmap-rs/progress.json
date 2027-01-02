@@ -429,7 +429,7 @@
     "cli": {
       "unsafe_audited": {
         "files": 3,
-        "sha256": "895a379618997913638360e6bcfb55077ea3bbdf584c1dd7f4a3a7aa0ef8b5a4"
+        "sha256": "466747e00e6a497a99ad07ad75c7142e4bdbfd34597cdee258a0c73bc6b2f7d0"
       }
     },
     "core::argtext": {

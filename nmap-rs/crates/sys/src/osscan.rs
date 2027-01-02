@@ -1124,6 +1124,10 @@ mod tests {
 
     /// `OPS` and `T1` go out for the `SEQ` probes that had no reply, and for no other; a
     /// reply is waited for, and a fingerprint made of it.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn only_what_the_seq_replies_left_open_is_asked_again() {
         let p = params();
@@ -1295,6 +1299,10 @@ mod tests {
     }
 
     /// One answer tells how long the next may take, here a tenth of what it was given.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn the_wait_is_learnt_from_the_answers() {
         let mut pace = pace(2000);
@@ -1308,6 +1316,10 @@ mod tests {
 
     /// What the port scan measured is gone by from the first probe on, and the answers to
     /// these are added to it.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn the_wait_starts_from_what_the_port_scan_measured() {
         let timing = patience(2000);
@@ -1379,6 +1391,10 @@ mod tests {
 
     /// Answers that have come are read before any probe is found overdue, however late we
     /// get to them.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn answers_in_line_are_read_before_a_probe_is_given_up() {
         struct Stalling(Wire, bool);
@@ -1541,6 +1557,10 @@ mod tests {
 
     /// `-T5` makes a fingerprint unfit to submit, so two rounds are all it gets
     /// (`osscan2.cc:926-928`).
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn an_unfit_fingerprint_is_not_tried_past_two_rounds() {
         let unfit = SubmissionInputs {
@@ -1550,6 +1570,10 @@ mod tests {
         assert_eq!(silent_scan(4, unfit).await.rounds.len(), 2);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn one_try_is_one_round_even_when_unfit() {
         assert_eq!(
@@ -1600,6 +1624,10 @@ mod tests {
     /// No answer to `U1` counts against a fingerprint only if no closed UDP port was
     /// found, so this one, sent on time, is fit and gets every round. A machine too busy
     /// to send on time makes it unfit after all.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn a_fit_fingerprint_gets_every_round() {
         let fit = SubmissionInputs {
@@ -1714,6 +1742,10 @@ mod tests {
     }
 
     /// The scan delay holds between all probes, before the first and between two rounds.
+    #[cfg_attr(
+        miri,
+        ignore = "bounds elapsed time; miri's clock counts the instructions it runs"
+    )]
     #[tokio::test]
     async fn a_scan_delay_holds_between_probes_and_between_rounds() {
         // Only the three probes that need no TCP port, so that it is soon over.

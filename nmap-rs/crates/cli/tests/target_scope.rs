@@ -14,6 +14,10 @@
 //!      into "carry on without that exclusion", because the result is scanning
 //!      exactly the host the operator took an explicit step to protect.
 //!
+//! The scans of more than one address are `-Pn`: which targets are scanned is
+//! what is tested, and only Linux answers on all of 127/8. FreeBSD's `lo0` has
+//! 127.0.0.1 alone, and the others would be left out as down.
+//!
 //! Skipped under Miri (spawns a process, reads files).
 #![cfg(not(miri))]
 
@@ -71,7 +75,15 @@ fn hosts_in(stdout: &str) -> Vec<String> {
 
 #[test]
 fn exclude_removes_an_address_from_an_expanded_range() {
-    let (stdout, _, ok) = run(&["--exclude", "127.0.0.2", "-sT", "-p", "80", "127.0.0.1-3"]);
+    let (stdout, _, ok) = run(&[
+        "--exclude",
+        "127.0.0.2",
+        "-sT",
+        "-Pn",
+        "-p",
+        "80",
+        "127.0.0.1-3",
+    ]);
     assert!(ok, "should scan");
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3"]);
 }
@@ -82,6 +94,7 @@ fn exclude_accepts_a_comma_separated_list() {
         "--exclude",
         "127.0.0.2,127.0.0.3",
         "-sT",
+        "-Pn",
         "-p",
         "80",
         "127.0.0.1-4",
@@ -96,6 +109,7 @@ fn exclude_accepts_cidr_and_ranges() {
         "--exclude",
         "127.0.0.0/30",
         "-sT",
+        "-Pn",
         "-p",
         "80",
         "127.0.0.1-5",
@@ -108,7 +122,15 @@ fn exclude_accepts_cidr_and_ranges() {
 #[test]
 fn excludefile_removes_the_addresses_it_lists() {
     let ex = TempFile::new("ex.txt", "# hosts to leave alone\n127.0.0.2\n127.0.0.4\n");
-    let (stdout, _, ok) = run(&["--excludefile", ex.path(), "-sT", "-p", "80", "127.0.0.1-4"]);
+    let (stdout, _, ok) = run(&[
+        "--excludefile",
+        ex.path(),
+        "-sT",
+        "-Pn",
+        "-p",
+        "80",
+        "127.0.0.1-4",
+    ]);
     assert!(ok);
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3"]);
 }
@@ -124,6 +146,7 @@ fn exclude_and_excludefile_combine_rather_than_override() {
         "--excludefile",
         ex.path(),
         "-sT",
+        "-Pn",
         "-p",
         "80",
         "127.0.0.1-4",
@@ -150,7 +173,7 @@ fn excluding_every_target_says_so_rather_than_blaming_resolution() {
 #[test]
 fn input_file_supplies_targets() {
     let list = TempFile::new("hosts.txt", "127.0.0.1\n127.0.0.3\n");
-    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-p", "80"]);
+    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-Pn", "-p", "80"]);
     assert!(ok);
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3"]);
 }
@@ -163,7 +186,7 @@ fn input_file_takes_several_specs_per_line_and_comments() {
         "multi.txt",
         "# leading comment\n127.0.0.1 127.0.0.3\t127.0.0.4 # trailing\n",
     );
-    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-p", "80"]);
+    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-Pn", "-p", "80"]);
     assert!(ok);
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3", "127.0.0.4"]);
 }
@@ -173,7 +196,7 @@ fn input_file_takes_several_specs_per_line_and_comments() {
 #[test]
 fn positional_targets_come_before_the_input_file() {
     let list = TempFile::new("order.txt", "127.0.0.3\n");
-    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-p", "80", "127.0.0.1"]);
+    let (stdout, _, ok) = run(&["-iL", list.path(), "-sT", "-Pn", "-p", "80", "127.0.0.1"]);
     assert!(ok);
     assert_eq!(hosts_in(&stdout), ["127.0.0.1", "127.0.0.3"]);
 }
@@ -187,6 +210,7 @@ fn input_file_and_exclusions_compose() {
         "--exclude",
         "127.0.0.2",
         "-sT",
+        "-Pn",
         "-p",
         "80",
     ]);

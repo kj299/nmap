@@ -22,9 +22,16 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nmap-rs")
 }
 
+/// The repository's data files, whatever is installed: nmap need not be.
+fn datadir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
 /// (stdout, stderr, success).
 fn run(args: &[&str]) -> (String, String, bool) {
     let out = Command::new(bin())
+        .env_remove("NMAPDIR")
+        .env("NMAP_RS_DATADIR", datadir())
         .args(args)
         .output()
         .expect("nmap-rs runs");
@@ -296,6 +303,10 @@ fn own_address() -> Option<Ipv4Addr> {
 /// A routed run's groups share a source and hold no address twice: 7.94 gives
 /// `-sS` over `127.0.0.1 <own> 127.0.0.2` groups of 2 and 1, and reports the
 /// third target before the second (`hostgroup_golden.txt`).
+///
+/// On FreeBSD 127.0.0.2 is an alias of `lo0`, so its route's source is itself and
+/// not 127.0.0.1: it shares a group with neither. 7.94 there gives three groups
+/// of one, in input order (*measured* on 15.1, as is each FreeBSD row below).
 #[test]
 #[ignore = "needs root"]
 fn a_routed_run_groups_by_route() {
@@ -304,6 +315,12 @@ fn a_routed_run_groups_by_route() {
         return;
     };
     let own = own.to_string();
+    let freebsd = cfg!(target_os = "freebsd");
+    let (by_route, order) = if freebsd {
+        (&[1, 1, 1][..], ["127.0.0.1", own.as_str(), "127.0.0.2"])
+    } else {
+        (&[2, 1][..], ["127.0.0.1", "127.0.0.2", own.as_str()])
+    };
     let (out, err, ok) = run(&[
         "-d",
         "-sS",
@@ -324,16 +341,16 @@ fn a_routed_run_groups_by_route() {
         return;
     }
     assert!(ok, "{err}");
-    assert_eq!(sizes(&err), [2, 1], "{err}");
-    assert_eq!(reports(&out), ["127.0.0.1", "127.0.0.2", own.as_str()]);
+    assert_eq!(sizes(&err), by_route, "{err}");
+    assert_eq!(reports(&out), order);
 
     // A connect scan without `-Pn` is routed too, its pings being raw
     // (`RawScan()`, `NmapOps.cc:354-358`): 7.94 scans the loopback pair, then
     // 192.0.2.2 alone (*measured*).
     let (out, err, ok) = run(&["-d", "-sT", "-n", "-p", "1", "127.0.0.1", &own, "127.0.0.2"]);
     assert!(ok, "{err}");
-    assert_eq!(sizes(&err), [2, 1], "{err}");
-    assert_eq!(reports(&out), ["127.0.0.1", "127.0.0.2", own.as_str()]);
+    assert_eq!(sizes(&err), by_route, "{err}");
+    assert_eq!(reports(&out), order);
 
     // `-S` keys a connect scan's groups too, as 7.94's (`nmap.cc:2144-2147`):
     // with `-S 127.0.0.1` all three share lo and that source, one group in
@@ -348,11 +365,11 @@ fn a_routed_run_groups_by_route() {
         "1",
         "127.0.0.1",
         &own,
-        "127.0.0.3",
+        "127.0.0.2",
     ]);
     assert!(ok, "{err}");
     assert_eq!(sizes(&err), [3], "{err}");
-    assert_eq!(reports(&out), ["127.0.0.1", own.as_str(), "127.0.0.3"]);
+    assert_eq!(reports(&out), ["127.0.0.1", own.as_str(), "127.0.0.2"]);
 
     // A list scan routes nothing (its ping type is none, `nmap.cc:1307`, so
     // `RawScan()` is false): input order, as 7.94 lists them (*measured*).
@@ -373,8 +390,13 @@ fn a_routed_run_groups_by_route() {
         "127.0.0.2",
     ]);
     assert!(ok, "{err}");
-    assert_eq!(sizes(&err), [2, 1], "{err}");
-    assert_eq!(reports(&out), ["127.0.0.1", "127.0.0.2", "127.0.0.1"]);
+    let (groups, order) = if freebsd {
+        (&[1, 1, 1][..], ["127.0.0.1", "127.0.0.1", "127.0.0.2"])
+    } else {
+        (&[2, 1][..], ["127.0.0.1", "127.0.0.2", "127.0.0.1"])
+    };
+    assert_eq!(sizes(&err), groups, "{err}");
+    assert_eq!(reports(&out), order);
 
     // A connect scan under -Pn is not routed: one group, in input order.
     let (out, err, ok) = run(&[
@@ -453,7 +475,10 @@ fn the_version_exclude_note_is_once_for_the_run() {
         &port,
         "--max-hostgroup",
         "1",
-        "127.0.0.1-3",
+        // One address three times: only Linux answers on all of 127/8.
+        "127.0.0.1",
+        "127.0.0.1",
+        "127.0.0.1",
     ]);
     assert!(ok, "{err}");
     let notes: Vec<&str> = err

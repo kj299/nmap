@@ -22,8 +22,15 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nmap-rs")
 }
 
+/// The repository's data files, whatever is installed: nmap need not be.
+fn datadir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
 fn run(args: &[&str]) -> (String, String, bool) {
     let out = Command::new(bin())
+        .env_remove("NMAPDIR")
+        .env("NMAP_RS_DATADIR", datadir())
         .args(args)
         .output()
         .expect("nmap-rs runs");

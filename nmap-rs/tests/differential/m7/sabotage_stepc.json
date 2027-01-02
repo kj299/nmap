@@ -5277,8 +5277,8 @@
   {
     "name": "osscan-delay: an ended capture ends the wait",
     "file": "crates/sys/src/osscan.rs",
-    "old": "Ok(None) => tokio::time::sleep(remaining).await,",
-    "new": "Ok(None) => break,",
+    "old": "                if remaining.is_zero() {\n",
+    "new": "                if remaining.is_zero() || capture_ended {\n",
     "cmd": [
       "cargo",
       "test",
@@ -5296,7 +5296,7 @@
     "name": "osscan-delay: each round starts a new count of the gap",
     "file": "crates/sys/src/osscan.rs",
     "old": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n",
-    "new": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n        pace.last_sent = Instant::now().checked_sub(DRAIN_TIMEOUT).unwrap_or(pace.last_sent);\n",
+    "new": "        let Ok(source) = open_source(&params) else {\n            break;\n        };\n        pace.last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or(pace.last_sent);\n",
     "cmd": [
       "cargo",
       "test",
@@ -5313,8 +5313,8 @@
   {
     "name": "osscan-delay: a refused probe is not counted",
     "file": "crates/sys/src/osscan.rs",
-    "old": "            out.unsent.push(probe);\n        }\n    }\n",
-    "new": "            out.unsent.push(probe);\n            pace.last_sent = pace.began;\n        }\n    }\n",
+    "old": "                        out.unsent.push(next.probe);\n",
+    "new": "                        out.unsent.push(next.probe);\n                        pace.last_sent = pace.began;\n",
     "cmd": [
       "cargo",
       "test",
@@ -5367,8 +5367,8 @@
   {
     "name": "osscan-delay: a refused SEQ probe loses its place",
     "file": "crates/sys/src/osscan.rs",
-    "old": "            out.unsent.push(probe);\n        }\n    }\n",
-    "new": "            out.unsent.push(probe);\n            if matches!(probe, OsProbe::Seq(_)) { out.seq_send_times.pop(); }\n        }\n    }\n",
+    "old": "                        out.unsent.push(next.probe);\n",
+    "new": "                        out.unsent.push(next.probe);\n                        if is_seq(&next.probe) { out.seq_send_times.pop(); }\n",
     "cmd": [
       "cargo",
       "test",
@@ -5493,8 +5493,8 @@
   {
     "name": "osscan-order: a duplicate samples the counter anew",
     "file": "crates/sys/src/osscan.rs",
-    "old": "        slot.insert(reply);\n        out.ip_ids.insert(probe, ip_id);\n    }\n",
-    "new": "        slot.insert(reply);\n    }\n    out.ip_ids.insert(probe, ip_id);\n",
+    "old": "        slot.insert(reply);\n        out.ip_ids.insert(probe, ip_id);\n        return Some(probe);\n    }\n",
+    "new": "        slot.insert(reply);\n        out.ip_ids.insert(probe, ip_id);\n        return Some(probe);\n    }\n    out.ip_ids.insert(probe, ip_id);\n",
     "cmd": [
       "cargo",
       "test",
@@ -7197,8 +7197,8 @@
   {
     "name": "OS battery: what the SEQ replies served for is sent all the same",
     "file": "crates/sys/src/osscan.rs",
-    "old": "        if served.contains(&probe) {",
-    "new": "        if false && served.contains(&probe) {",
+    "old": "        battery.drop_answered(&out);\n",
+    "new": "",
     "cmd": [
       "cargo",
       "test",
@@ -7215,8 +7215,8 @@
   {
     "name": "OS battery: the SEQ replies are not waited for",
     "file": "crates/sys/src/osscan.rs",
-    "old": "                while !out.seq_served_for_ops() {",
-    "new": "                while false && !out.seq_served_for_ops() {",
+    "old": "            battery.expire(pace.timeout());\n            if capture_ended {\n",
+    "new": "            battery.expire(pace.timeout());\n            if battery.to_send.is_empty() { battery.out.retain(|p| !is_seq(&p.probe)); }\n            if capture_ended {\n",
     "cmd": [
       "cargo",
       "test",
@@ -7285,10 +7285,10 @@
     ]
   },
   {
-    "name": "OS battery: the wait ends with the first SEQ reply",
+    "name": "OS battery: one reply is done with every probe",
     "file": "crates/sys/src/osscan.rs",
-    "old": "(0..NUM_SEQ_SAMPLES).all(|i| self",
-    "new": "(0..NUM_SEQ_SAMPLES).any(|i| self",
+    "old": "!round.replies.contains_key(&p.probe)",
+    "new": "round.replies.is_empty() && p.resends < 9",
     "cmd": [
       "cargo",
       "test",
@@ -7303,10 +7303,10 @@
     ]
   },
   {
-    "name": "OS battery: a scan delay does not lengthen the wait for SEQ replies",
+    "name": "OS battery: a scan delay does not lengthen the wait for replies",
     "file": "crates/sys/src/osscan.rs",
-    "old": "        SEQ_REPLY_TIMEOUT.max(Duration::from_millis(self.scan_delay_ms))",
-    "new": "        SEQ_REPLY_TIMEOUT",
+    "old": "            .max(Duration::from_millis(self.scan_delay_ms))\n",
+    "new": "",
     "cmd": [
       "cargo",
       "test",
@@ -7314,17 +7314,17 @@
       "nmap-sys",
       "--all-features",
       "--lib",
-      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+      "osscan::tests::a_long_scan_delay_gives_the_replies_as_long"
     ],
     "expect": [
-      "osscan::tests::a_long_scan_delay_gives_the_seq_replies_as_long"
+      "osscan::tests::a_long_scan_delay_gives_the_replies_as_long"
     ]
   },
   {
     "name": "OS scan end: any packet keeps an IPv4 round going",
     "file": "crates/sys/src/osscan.rs",
-    "old": "if out.replies.len() > known {",
-    "new": "if out.replies.len() >= known {",
+    "old": "        let known = record(round, frame, eth_included, params);\n",
+    "new": "        let known = record(round, frame, eth_included, params);\n        self.out.iter_mut().for_each(|p| p.sent = Instant::now());\n",
     "cmd": [
       "cargo",
       "test",
@@ -7332,17 +7332,17 @@
       "nmap-sys",
       "--all-features",
       "--lib",
-      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
     ],
     "expect": [
-      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
     ]
   },
   {
-    "name": "OS scan end: an answer does not keep an IPv4 round going",
+    "name": "OS resends: the answers do not tell how long to wait",
     "file": "crates/sys/src/osscan.rs",
-    "old": "if out.replies.len() > known {",
-    "new": "if out.replies.len() > known + 99 {",
+    "old": "        self.to.adjust(took, &self.params);\n",
+    "new": "        let _ = took;\n",
     "cmd": [
       "cargo",
       "test",
@@ -7350,10 +7350,10 @@
       "nmap-sys",
       "--all-features",
       "--lib",
-      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+      "osscan::tests::the_wait_is_learnt_from_the_answers"
     ],
     "expect": [
-      "osscan::tests::a_round_ends_while_the_target_keeps_sending"
+      "osscan::tests::the_wait_is_learnt_from_the_answers"
     ]
   },
   {
@@ -7426,6 +7426,222 @@
     ],
     "expect": [
       "fpengine::tests::the_seq_probes_go_out_on_time_through_a_flood"
+    ]
+  },
+  {
+    "name": "OS resends: two more tries, not three",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "const RESENDS: u8 = 3;",
+    "new": "const RESENDS: u8 = 2;",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ],
+    "expect": [
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ]
+  },
+  {
+    "name": "OS resends: a SEQ probe is sent again too",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "!matches!(p.probe, OsProbe::Seq(_)) && p.resends",
+    "new": "p.resends",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ],
+    "expect": [
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ]
+  },
+  {
+    "name": "OS resends: a probe is sent again before the rest have gone",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "self.to_send.push_back(p);",
+    "new": "self.to_send.push_front(p);",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ],
+    "expect": [
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ]
+  },
+  {
+    "name": "OS resends: a later try has the headers of the first",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "if next.resends > 0 {",
+    "new": "if next.resends > 9 {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ],
+    "expect": [
+      "osscan::tests::the_whole_battery_goes_on_the_wire"
+    ]
+  },
+  {
+    "name": "OS resends: the IP ID of an echo reply to a later try counts",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "is_it(&p) && p.resends > 0",
+    "new": "is_it(&p) && p.resends > 9",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ],
+    "expect": [
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ]
+  },
+  {
+    "name": "OS resends: an answered probe is waited for and sent again",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "        self.out.retain(open);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ],
+    "expect": [
+      "osscan::tests::a_probe_is_sent_again_until_it_is_answered"
+    ]
+  },
+  {
+    "name": "OS resends: the window is not kept to",
+    "file": "crates/sys/src/osscan.rs",
+    "old": ">= f64::from(out) + 0.5",
+    "new": ">= 0.5 - f64::from(out)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::no_more_are_out_than_there_is_room_for"
+    ],
+    "expect": [
+      "osscan::tests::no_more_are_out_than_there_is_room_for"
+    ]
+  },
+  {
+    "name": "OS resends: a loss does not close the window",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "            self.window.drop(out, &self.perf);\n",
+    "new": "            let _ = out;\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::no_more_are_out_than_there_is_room_for"
+    ],
+    "expect": [
+      "osscan::tests::no_more_are_out_than_there_is_room_for"
+    ]
+  },
+  {
+    "name": "OS resends: a late answer tells nothing of the time it takes",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "                if p.resends == 0 {\n",
+    "new": "                if p.resends > 9 {\n",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ],
+    "expect": [
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ]
+  },
+  {
+    "name": "OS resends: the IP ID of an echo reply counts once the probe is given up",
+    "file": "crates/sys/src/osscan.rs",
+    "old": ".chain(&self.to_send).chain(&self.given_up)",
+    "new": ".chain(&self.to_send)",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ],
+    "expect": [
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ]
+  },
+  {
+    "name": "OS resends: an answered probe stays among the unsent",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "            round.unsent.retain(|p| *p != probe);\n",
+    "new": "",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ],
+    "expect": [
+      "osscan::tests::an_answer_that_is_too_late_still_tells_something"
+    ]
+  },
+  {
+    "name": "OS resends: a probe is overdue though its answer is in line",
+    "file": "crates/sys/src/osscan.rs",
+    "old": "for _ in 0..CAPTURE_CAPACITY {",
+    "new": "for _ in 0..CAPTURE_CAPACITY.min(0) {",
+    "cmd": [
+      "cargo",
+      "test",
+      "-p",
+      "nmap-sys",
+      "--all-features",
+      "--lib",
+      "osscan::tests::answers_in_line_are_read_before_a_probe_is_given_up"
+    ],
+    "expect": [
+      "osscan::tests::answers_in_line_are_read_before_a_probe_is_given_up"
     ]
   }
 ]

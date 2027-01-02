@@ -22,16 +22,19 @@ namespace of its own with no other interface up, so nothing can leave the machin
   lost-all as shared, but none of the six gets one
   late     as shared, but the answers to SYN probes take 0.3 s, and the tools are
            given `--min-rtt-timeout 1s`
+  slow     as shared, but every answer takes 0.6 s
   flood    as shared, and once it has been sent an OS probe the host sends an echo
            reply nobody asked for, five times a second, for as long as it is there
+  again    as shared, but of each probe after the SEQ six the first try gets no answer
+  silent   as shared, but none of those gets one at all
   changed  as shared, for three rounds, and after the first the windows of the answers to
            ECN and from the closed port are others: the fingerprint has the tests of all
            rounds (in the text and in the XML)
 
 The probes of both tools are compared too: the order in which each kind is first sent
 (`SEQ`, `OPS` and `T1` are one kind here, "SYN"), and their TTLs and IP IDs; which of
-the SYN ones were sent, by their number (0-5 `SEQ`, 6-11 `OPS`, 13 `T1`); and the tests
-that come of them.
+the SYN ones were sent, by their number (0-5 `SEQ`, 6-11 `OPS`, 13 `T1`); how often each
+probe was sent; and the tests that come of them.
 
 Usage, as root: ipid_target.py PORT_BINARY [NMAP_BINARY] [MODE...]
 Exits 0 when both tools agree in every mode, but for what `half-open` shows of 7.94's
@@ -74,7 +77,7 @@ class Target(threading.Thread):
         self.mode, self.kinds, self.stop = mode, [], False
         self.tcp_id, self.icmp_id = 1000, 30000
         self.answered, self.half_open, self.wire, self.heads, self.udp, self.ecn = 0, {}, [], [], [], 0
-        self.syns, self.flooded = [], 0
+        self.syns, self.flooded, self.tries = [], 0, {}
         self.isn, self.began = 0x10000000, time.time()
         self.tun = os.open("/dev/net/tun", os.O_RDWR)
         name = iface.encode()
@@ -99,13 +102,35 @@ class Target(threading.Thread):
     def send(self, dst, proto, body):
         head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), self.ip_id(proto), 0, 128,
                            proto, 0, socket.inet_aton(TARGET), dst)
-        os.write(self.tun, head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body)
+        packet = head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body
+        if self.mode == "slow":
+            threading.Timer(0.6, self.write, (packet,)).start()
+        else:
+            self.write(packet)
+
+    def write(self, packet):
+        if not self.stop:
+            os.write(self.tun, packet)
+
+    def unanswered(self, probe):
+        """Note a try of a probe, and whether it is to get no answer."""
+        self.tries[probe] = self.tries.get(probe, 0) + 1
+        if probe in range(6):
+            return False
+        return self.mode == "silent" or self.mode == "again" and self.tries[probe] == 1
 
     def tcp(self, ip, seg):
         sport, dport, seq, ack, off, flags = struct.unpack("!HHIIBB", seg[:14])
         if flags & 4:
             return
         opts = seg[20:(off >> 4) * 4]
+        # The first probe with options is the first SEQ one.
+        if len(opts) > 4:
+            self.base = getattr(self, "base", sport)
+            if self.unanswered(sport - self.base):
+                if dport == OPEN and not flags & 0xD1 and flags & 2:
+                    self.syns.append(sport)
+                return
         if len(opts) > 4:
             self.heads.append((ip[8], ip[4:6]))
         reply = None
@@ -187,12 +212,16 @@ class Target(threading.Thread):
             if ip[9] == 6 and len(l4) >= 20:
                 self.tcp(ip, l4)
             elif ip[9] == 1 and l4[0] == 8:
+                if self.unanswered("IE%d" % l4[1]):
+                    continue
                 self.kinds.append("IE")
                 self.heads.append((ip[8], ip[4:6]))
                 self.wire.append(("IE", l4[4:6], ip[8], ip[4:6]))
                 e = b"\0" + l4[1:2] + b"\0\0" + l4[4:]
                 self.send(ip[12:16], 1, e[:2] + struct.pack("!H", checksum(e)) + e[4:])
             elif ip[9] == 17:
+                if self.unanswered("U1"):
+                    continue
                 self.kinds.append("U1")
                 self.udp.append((ip[8], ip[4:6]))
                 self.wire.append(("U1", l4[:2], 51 <= ip[8] <= 64))
@@ -228,7 +257,9 @@ def scan(binary, mode, data):
         "ISN attributes": tuple(k in attrs for k in ("SP", "GCD", "ISR")),
         "ipidsequence": (ids[1], len(ids[2].split(","))) if ids else None,
         "probe order": first,
-        "SYN probes": syn_probes(target.syns, mode) if mode not in ("half-open", "changed") else len(target.syns),
+        "SYN probes": syn_probes(target.syns) if mode not in ("half-open", "changed") else len(target.syns),
+        "times sent": sorted(target.tries.items(), key=str) if mode not in ("half-open", "changed") else "not compared",
+        "all tests": re.findall(r"(?:ECN|T[1-7]|U1|IE)\([^)]*\)", joined) if mode in ("again", "silent") else "not compared",
         "OPS WIN T1": re.findall(r"(?:OPS|WIN|T1)\([^)]*\)", joined) if mode != "half-open" else "not compared",
         "line breaks in the XML fingerprint": bool(re.search(r'<osfingerprint [^>]*\n', run.stdout)),
         "TTLs": ttls([h[0] for h in target.heads]),
@@ -239,12 +270,9 @@ def scan(binary, mode, data):
     }, (target.kinds, "TTL, IP ID", [(h[0], h[1].hex()) for h in target.heads]), run.stderr
 
 
-def syn_probes(ports, mode):
+def syn_probes(ports):
     """The numbers of the SYN probes sent, in their order."""
-    sent = [p - ports[0] for p in ports]
-    # Here none is answered. 7.94 sends each up to three times more, and the port does not
-    # (`osscan-probes-not-sent-again`).
-    return list(dict.fromkeys(sent)) if mode == "bad-ts" else sent
+    return [p - ports[0] for p in ports]
 
 
 def ttls(seen):
@@ -291,7 +319,7 @@ def main():
     nmap = rest.pop(0) if rest and "/" in rest[0] else "/usr/bin/nmap"
     differ = 0
     with tempfile.TemporaryDirectory() as data:
-        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "flood", "changed"]:
+        for mode in rest or ["shared", "split", "reset", "no-ts", "some-ts", "zero-ts", "eol-ts", "bad-ts", "half-open", "ttl", "lost", "lost-1", "lost-all", "late", "slow", "flood", "again", "silent", "changed"]:
             (a, ka, _), (b, kb, eb) = scan(nmap, mode, data), scan(port, mode, data)
             for what in a:
                 if mode == "half-open" and what in HALF_OPEN:

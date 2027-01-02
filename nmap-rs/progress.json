@@ -1,5 +1,8 @@
 {
   "coverage": {
+    "core::argtext": [
+      "argtext"
+    ],
     "core::fingerprint_store": [
       "fingerprint_store"
     ],
@@ -267,6 +270,9 @@
     "sys::nsenet": {
       "fuzzed": "ScriptNet over tokio: connect, read, write and timers, with every read capped at MAX_READ (4 MiB), and since M6.5 step f1 TLS sockets through sys::tls (connect_ssl, reconnect_ssl, the end-of-stream model). It parses nothing; the only logic over received bytes is counting newlines to decide when a read is satisfied, which a unit test pins (Miri clean); TLS records go to sys::tls, which nse_tls_server_flight fuzzes. Exercised against live fixture services by nse_net_differential, nse_tls and the TLS fixture gate."
     },
+    "sys::osbytes": {
+      "fuzzed": "Turns an OS string into its bytes and back with std's OsStrExt (on Windows, with its lossy UTF-16 conversion), and composes that with core::argtext, which fuzz target argtext covers. It makes no decision on a byte of its own. Pinned by its unit test and end to end by an_argument_need_not_be_utf8 and script_names_and_arguments_are_bytes."
+    },
     "sys::osscan": {
       "fuzzed": "OS-detection round driver. Frame parsing is core::osprobe::demux::demux, covered by fuzz target osprobe_demux (added in M7.1); this module does the bookkeeping around it."
     },
@@ -286,6 +292,7 @@
   "modules": {
     "cli": "unsafe_audited",
     "congestion": "unsafe_audited",
+    "core::argtext": "unsafe_audited",
     "core::build": "unsafe_audited",
     "core::build6": "unsafe_audited",
     "core::bytes": "unsafe_audited",
@@ -402,6 +409,7 @@
     "sys::nsefs": "unsafe_audited",
     "sys::nsehost": "unsafe_audited",
     "sys::nsenet": "unsafe_audited",
+    "sys::osbytes": "unsafe_audited",
     "sys::osscan": "unsafe_audited",
     "sys::rawio": "unsafe_audited",
     "sys::route": "unsafe_audited",
@@ -422,6 +430,24 @@
       "unsafe_audited": {
         "files": 3,
         "sha256": "895a379618997913638360e6bcfb55077ea3bbdf584c1dd7f4a3a7aa0ef8b5a4"
+      }
+    },
+    "core::argtext": {
+      "differential": {
+        "files": 1,
+        "sha256": "3177baec04ec4801424efa15fcf9591ea0c27fd23d7fa7c40a3d4d2bd208d18b"
+      },
+      "fuzzed": {
+        "files": 1,
+        "sha256": "3177baec04ec4801424efa15fcf9591ea0c27fd23d7fa7c40a3d4d2bd208d18b"
+      },
+      "sanitized": {
+        "files": 1,
+        "sha256": "3177baec04ec4801424efa15fcf9591ea0c27fd23d7fa7c40a3d4d2bd208d18b"
+      },
+      "unsafe_audited": {
+        "files": 1,
+        "sha256": "3177baec04ec4801424efa15fcf9591ea0c27fd23d7fa7c40a3d4d2bd208d18b"
       }
     },
     "core::build": {
@@ -897,6 +923,20 @@
       "unsafe_audited": {
         "files": 1,
         "sha256": "b7e5e6dce7ff8107ff72eba06a97389bda9f744093c7f205455639c3dd6ab37f"
+      }
+    },
+    "sys::osbytes": {
+      "differential": {
+        "files": 1,
+        "sha256": "ae946d5d8a0caaca53f085e723449d5ed9033696d89487b17b0ce9259122c0e6"
+      },
+      "sanitized": {
+        "files": 1,
+        "sha256": "ae946d5d8a0caaca53f085e723449d5ed9033696d89487b17b0ce9259122c0e6"
+      },
+      "unsafe_audited": {
+        "files": 1,
+        "sha256": "ae946d5d8a0caaca53f085e723449d5ed9033696d89487b17b0ce9259122c0e6"
       }
     },
     "sys::tls": {

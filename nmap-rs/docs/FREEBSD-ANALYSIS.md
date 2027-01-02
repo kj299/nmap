@@ -77,7 +77,8 @@ source.)
 - the CLI scenarios;
 - as root, the raw scans of localhost and of the VM's own address.
 
-**CI job** (`nmap-rs-ci.yml`, new):
+**CI job** (`nmap-rs-ci.yml`, new; since 2027-01-02 in `nmap-rs-freebsd.yml`,
+run by hand, and refused while the repository allows only GitHub's own actions):
 - `vmactions/freebsd-vm`, pinned by commit SHA, not `@v1`.
 - Rust 1.97.0 from rustup inside the VM, the pinned toolchain. FreeBSD's pkg
   Rust is older.

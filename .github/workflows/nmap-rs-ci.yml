@@ -52,8 +52,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Only GitHub's own actions (`actions/*`), each pinned to a full commit, so that no
+# one else's code is a step of this workflow and none changes without a commit
+# here. Rust is installed by the rustup the runners come with. The repository's
+# Actions settings refuse a whole workflow for one action they do not allow, so a
+# job that needs another publisher's action goes in a file of its own
+# (nmap-rs-freebsd.yml).
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
 
 defaults:
   run:
@@ -75,11 +84,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.13" }
-      - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0" }
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
       - run: cargo build --release --locked -p nmap-cli
       # bash on both, so that one line serves both; cargo adds `.exe` on Windows.
       - run: python tests/smoke/smoke.py --port "target/release/nmap-rs$([ "$RUNNER_OS" = Windows ] && echo .exe)"
@@ -89,7 +98,8 @@ jobs:
     name: build + test + clippy + fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       # Seed hygiene runs FIRST: it needs no toolchain, takes a second, and catches
       # two things nothing else did. `cargo fuzz run <t> fuzz/seeds/<t>` treats the
       # seed directory as a corpus and writes discovered inputs into it, so local
@@ -110,8 +120,7 @@ jobs:
         working-directory: .
       # Pinned via nmap-rs/rust-toolchain.toml so local `cargo fmt`/`cargo clippy`
       # match CI exactly — no more floating-@stable rustfmt/clippy skew (LESSONS #16).
-      - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", components: clippy, rustfmt }
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy --component rustfmt
       - run: cargo fmt --all -- --check
       # -D warnings escalates the workspace safety lints (arithmetic_side_effects,
       # cast_possible_truncation, undocumented_unsafe_blocks, missing_safety_doc)
@@ -197,21 +206,21 @@ jobs:
   #
   # `cargo +<msrv>` is explicit for the same reason the nightly gates use
   # `cargo +nightly`: rust-toolchain.toml is a DIRECTORY override that otherwise
-  # outranks whatever the action installed, and the job would silently test 1.97
+  # outranks whatever the step installed, and the job would silently test 1.97
   # (LESSONS #16).
   msrv:
     name: MSRV (workspace builds at the declared rust-version)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       - id: declared
         run: |
           v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ -z "$v" ]; then echo "no rust-version in nmap-rs/Cargo.toml" >&2; exit 1; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "declared MSRV: $v"
-      - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "${{ steps.declared.outputs.version }}" }
+      - run: rustup toolchain install ${{ steps.declared.outputs.version }} --profile minimal --no-self-update
       # --all-targets so tests and fuzz-adjacent targets are covered too, and
       # --all-features so the off-by-default `pcap` path cannot quietly need newer.
       - run: cargo +${{ steps.declared.outputs.version }} check --workspace --all-targets
@@ -221,8 +230,9 @@ jobs:
     name: unsafe-audit (hard fail on undocumented unsafe)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.11" }
       # Fails if ANY `unsafe {}` block lacks a // SAFETY: comment. Run from repo
       # root against the workspace crates.
@@ -284,9 +294,9 @@ jobs:
     name: supply-chain (audit + deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master  # pinned via rust-toolchain.toml (LESSONS #16)
-        with: { toolchain: "1.97.0" }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
       - run: cargo install cargo-audit cargo-deny --locked
       - run: cargo audit
       # deny.toml bans cc, cmake, ring, aws-lc-* and openssl-sys (M6.5 §6,
@@ -312,9 +322,9 @@ jobs:
     name: miri (UB in unsafe)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with: { components: miri }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install nightly --profile minimal --no-self-update --component miri
       # The vendored rustls (M6.7 step b) is left out: it is
       # `#![forbid(unsafe_code)]`, so Miri has no unsafe of its to check, and
       # its 148 unit tests run past 25 minutes under Miri (measured), where
@@ -364,8 +374,9 @@ jobs:
     name: ASan (the unsafe layer, actually executed)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install nightly --profile minimal --no-self-update
       - run: sudo apt-get update && sudo apt-get install -y libpcap-dev
       # --all-features is the whole point: without it this job would compile the same
       # tests every other job already runs and report green having sanitized no
@@ -427,9 +438,9 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with: { components: rust-src }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install nightly --profile minimal --no-self-update --component rust-src
       - run: |
           if [ ! -d fuzz ]; then echo "no fuzz/ dir yet — skipping"; exit 0; fi
           cargo install cargo-fuzz --locked
@@ -482,9 +493,9 @@ jobs:
     name: differential vs C nmap oracle (M1 connect scan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master  # pinned via rust-toolchain.toml (LESSONS #16)
-        with: { toolchain: "1.97.0" }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
       # The C oracle: distro nmap. project.py compares only the semantic scan
       # result (host status + open-port state/reason + closed counts), so the
       # exact nmap version's decorative output does not affect the verdict.
@@ -978,126 +989,3 @@ jobs:
       # denial-of-service rows at --script-timeout 2, which have no oracle
       # (nmap hangs in each).
       - run: cargo test -p nmap-cli --test nse_exit_differential
-
-  # The FreeBSD backend (docs/FREEBSD-ANALYSIS.md; D1-D4 decided 2026-11-01):
-  # the port built and tested on FreeBSD 15.1, the release the repository's C
-  # FreeBSD job builds on (build.yml), against C nmap 7.94 built in the same
-  # VM from 3be01efb1 (D2): the commit Debian's 7.94, the oracle of every
-  # golden, is built from (docs/M6.5-ANALYSIS.md §1.1). This repository's own
-  # C is 7.99SVN. The container this port is developed in has no KVM, so this
-  # job is where every FreeBSD runtime claim is proven.
-  #
-  # vmactions/freebsd-vm is third-party, so it is pinned by commit (v1.5.9),
-  # not by a moving tag. The VM runs as root, so the raw/BPF paths are
-  # reachable (FreeBSD has no capabilities; F10). The repository is synced in
-  # and NOT copied back: the target directory is gigabytes. Rust comes from
-  # rustup, so the toolchain is the one nmap-rs/rust-toolchain.toml pins;
-  # FreeBSD's packaged Rust is older.
-  freebsd:
-    name: FreeBSD 15.1 (build + test + differential vs C nmap)
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      # The oracle's source, 7.94 at 3be01efb1, beside the tree; the sync
-      # below carries it into the VM.
-      - run: |
-          git fetch --no-tags --depth=1 origin 3be01efb1c11dc9c3d0b53e2a72ae340a48df764
-          git archive --prefix=oracle-794/ FETCH_HEAD | tar -x
-        working-directory: .
-      - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
-        with:
-          release: "15.1"
-          mem: 8192
-          cpu: 4
-          copyback: false
-          prepare: |
-            # libpcap is in base; gmake, pcre2 and libnet build the C oracle
-            # (as build.yml's FreeBSD job does); bash and python3 run the
-            # differential harness.
-            pkg install -y curl gmake pcre2 libnet pkgconf bash python3
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          run: |
-            set -e
-            . "$HOME/.cargo/env"
-            id; freebsd-version -ku; uname -m
-            # The oracle: C nmap 7.94 from 3be01efb1 (D2), first on PATH, as
-            # /usr/bin/nmap is in the Linux jobs. pkg's pcre2 is in /usr/local,
-            # outside cc's default search path, and nmap's bundled copy does
-            # not link under FreeBSD's lld (its version script names JIT
-            # symbols the build leaves out), so it is pointed there.
-            (cd oracle-794 && ./configure --with-libpcre=/usr/local --without-zenmap --without-ndiff --without-ncat --without-nping >/dev/null && gmake -j4 >/dev/null)
-            export PATH="$PWD/oracle-794:$PATH"
-            nmap --version | head -1
-            cd nmap-rs
-            rustc --version
-            cargo build --release --all-features
-            # The exit differential's golden, from the oracle on this host: in
-            # its scenarios the OS shows through (isolation, errno text).
-            python3 tests/differential/m6/oracle/gen_m66_exit.py /tmp
-            export M66_EXIT_GOLDEN=/tmp/m66_exit_golden.txt
-            cargo test --all --all-features --no-fail-fast
-            # The gates below all run; any failure fails the job at the end.
-            failed=""
-            gate() { echo "== gate: $*"; "$@" || { echo "== FAILED: $*"; failed="$failed|$*"; }; }
-            # Step d. The privileged e2e tests open the loopback the route
-            # names (F7). 127.0.0.2 answers on lo0 only as an alias, where
-            # Linux routes all of 127/8 to lo.
-            ifconfig lo0 alias 127.0.0.2/32
-            # IPv6 scans step d: scan6_e2e on lo0's ::1, required to run.
-            gate env REQUIRE_IPV6=1 cargo test -p nmap-sys --all-features --no-fail-fast --test rawio_capture_e2e --test synscan_e2e --test udpscan_e2e --test flagscan_e2e --test group_e2e --test scan6_e2e -- --ignored
-            # A loopback target is up whatever its ports say (`targets.cc:588`).
-            gate env REQUIRE_RAW=1 REQUIRE_IPV6=1 cargo test -p nmap-cli --all-features --test loopback_liveness -- --ignored
-            # Host groups split by route as 7.94's do (M7 cutover step b).
-            gate env REQUIRE_RAW=1 cargo test -p nmap-cli --all-features --test hostgroups -- --ignored
-            # F5: netdev's gateway is the one `route get default` gives.
-            gate cargo test -p nmap-sys --all-features --lib the_default_gateway -- --ignored --nocapture
-            # Raw scans and -O of the VM's own address (over lo0, as the C
-            # routes them) and of lo0 itself, against the oracle.
-            gate bash tests/differential/raw/run_raw_differential.sh
-            gate env TARGET=127.0.0.1 bash tests/differential/raw/run_raw_differential.sh
-            gate env TARGET="$(python3 tests/differential/raw/own_address.py)" bash tests/differential/m5/run_os_differential.sh
-            gate bash tests/differential/m5/run_os_differential.sh
-            # Step e: IPv6, on lo0 and on an address of the VM's own (-O, then
-            # -sT and, since IPv6 scans step d, every raw scan type). FreeBSD
-            # keeps IPv6 off an interface rc.conf did not configure (ND6
-            # IFDISABLED), so it is enabled and a ULA added; DAD takes a moment.
-            ifc="$(route -n get default | awk '/interface:/ {print $2}')"
-            ifconfig "$ifc" inet6 -ifdisabled || true
-            gate ifconfig "$ifc" inet6 fd00:5ca1::10/64 alias
-            sleep 3
-            ifconfig "$ifc" inet6 | sed -n '/inet6/p'
-            gate env REQUIRE_IPV6=1 bash tests/differential/m5/run_os6_differential.sh
-            gate env REQUIRE_IPV6=1 TARGET=fd00:5ca1::10 bash tests/differential/m5/run_os6_differential.sh
-            gate env TARGET=::1 bash tests/differential/raw/run_raw_differential.sh
-            gate env TARGET=fd00:5ca1::10 bash tests/differential/raw/run_raw_differential.sh
-            # IPv6 scans step e: an on-link neighbor, a VNET jail behind an epair
-            # holding fd00:6e7::2 with the fixture inside; fd00:6e7::3 is on the
-            # link and silent. As on Linux: every scan type, then the silent one.
-            # The link is set up as one gate: a step that fails is recorded and
-            # the scans over it skipped, and the gates after them still run.
-            # `gate` returns 0 either way, so the link is tested here. In an `if`
-            # condition `set -e` is off, so each step returns.
-            six_link() {
-              kldload -n if_epair || true
-              ep="$(ifconfig epair create)" || return 1
-              ep="${ep%a}"
-              jail -c name=nrs6 persist vnet vnet.interface="${ep}b" path=/ host.hostname=nrs6 || return 1
-              ifconfig "${ep}a" inet6 -ifdisabled fd00:6e7::1/64 up || return 1
-              jexec nrs6 ifconfig lo0 up || return 1
-              jexec nrs6 ifconfig "${ep}b" inet6 -ifdisabled fd00:6e7::2/64 up || return 1
-              sleep 3
-            }
-            echo "== gate: six_link"
-            if six_link; then
-              gate env TARGET=fd00:6e7::2 FIXTURE_IN="jexec nrs6" bash tests/differential/raw/run_raw_differential.sh
-              gate env TARGET=fd00:6e7::3 SILENT=1 bash tests/differential/raw/run_raw_differential.sh
-            else
-              echo "== FAILED: six_link"; failed="$failed|six_link"
-            fi
-            # The M1 matrix. As root, 7.94 SYN-scans by default and nmap-rs
-            # connect-scans (`default-scan-connect-even-privileged`), and on
-            # FreeBSD the connect probe's reset fails the fixture's accept()
-            # (ECONNABORTED), which the fixture now survives (step d).
-            gate env NMAP="$(command -v nmap)" bash tests/differential/run_differential.sh
-            [ -z "$failed" ] || { echo "failed gates: $failed"; exit 1; }

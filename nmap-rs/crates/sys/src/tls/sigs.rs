@@ -30,16 +30,6 @@ pub(crate) enum Curve {
     P521,
 }
 
-impl Curve {
-    fn field_len(self) -> usize {
-        match self {
-            Curve::P256 => 32,
-            Curve::P384 => 48,
-            Curve::P521 => 66,
-        }
-    }
-}
-
 /// A peer's key, as far as the handshake can use it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PeerKey {
@@ -250,16 +240,11 @@ pub(crate) fn verify(
 
 fn ecdsa(curve: Curve, hash: HashAlg, point: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), ()> {
     use p256::ecdsa::signature::hazmat::PrehashVerifier;
-    // FIPS 186-4 §6.4: e is the leftmost min(N, hashlen) bits of the hash,
-    // as an integer. The `ecdsa` crate refuses a prehash shorter than half
-    // the field (SHA-256 under P-521), so a short one is left-padded to the
-    // field's size, which is the same integer.
-    let mut prehash = hash.digest(&[msg]);
-    if let Some(pad) = curve.field_len().checked_sub(prehash.len()) {
-        let mut padded = vec![0u8; pad];
-        padded.extend_from_slice(&prehash);
-        prehash = padded;
-    }
+    // FIPS 186-4 §6.4: e is the leftmost min(N, hashlen) bits of the hash, as an
+    // integer. The crate takes them itself, from the hash at its own length: one
+    // padded to P-521's 66 bytes would lose its last 7 bits (the order is 521
+    // bits, not 528), and no signature would verify.
+    let prehash = hash.digest(&[msg]);
     match curve {
         Curve::P256 => {
             let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(|_| ())?;

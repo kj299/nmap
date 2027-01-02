@@ -253,7 +253,7 @@ fn signatures_verify_as_openssl_verifies_them() {
         }
         n += 1;
     }
-    assert_eq!(n, 28);
+    assert_eq!(n, 34);
 }
 
 #[test]

@@ -47,7 +47,9 @@ socket2 = "0.6.5"
 # operations; fixed in 0.7.6). Until sha2, hmac, the AEADs and the dalek
 # crates follow, the lock holds both generations of their support crates
 # (digest, sha2, hmac, signature, rand_core, ...), which deny.toml reports as
-# duplicate warnings; the TLS seam implements both rand_core versions.
+# duplicate warnings; the TLS seam implements both rand_core versions. p521 is
+# 0.14.1 at least: `tls::sigs` gives it a hash unpadded, which ecdsa 0.17.1
+# (its RUSTSEC-2026-0662 fix) reads as FIPS 186-4 does.
 # Vendored since M6.7 step b (crates/vendor/rustls/PROVENANCE.md): 0.23.46 plus
 # a numbered patch series, for what the provider interface cannot carry.
 rustls = { path = "../vendor/rustls/rustls", default-features = false, features = ["std", "tls12"] }
@@ -57,7 +59,7 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
-p521 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.1.1", default-features = false }
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }

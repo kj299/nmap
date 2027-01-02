@@ -74,6 +74,13 @@ overflow-checks = true
 debug = 1
 
 [[bin]]
+name = "argtext"
+path = "fuzz_targets/argtext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_target"
 path = "fuzz_targets/parse_target.rs"
 test = false
